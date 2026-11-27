@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from hashlib import sha256
 import json
+import math
 from time import monotonic
 
 from .placement_planner import Recommendation
@@ -47,19 +48,27 @@ class PlacementExecutor:
             return Result("rejected", snapshot.placement, snapshot.workers, reason)
         if not snapshot.simulated or snapshot.placement not in self.configs:
             return reject("invalid runtime snapshot")
-        if self.clock() - snapshot.observed_at > self.ttl_s:
+        now = self.clock()
+        if (not math.isfinite(snapshot.observed_at) or snapshot.observed_at > now
+                or now - snapshot.observed_at > self.ttl_s):
             return reject("stale runtime snapshot")
         if recommendation.schema_version != 1 or recommendation.action != "recommend":
             return reject("unsupported recommendation")
-        if recommendation.current != snapshot.placement or recommendation.current not in self.configs or recommendation.candidate not in self.configs:
-            return reject("current placement mismatch")
+        if (any(name != config.placement for name, config in self.configs.items())
+                or recommendation.current != snapshot.placement or recommendation.current not in self.configs
+                or recommendation.candidate not in self.configs or recommendation.candidate == recommendation.current
+                or not recommendation.transition):
+            return reject("current placement mismatch or unsupported no-op")
         current, target = self.configs[recommendation.current], self.configs[recommendation.candidate]
         workers = {w.id: w for c in self.configs.values() for w in c.workers}
         active = set(snapshot.workers)
-        if active != {w.id for w in current.workers} or not active <= snapshot.ready:
+        ready_workers = set(snapshot.ready)
+        if active != {w.id for w in current.workers} or not active <= ready_workers:
             return reject("runtime workers are not ready/current")
-        if any(w not in snapshot.memory for w in workers):
-            return reject("unknown resource evidence")
+        if (set(snapshot.memory) != set(workers)
+                or any(isinstance(value, bool) or not isinstance(value, (int, float))
+                       or not math.isfinite(value) or value < 0 for value in snapshot.memory.values())):
+            return reject("unknown or invalid resource evidence")
         # Reconstruct and verify exact membership path; never execute recommendation prose.
         for step in recommendation.transition:
             if step.action not in ("add", "remove") or step.worker not in workers or tuple(sorted(active)) != step.available_before:
@@ -70,7 +79,7 @@ class PlacementExecutor:
             for gpu in {g for c in self.configs.values() for h in c.hosts.values() for g in h.gpu_uuids}:
                 if sum(snapshot.memory[w] for w in candidate if workers[w].gpu_uuid == gpu) > .8:
                     return reject("resource limit")
-            if any(not any(workers[w].model == model and w in candidate and (w in snapshot.ready or w == step.worker and ready) for w in workers) for model in (row.id for row in current.models.values())):
+            if any(not any(workers[w].model == model and w in candidate and (w in ready_workers or w == step.worker and ready) for w in workers) for model in (row.id for row in current.models.values())):
                 return reject("readiness would remove required model")
             # Simulated bounded lifecycle: deadlines are explicit gates, no external calls.
             timeout = self.deadlines[1 if step.action == "add" else 2]
@@ -78,6 +87,8 @@ class PlacementExecutor:
                 return reject("lifecycle deadline")
             if step.action == "add" and not ready:
                 return reject("startup readiness failed")
+            if step.action == "add":
+                ready_workers.add(step.worker)
             active = candidate
         if active != {w.id for w in target.workers}:
             return reject("transition target mismatch")
