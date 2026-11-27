@@ -51,6 +51,7 @@ class Operation:
     deadline: float | None = None
     real_deadline: float | None = None
     reason: str = ""
+    snapshot: RuntimeSnapshot | None = None
 
 
 class PlacementExecutor:
@@ -101,14 +102,36 @@ class PlacementExecutor:
                 self.events.append({"event": event, "placement": name, "worker": worker,
                                     "recommendation": key, "simulated": True, **fields})
             def finish(status, reason="", failed=()):
-                result = Result(status, name if status != "succeeded" else recommendation.candidate,
-                                frozenset(self.members.get(name, ())), reason, tuple(failed))
+                verified = last_state or record.snapshot
+                result = Result(status, verified.placement if verified else name,
+                                verified.workers if verified else frozenset(self.members.get(name, ())), reason, tuple(failed))
                 if status == "succeeded":
                     self.members[recommendation.candidate] = self.members.pop(name)
                     self.eligible[recommendation.candidate] = self.eligible.pop(name)
                 record.result = result
                 emit("placement_" + status, reason=reason, workers=sorted(result.workers), failed_compensation=list(failed))
                 return result
+            def call(fn, limit):
+                if limit <= 0:
+                    if record and record.waiting:
+                        emit("placement_timeout", record.waiting[0], phase=record.waiting[1])
+                    raise TimeoutError("phase deadline exceeded")
+                response = Queue(maxsize=1)
+                def sample():
+                    try:
+                        response.put((True, fn()))
+                    except BaseException as error:
+                        response.put((False, error))
+                Thread(target=sample, daemon=True).start()
+                try:
+                    ok, value = response.get(timeout=limit)
+                except Empty:
+                    if record and record.waiting:
+                        emit("placement_timeout", record.waiting[0], phase=record.waiting[1])
+                    raise TimeoutError("observation deadline exceeded") from None
+                if not ok:
+                    raise value
+                return value
             def read(check_membership=True, phase_bound=True):
                 nonlocal last_state
                 limit = self.ttl_s
@@ -118,21 +141,7 @@ class PlacementExecutor:
                     if record and record.waiting:
                         emit("placement_timeout", record.waiting[0], phase=record.waiting[1])
                     raise TimeoutError("phase deadline exceeded")
-                response = Queue(maxsize=1)
-                def sample():
-                    try:
-                        response.put((True, observe()))
-                    except BaseException as error:
-                        response.put((False, error))
-                Thread(target=sample, daemon=True).start()
-                try:
-                    ok, state = response.get(timeout=limit)
-                except Empty:
-                    if record and record.waiting:
-                        emit("placement_timeout", record.waiting[0], phase=record.waiting[1])
-                    raise TimeoutError("observation deadline exceeded") from None
-                if not ok:
-                    raise state
+                state = call(observe, limit)
                 now = self.clock()
                 if (not isinstance(state, RuntimeSnapshot) or state.simulated is not True
                         or type(state.placement) is not str or type(state.workers) is not frozenset
@@ -159,14 +168,21 @@ class PlacementExecutor:
                 if not set(state.workers) <= set(workers):
                     raise ValueError("unknown worker membership")
                 last_state = state
+                if record:
+                    record.snapshot = state
                 if check_membership and (state.placement != name or (name in self.members and set(state.workers) != self.members[name])):
                     pending = record.waiting if record else None
                     worker = pending[0] if pending else None
-                    if (state.placement != name or pending is None or pending[1] not in {"starting", "restarting"}
-                            or name not in self.members or worker in self.members[name]
-                            or set(state.workers) != self.members[name] | {worker}
-                            or state.evidence[worker].state != "running" or not state.evidence[worker].ready
-                            or not state.evidence[worker].routing):
+                    starting = (pending and pending[1] in {"starting", "restarting"}
+                                and worker not in self.members.get(name, ())
+                                and set(state.workers) == self.members.get(name, set()) | {worker}
+                                and state.evidence[worker].state == "running" and state.evidence[worker].ready
+                                and state.evidence[worker].routing)
+                    stopping = (pending and pending[1] == "stopping"
+                                and worker in self.members.get(name, ())
+                                and set(state.workers) == self.members[name] - {worker}
+                                and state.evidence[worker].state == "stopped")
+                    if state.placement != name or not (starting or stopping):
                         raise ValueError("runtime membership mismatch")
                 return state
             def safe(state, members, eligible, generations):
@@ -193,13 +209,16 @@ class PlacementExecutor:
                         emit("placement_timeout", worker, phase=phase)
                         raise TimeoutError(phase + " deadline exceeded")
                     if predicate(state.evidence[worker]):
-                        record.waiting = None
-                        record.deadline = record.real_deadline = None
                         return state
                     sleep(.01)
             try:
-                state = read(check_membership=False, phase_bound=False)
+                state = read(check_membership=False)
             except (ValueError, TimeoutError) as error:
+                if record and not record.result:
+                    record.reason = str(error)
+                    record.phase = "rollback"
+                    emit("placement_rollback", reason=record.reason)
+                    return finish("degraded", record.reason, [record.waiting[0] if record.waiting else "observation"])
                 emit("placement_rejected", reason=str(error))
                 return Result("rejected", name, frozenset(current or ()), str(error))
             if record and record.result:
@@ -209,6 +228,19 @@ class PlacementExecutor:
                 emit("placement_rejected", reason="superseded recommendation", workers=sorted(state.workers))
                 return Result("rejected", name, state.workers, "superseded recommendation")
             if state.placement != name:
+                if (record and record.phase == "activation" and state.placement == recommendation.candidate
+                        and state.workers == frozenset(w.id for w in self.configs[recommendation.candidate].workers)
+                        and self.clock() <= record.deadline and monotonic() <= record.real_deadline):
+                    current = self.members[name]
+                    try:
+                        safe(state, current, self.eligible[name], record.generations)
+                        if any(not (state.evidence[id].ready and state.evidence[id].routing) for id in current):
+                            raise ValueError("target worker unavailable")
+                    except ValueError as error:
+                        return finish("degraded", str(error), ["activation"])
+                    return finish("succeeded")
+                if record and not record.result:
+                    return finish("degraded", "runtime placement mismatch", ["activation"])
                 emit("placement_rejected", reason="runtime placement mismatch", workers=sorted(state.workers))
                 return Result("rejected", name, state.workers, "runtime placement mismatch")
             if current is not None and current != set(state.workers):
@@ -233,12 +265,47 @@ class PlacementExecutor:
                             record.waiting = None
                             record.deadline = record.real_deadline = None
                             record.phase = "pending"
+                if (record and current != set(state.workers) and record.phase == "remove"
+                        and len(record.completed) < len(recommendation.transition)):
+                    interrupted = recommendation.transition[len(record.completed)]
+                    if (interrupted.action == "remove" and record.waiting == (interrupted.worker, "stopping")
+                            and current == set(interrupted.available_before)
+                            and set(state.workers) == set(interrupted.available_after)
+                            and state.evidence[interrupted.worker].state == "stopped"
+                            and self.clock() <= record.deadline and monotonic() <= record.real_deadline):
+                        current.intersection_update(state.workers)
+                        record.completed.append(interrupted)
+                        record.waiting = None
+                        record.deadline = record.real_deadline = None
+                        record.phase = "pending"
+                if (record and record.phase == "rollback" and record.completed
+                        and current != set(state.workers)
+                        and set(state.workers) == set(record.completed[-1].available_before)
+                        and record.waiting == (record.completed[-1].worker,
+                                              "stopping" if record.completed[-1].action == "add" else "restarting")
+                        and self.clock() <= record.deadline and monotonic() <= record.real_deadline):
+                    step = record.completed[-1]
+                    ev = state.evidence[step.worker]
+                    if ((step.action == "add" and ev.state == "stopped")
+                            or (step.action == "remove" and ev.state == "running" and ev.ready and ev.routing)):
+                        try:
+                            safe(state, set(state.workers), self.eligible[name] | ({step.worker} if step.action == "remove" else set()), record.generations)
+                        except ValueError:
+                            pass
+                        else:
+                            current.clear()
+                            current.update(state.workers)
+                            if step.action == "remove":
+                                self.eligible[name].add(step.worker)
+                            record.completed.pop()
+                            record.waiting = None
+                            record.deadline = record.real_deadline = None
                 if current != set(state.workers) and record:
-                    current.clear()
                     current.update(state.workers)
                     self.eligible[name].intersection_update(current)
                     record.phase = "rollback"
-                    emit("placement_rollback", reason="runtime membership mismatch", workers=sorted(current))
+                    record.reason = "runtime membership mismatch"
+                    emit("placement_rollback", reason=record.reason, workers=sorted(current))
                     return finish("degraded", "runtime membership mismatch", ["runtime membership mismatch"])
                 if current != set(state.workers):
                     emit("placement_rejected", reason="runtime membership mismatch", workers=sorted(state.workers))
@@ -246,6 +313,7 @@ class PlacementExecutor:
             current = current if current is not None else set(state.workers)
             generations = record.generations if record else {id: ev.generation for id, ev in state.evidence.items()}
             eligible = self.eligible.get(name, set(current))
+            preflight_error = None
             try:
                 if (recommendation.schema_version != 1 or recommendation.action != "recommend"
                         or recommendation.candidate == name or recommendation.candidate not in self.configs
@@ -296,8 +364,10 @@ class PlacementExecutor:
                     raise ValueError("interrupted membership mismatch")
                 safe(state, current, eligible, generations)
             except ValueError as error:
-                emit("placement_rejected", reason=str(error), workers=sorted(current))
-                return Result("rejected", name, frozenset(current), str(error))
+                if record is None:
+                    emit("placement_rejected", reason=str(error), workers=sorted(current))
+                    return Result("rejected", name, frozenset(current), str(error))
+                preflight_error = error
             if record is None:
                 self.members[name] = current
                 self.eligible[name] = eligible
@@ -306,6 +376,8 @@ class PlacementExecutor:
             else:
                 emit("placement_reconcile", workers=sorted(current), phase=record.phase)
             try:
+                if preflight_error:
+                    raise preflight_error
                 if record.phase == "rollback":
                     raise ValueError(record.reason)
                 for step in recommendation.transition[len(record.completed):]:
@@ -332,10 +404,32 @@ class PlacementExecutor:
                         wait(worker, "stopping", self.shutdown_timeout_s, lambda ev: ev.state == "stopped")
                         current.remove(worker)
                     record.completed.append(step)
+                    record.waiting = None
+                    record.deadline = record.real_deadline = None
                     record.phase = "pending"
                     emit("placement_step_completed", worker, action=step.action, workers=sorted(current))
                 state = read()
                 safe(state, current, eligible, generations)
+                if record.phase != "activation":
+                    record.phase = "activation"
+                    record.waiting = ("placement", "activating")
+                    record.deadline = self.clock() + self.shutdown_timeout_s
+                    record.real_deadline = monotonic() + self.shutdown_timeout_s
+                activate = getattr(observe, "activate", None)
+                if not callable(activate):
+                    raise ValueError("simulated placement activation unavailable")
+                call(lambda: activate(recommendation.candidate),
+                     min(record.deadline - self.clock(), record.real_deadline - monotonic()))
+                state = read(check_membership=False)
+                if (self.clock() > record.deadline or monotonic() > record.real_deadline
+                        or state.placement != recommendation.candidate
+                        or state.workers != frozenset(current)):
+                    raise ValueError("target placement unconfirmed")
+                safe(state, current, eligible, generations)
+                if any(not (state.evidence[id].ready and state.evidence[id].routing) for id in current):
+                    raise ValueError("target worker unavailable")
+                record.waiting = None
+                record.deadline = record.real_deadline = None
                 return finish("succeeded")
             except (ValueError, TimeoutError) as error:
                 if (str(error) == "runtime membership mismatch" and last_state is not None
@@ -394,6 +488,8 @@ class PlacementExecutor:
                             current.add(worker)
                             eligible.add(worker)
                         record.completed.pop()
+                        record.waiting = None
+                        record.deadline = record.real_deadline = None
                         emit("placement_rollback_step", worker)
                     except (ValueError, TimeoutError) as failure:
                         failed.append(step.worker)
