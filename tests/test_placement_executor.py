@@ -54,7 +54,13 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result.status, result.placement, result.workers),
                          ("succeeded", "B", frozenset({"large-0", "small-0", "small-1"})))
         self.assertEqual((await self.runtime.snapshot()).workers, result.workers)
-        self.assertIs(await self.executor.execute(self.rec, self.runtime), result)
+        actions = list(self.runtime.actions)
+        await self.runtime.update_memory("large-0", .2)
+        cached = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((cached.status, cached.placement, cached.workers),
+                         (result.status, result.placement, result.workers))
+        self.assertEqual(cached.last_verified.memory["large-0"], .2)
+        self.assertEqual(self.runtime.actions, actions)
         self.assertIn(("unroute", "large-1"), self.runtime.actions)
         self.assertLessEqual(len(self.executor.events), 512)
         self.assertTrue(all("worker" in event for event in self.executor.events))
@@ -198,7 +204,8 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.before = hold
         self.executor.startup_timeout_s = .02
         result = await self.executor.execute(self.rec, self.runtime)
-        self.assertEqual(result.status, "failed")
+        self.assertEqual((result.status, result.workers), ("failed", frozenset(self.old)))
+        self.assertFalse(any(event["event"] == "placement_rollback" for event in self.executor.events))
         gate.set()
         await asyncio.sleep(0)
         self.assertEqual(self.runtime.members, set(self.old))
@@ -212,6 +219,26 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("large-0", self.runtime.members)
         self.assertEqual(result.workers, frozenset(self.old))
         self.assertTrue(self.executor.journal)
+        self.assertTrue(any(event["event"] == "placement_timeout" and
+                            event["phase"] == "startup" and event["worker"] == "large-0"
+                            for event in self.executor.events))
+        self.assertEqual(result.status, "rolled_back")
+
+    async def test_expired_rollback_phase_still_reports_actual_membership(self):
+        async def stall_stop(action, worker):
+            if action == "start" and worker == "small-1":
+                raise ValueError("startup failed")
+            if action == "stop" and worker == "large-0":
+                await asyncio.Event().wait()
+        self.runtime.before = stall_stop
+        self.executor.shutdown_timeout_s = .02
+        self.executor.ttl_s = .1
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "degraded")
+        self.assertEqual(result.workers, frozenset({"large-0", "large-1", "small-0"}))
+        self.assertEqual(result.workers, frozenset(self.runtime.members))
+        self.assertIn("large-0", result.failed_compensation)
+        self.assertEqual(result.last_verified.workers, result.workers)
 
     async def test_interrupted_compensation_reconciles_reverse_lifecycle(self):
         failed = False
@@ -318,6 +345,7 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.executor.startup_timeout_s = .02
         self.executor.drain_timeout_s = .02
         self.executor.shutdown_timeout_s = .02
+        self.executor.ttl_s = .04
         before = asyncio.get_running_loop().time()
         result = await self.executor.execute(self.rec, self.runtime)
         self.assertLess(asyncio.get_running_loop().time() - before, .4)

@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from hashlib import sha256
 import json
 import math
@@ -345,6 +345,7 @@ class PlacementExecutor:
                         self._target_ready(state, recommendation.candidate)
                 except ValueError as error:
                     return reject(str(error), state)
+                record.result = replace(record.result, last_verified=state)
                 return record.result
             try:
                 original = self._transition(recommendation, state)
@@ -489,12 +490,17 @@ class PlacementExecutor:
                     return outcome
                 raise ValueError(record.reason or "compensation pending")
             except (ValueError, TimeoutError) as error:
+                if isinstance(error, TimeoutError) and record.direction == "forward":
+                    index = record.intent[1] if record.intent else record.index
+                    self._emit("placement_timeout", key, name,
+                               steps[index].worker if index < len(steps) else None,
+                               phase=record.intent[2] if record.intent else "observation", reason=str(error))
                 if not record.mutated:
                     try:
-                        unchanged = await self._observe(runtime, record, min(record.deadlines.values(), default=None))
+                        unchanged = await self._observe(runtime, record)
                         if (unchanged.placement == name and unchanged.workers == original and
                                 all(unchanged.evidence[id].ready and unchanged.evidence[id].routing for id in original)):
-                            return await terminal("failed", str(error), limit=min(record.deadlines.values(), default=None))
+                            return await terminal("failed", str(error))
                     except (ValueError, TimeoutError):
                         pass
                 if record.direction != "rollback":
@@ -525,9 +531,7 @@ class PlacementExecutor:
                     failed.append(steps[max(record.rollback_index, 0)].worker if record.rollback_index >= 0 else "verification")
                     self._emit("placement_timeout" if isinstance(failure, TimeoutError) else "placement_compensation_failed",
                                key, name, failed[0], reason=str(failure))
-                    return await terminal("degraded", record.reason or str(failure), failed,
-                                          limit=min((value for (direction, _, _), value in record.deadlines.items()
-                                                     if direction == record.direction), default=None))
+                    return await terminal("degraded", record.reason or str(failure), failed)
         finally:
             for lock in reversed(acquired):
                 lock.release()
