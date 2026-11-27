@@ -1,5 +1,7 @@
 import unittest
 from dataclasses import replace
+from threading import Event
+from time import monotonic
 
 from src.placement_executor import PlacementExecutor, RuntimeSnapshot, WorkerEvidence
 from src.placement_planner import Recommendation, Step, History
@@ -20,23 +22,39 @@ class ExecutorTests(unittest.TestCase):
         self.now = 1
         self.executor = PlacementExecutor(self.configs, clock=lambda: self.now)
         self.ids = {w.id for c in self.configs.values() for w in c.workers}
+        self.runtime_members = {"large-1", "small-0"}
+        self.runtime_placement = "A"
+        self.pending = []
         self.observe = self.evidence
 
     def evidence(self):
-        name = next(iter(self.executor.members), "A")
-        members = self.executor.members.get(name, {"large-1", "small-0"})
+        for action, id in self.pending:
+            if action == "add":
+                self.runtime_members.add(id)
+            else:
+                self.runtime_members.remove(id)
+        self.pending.clear()
         evidence = {}
         for id in self.ids:
             phase = self.executor.phase.get(id)
-            running = (id in members and phase != "stopping") or phase in {"starting", "restarting"}
+            running = id in self.runtime_members or phase in {"starting", "restarting"}
+            if phase == "stopping":
+                running = False
+                if id in self.runtime_members:
+                    self.pending.append(("remove", id))
+            elif phase in {"starting", "restarting"} and id not in self.runtime_members:
+                self.pending.append(("add", id))
             evidence[id] = WorkerEvidence(1, "running" if running else "stopped", running,
                                           running and phase != "draining", 0, self.now)
-        return RuntimeSnapshot(name, frozenset(members), evidence, dict.fromkeys(self.ids, .1), self.now, self.now)
+        return RuntimeSnapshot(self.runtime_placement, frozenset(self.runtime_members), evidence,
+                               dict.fromkeys(self.ids, .1), self.now, self.now)
 
     def test_transition_idempotency_and_conflict(self):
         first = self.executor.execute(self.rec, self.observe)
         self.assertEqual((first.status, first.placement, first.workers),
                          ("succeeded", "B", frozenset({"large-0", "small-0", "small-1"})))
+        self.assertEqual(self.runtime_members, set(first.workers))
+        self.runtime_placement = "B"
         self.assertIs(self.executor.execute(self.rec, self.observe), first)
         other = replace(self.rec, candidate="A")
         self.assertEqual(self.executor.execute(other, self.observe).status, "rejected")
@@ -72,7 +90,7 @@ class ExecutorTests(unittest.TestCase):
     def test_stale_per_step_evidence_degrades_when_compensation_is_unsafe(self):
         def changing():
             s = self.evidence()
-            if "large-0" in self.executor.members.get("A", ()):
+            if "large-0" in self.runtime_members:
                 ev = s.evidence["large-1"]
                 return replace(s, evidence={**s.evidence, "large-1": replace(ev, generation=2)})
             return s
@@ -85,10 +103,11 @@ class ExecutorTests(unittest.TestCase):
         called = False
         def interrupted():
             nonlocal called
-            if "large-0" in self.executor.members.get("A", ()) and not called:
+            s = self.evidence()
+            if "large-0" in self.runtime_members and not called:
                 called = True
                 raise KeyboardInterrupt()
-            return self.evidence()
+            return s
         with self.assertRaises(KeyboardInterrupt):
             self.executor.execute(self.rec, interrupted)
         self.assertEqual(self.executor.execute(self.rec, self.observe).status, "succeeded")
@@ -130,6 +149,7 @@ class ExecutorTests(unittest.TestCase):
         def overloaded():
             s = self.evidence()
             if self.executor.phase.get("large-0") == "starting":
+                self.pending.clear()
                 return replace(s, memory={**s.memory, "large-0": .8})
             return s
         result = self.executor.execute(self.rec, overloaded)
@@ -138,7 +158,10 @@ class ExecutorTests(unittest.TestCase):
         def late():
             if self.executor.phase.get("large-0") == "starting":
                 self.now = 32
-            return self.evidence()
+            s = self.evidence()
+            if self.executor.phase.get("large-0") == "starting":
+                self.pending.clear()
+            return s
         self.assertEqual(self.executor.execute(self.rec, late).status, "rolled_back")
         self.assertIn("placement_timeout", [e["event"] for e in self.executor.events])
 
@@ -151,7 +174,7 @@ class ExecutorTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.executor.execute(self.rec, interrupted)
         self.now += 1
-        self.assertEqual(self.executor.execute(self.rec, self.observe).status, "rolled_back")
+        self.assertEqual(self.executor.execute(self.rec, self.observe).status, "degraded")
         self.assertIn("placement_timeout", [e["event"] for e in self.executor.events])
 
     def test_failed_reverse_drain_preserves_membership(self):
@@ -169,8 +192,76 @@ class ExecutorTests(unittest.TestCase):
         self.assertIn("small-1", result.workers)
         self.assertIn("small-1", result.failed_compensation)
 
+    def test_malformed_inputs_reject_without_poisoning_state(self):
+        for rec in (replace(self.rec, history=object()), replace(self.rec, profile={"bad": object()}),
+                    replace(self.rec, current=["A"]), replace(self.rec, candidate=["B"]),
+                    replace(self.rec, transition=(replace(self.rec.transition[0], available_after=["bad"]),))):
+            self.assertEqual(self.executor.execute(rec, self.observe).status, "rejected")
+        for changed in (lambda s: replace(s, memory=None),
+                        lambda s: replace(s, evidence={**s.evidence, "small-0": None}),
+                        lambda s: replace(s, workers=None),
+                        lambda s: replace(s, placement=["A"])):
+            self.assertEqual(self.executor.execute(self.rec, lambda: changed(self.evidence())).status, "rejected")
+        self.assertEqual(self.executor.journal, {})
+
+    def test_invalid_initial_membership_does_not_poison_later_execution(self):
+        wrong = lambda: replace(self.evidence(), workers=frozenset({"large-0", "small-0"}))
+        self.assertEqual(self.executor.execute(self.rec, wrong).status, "rejected")
+        self.assertNotIn("A", self.executor.members)
+        self.assertEqual(self.executor.execute(self.rec, self.observe).status, "succeeded")
+
+    def test_observer_readiness_is_independent_of_phase(self):
+        self.executor.startup_timeout_s = .01
+        def not_ready():
+            s = self.evidence()
+            if self.executor.phase.get("large-0") == "starting":
+                self.pending.clear()
+                ev = s.evidence["large-0"]
+                s = replace(s, evidence={**s.evidence, "large-0": replace(ev, ready=False)})
+                self.now += .02
+            return s
+        result = self.executor.execute(self.rec, not_ready)
+        self.assertNotEqual(result.status, "succeeded")
+        self.assertEqual(self.runtime_members, {"large-1", "small-0"})
+
+    def test_interrupted_compensation_resumes_remaining_reverse_steps(self):
+        self.executor.drain_timeout_s = .03
+        interrupted = False
+        def observer():
+            nonlocal interrupted
+            s = self.evidence()
+            if "small-1" not in self.runtime_members and self.executor.phase.get("small-1") == "stopping" and not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt()
+            self.now += .02
+            if self.executor.phase.get("large-1") == "draining":
+                ev = s.evidence["large-1"]
+                return replace(s, evidence={**s.evidence, "large-1": replace(ev, inflight=1)})
+            return s
+        with self.assertRaises(KeyboardInterrupt):
+            self.executor.execute(self.rec, observer)
+        result = self.executor.execute(self.rec, observer)
+        self.assertEqual((result.status, result.workers), ("rolled_back", frozenset({"large-1", "small-0"})))
+        self.assertEqual(self.runtime_members, {"large-1", "small-0"})
+
+    def test_blocking_observer_is_bounded_by_startup_deadline(self):
+        self.executor.startup_timeout_s = .03
+        release = Event()
+        def blocked():
+            if self.executor.phase.get("large-0") == "starting":
+                release.wait(1)
+            return self.evidence()
+        start = monotonic()
+        try:
+            result = self.executor.execute(self.rec, blocked)
+        finally:
+            release.set()
+        self.assertLess(monotonic() - start, .5)
+        self.assertEqual((result.status, result.workers), ("degraded", frozenset({"large-1", "small-0"})))
+
     def test_completed_transition_transfers_state(self):
         self.assertEqual(self.executor.execute(self.rec, self.observe).status, "succeeded")
+        self.runtime_placement = "B"
         reverse = Recommendation(1, 1, "B", "A", "recommend", "test", {}, {}, None, {},
                                  {"memory_reserve": .2, "transition_step_s": 10},
                                  (Step("add", "large-1", 10, ("large-0", "small-0", "small-1"),
@@ -180,6 +271,8 @@ class ExecutorTests(unittest.TestCase):
                                   Step("remove", "small-1", 10, ("large-1", "small-0", "small-1"),
                                        ("large-1", "small-0"))), 0, History())
         self.assertEqual(self.executor.execute(reverse, self.observe).status, "succeeded")
+        self.runtime_placement = "A"
+        self.assertEqual(self.runtime_members, {"large-1", "small-0"})
         self.assertEqual(self.executor.execute(self.rec, self.observe).status, "rejected")
 
 
