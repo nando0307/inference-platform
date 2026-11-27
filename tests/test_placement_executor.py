@@ -1,9 +1,9 @@
 import asyncio
-from dataclasses import replace
+from dataclasses import asdict, replace
 import unittest
 
 from src.placement_executor import PlacementExecutor, Result, RuntimeSnapshot, SimulatedRuntime, WorkerEvidence
-from src.placement_planner import History, Recommendation, Step
+from src.placement_planner import History, Recommendation, SHORT_EXPERIMENT, Step
 from src.serving_config import load_config
 
 
@@ -39,8 +39,9 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         first = ("large-0", "large-1", "small-0")
         second = ("large-0", "large-1", "small-0", "small-1")
         target = ("large-0", "small-0", "small-1")
-        self.rec = Recommendation(1, 0, "A", "B", "recommend", "test", {}, {}, None, {},
-                                  {"memory_reserve": .2, "transition_step_s": 10},
+        self.rec = Recommendation(1, 0, "A", "B", "recommend", "test", {}, {}, None,
+                                  {"demand": "simulated", "capacity": "simulated", "memory": "simulated"},
+                                  asdict(SHORT_EXPERIMENT),
                                   (Step("add", "large-0", 10, self.old, first),
                                    Step("add", "small-1", 10, first, second),
                                    Step("remove", "large-1", 10, second, target)), 0, History())
@@ -67,7 +68,7 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                     replace(self.rec, history=object()), replace(self.rec, profile={"bad": object()})):
             self.assertEqual((await self.executor.execute(rec, self.runtime)).status, "rejected")
         async def invalid():
-            self.runtime.memory_at -= 31
+            self.runtime.memory_at["large-1"] -= 31
         self.runtime.read = invalid
         self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
         self.assertEqual(self.executor.journal, {})
@@ -279,6 +280,98 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(runtime.members, set(self.old))
         finally:
             loop.time = previous
+
+    async def test_terminal_and_cached_success_require_target_readiness(self):
+        async def lose_readiness(action, worker):
+            if action == "activate" and worker == "B":
+                await self.runtime.update_worker("small-1", ready=False, routing=False)
+        self.runtime.after = lose_readiness
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertNotEqual(result.status, "succeeded")
+        self.assertEqual(self.runtime.placement, "A")
+        await self.asyncSetUp()
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "succeeded")
+        await self.runtime.update_worker("small-1", ready=False, routing=False)
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
+        self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
+
+    async def test_committed_activation_failure_reverses_placement(self):
+        once = True
+        async def fail_after_commit(action, worker):
+            nonlocal once
+            if action == "activate" and worker == "B" and once:
+                once = False
+                raise ValueError("activation acknowledgement lost")
+        self.runtime.after = fail_after_commit
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertIn(("activate", "A"), self.runtime.actions)
+        self.assertFalse(next(iter(self.executor.journal.values())).activation_pending)
+
+    async def test_read_after_start_respects_startup_deadline(self):
+        blocked = asyncio.Event()
+        async def read():
+            if "large-0" in self.runtime.members:
+                await blocked.wait()
+        self.runtime.read = read
+        self.executor.startup_timeout_s = .02
+        self.executor.drain_timeout_s = .02
+        self.executor.shutdown_timeout_s = .02
+        before = asyncio.get_running_loop().time()
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertLess(asyncio.get_running_loop().time() - before, .4)
+        self.assertNotEqual(result.status, "succeeded")
+        blocked.set()
+
+    async def test_partial_resource_refresh_does_not_refresh_other_workers(self):
+        self.runtime.memory_at["small-0"] -= 31
+        await self.runtime.update_memory("large-0", .1)
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "rejected")
+        self.assertEqual(self.runtime.members, set(self.old))
+        self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
+
+    async def test_all_rejection_and_degraded_paths_emit_events(self):
+        self.runtime.memory_at["small-0"] -= 31
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
+        self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
+        await self.asyncSetUp()
+        self.executor.clock = lambda: asyncio.get_running_loop().time() + 1
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
+        self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
+        await self.asyncSetUp()
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "succeeded")
+        await self.runtime.update_worker("small-1", generation=1)
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
+        self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
+        await self.asyncSetUp()
+        async def unreadable(action, worker):
+            if action == "start":
+                async def block():
+                    await asyncio.Event().wait()
+                self.runtime.read = block
+        self.runtime.after = unreadable
+        self.executor.ttl_s = .02
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "degraded")
+        self.assertEqual(self.executor.events[-1]["event"], "placement_degraded")
+
+    async def test_all_recommendation_fields_validate_before_mutation(self):
+        malformed = (replace(self.rec, scores=["x"]),
+                     replace(self.rec, rejected={"B": 12}),
+                     replace(self.rec, demand_rps={"large": -1}),
+                     replace(self.rec, provenance={"memory": []}),
+                     replace(self.rec, transition_lost_requests=-1),
+                     replace(self.rec, history=replace(self.rec.history, consecutive=-1)),
+                     replace(self.rec, history=replace(self.rec.history, ewma={"large": float("nan")})),
+                     replace(self.rec, profile={**self.rec.profile, "max_age_s": -1}),
+                     replace(self.rec, profile={**self.rec.profile, "name": 3}))
+        for rec in malformed:
+            with self.subTest(rec=rec):
+                self.assertEqual((await self.executor.execute(rec, self.runtime)).status, "rejected")
+        self.assertEqual(self.runtime.members, set(self.old))
+        self.assertEqual(self.executor.journal, {})
 
 
 if __name__ == "__main__":

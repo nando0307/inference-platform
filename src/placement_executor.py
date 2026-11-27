@@ -2,13 +2,13 @@
 
 import asyncio
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from hashlib import sha256
 import json
 import math
 from inspect import iscoroutinefunction
 
-from .placement_planner import History, Recommendation, Step
+from .placement_planner import History, Profile, Recommendation, Step
 from .serving_config import Host, Model, ServingConfig, Worker
 
 
@@ -29,7 +29,7 @@ class RuntimeSnapshot:
     evidence: dict[str, WorkerEvidence]
     memory: dict[str, float]
     observed_at: float
-    memory_at: float
+    memory_at: dict[str, float]
     simulated: bool = True
 
 
@@ -54,6 +54,7 @@ class Operation:
     intent: tuple[str, int, str, str] | None = None
     deadlines: dict[tuple[str, int, str], float] = field(default_factory=dict)
     reason: str = ""
+    activation_pending: bool = False
     mutated: bool = False
     result: Result | None = None
     last_verified: RuntimeSnapshot | None = None
@@ -74,13 +75,13 @@ class SimulatedRuntime:
                                              id in self.members, id in self.members, 0, now)
                          for id in self.workers}
         self.memory = dict(memory)
-        self.memory_at = now
+        self.memory_at = dict.fromkeys(self.memory, now)
         self._lock = asyncio.Lock()
 
     async def snapshot(self):
         async with self._lock:
             return RuntimeSnapshot(self.placement, frozenset(self.members), self.evidence.copy(),
-                                   self.memory.copy(), self.clock(), self.memory_at)
+                                   self.memory.copy(), self.clock(), self.memory_at.copy())
 
     async def update_worker(self, worker, **fields):
         from dataclasses import replace
@@ -90,13 +91,14 @@ class SimulatedRuntime:
     async def update_memory(self, worker, value):
         async with self._lock:
             self.memory[worker] = value
-            self.memory_at = self.clock()
+            self.memory_at[worker] = self.clock()
 
     async def command(self, action, worker, expected: RuntimeSnapshot, *, reserve, models, deadline):
         async with self._lock:
             now = self.clock()
-            if (now > deadline or not 0 <= now - self.memory_at <= self.ttl_s
+            if (now > deadline or any(not 0 <= now - stamp <= self.ttl_s for stamp in self.memory_at.values())
                     or not 0 <= now - expected.observed_at <= self.ttl_s
+                    or self.memory_at != expected.memory_at or self.memory != expected.memory
                     or any(not 0 <= now - ev.observed_at <= self.ttl_s for ev in self.evidence.values())):
                 raise ValueError("stale resource/worker evidence or phase deadline")
             if (self.placement != expected.placement or self.members != set(expected.workers)
@@ -183,13 +185,28 @@ class PlacementExecutor:
                 or type(rec.action) is not str or rec.action != "recommend" or type(rec.reason) is not str
                 or type(rec.at_s) not in (int, float) or not math.isfinite(rec.at_s) or rec.at_s < 0
                 or not isinstance(rec.history, History) or type(rec.transition) is not tuple or not rec.transition
-                or type(rec.profile) is not dict or type(rec.profile.get("memory_reserve")) not in (int, float)
-                or not math.isfinite(rec.profile["memory_reserve"]) or not 0 <= rec.profile["memory_reserve"] < 1
-                or type(rec.profile.get("transition_step_s")) not in (int, float)
-                or not math.isfinite(rec.profile["transition_step_s"]) or rec.profile["transition_step_s"] <= 0):
+                or type(rec.profile) is not dict or set(rec.profile) != {f.name for f in fields(Profile)}
+                or type(rec.profile.get("name")) is not str or type(rec.profile.get("windows")) is not int
+                or type(rec.rejected) is not dict or any(type(k) is not str or k not in self.configs or type(v) is not str
+                                                       for k, v in rec.rejected.items())
+                or type(rec.scores) is not dict or any(type(k) is not str or k not in self.configs or not self._nonnegative(v)
+                                                      for k, v in rec.scores.items())
+                or rec.demand_rps is not None and (type(rec.demand_rps) is not dict
+                    or set(rec.demand_rps) != self.models or any(not self._nonnegative(v) for v in rec.demand_rps.values()))
+                or type(rec.provenance) is not dict or set(rec.provenance) != {"demand", "capacity", "memory"}
+                or any(v not in ("assumed", "simulated", "measured") for v in rec.provenance.values())
+                or not self._nonnegative(rec.transition_lost_requests)
+                or type(rec.history.consecutive) is not int or rec.history.consecutive < 0
+                or any(v is not None and not self._nonnegative(v) for v in
+                       (rec.history.last_at_s, rec.history.last_change_s))
+                or rec.history.candidate is not None and (type(rec.history.candidate) is not str
+                    or rec.history.candidate not in self.configs)
+                or rec.history.ewma is not None and (type(rec.history.ewma) is not dict
+                    or set(rec.history.ewma) != self.models
+                    or any(not self._nonnegative(v) for v in rec.history.ewma.values()))):
             raise ValueError("unsupported recommendation")
         try:
-            encoded = json.dumps(rec.to_dict(), sort_keys=True, allow_nan=False)
+            Profile(**rec.profile)
         except (TypeError, ValueError, OverflowError) as error:
             raise ValueError("malformed recommendation") from error
         if any(type(step.action) is not str or type(step.worker) is not str or
@@ -198,7 +215,15 @@ class PlacementExecutor:
                type(step.impact_s) not in (int, float) or step.impact_s != rec.profile["transition_step_s"]
                for step in rec.transition if isinstance(step, Step)) or any(not isinstance(step, Step) for step in rec.transition):
             raise ValueError("malformed transition")
+        try:
+            encoded = json.dumps(rec.to_dict(), sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("malformed recommendation") from error
         return sha256(encoded.encode()).hexdigest()
+
+    @staticmethod
+    def _nonnegative(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
     async def _bounded(self, awaitable, deadline):
         if self.clock() > deadline:
@@ -210,16 +235,17 @@ class PlacementExecutor:
             raise TimeoutError("deadline exceeded")
         return value
 
-    async def _observe(self, runtime, record=None):
-        state = await self._bounded(runtime.snapshot(), self.clock() + self.ttl_s)
+    async def _observe(self, runtime, record=None, limit=None):
+        state = await self._bounded(runtime.snapshot(), min(self.clock() + self.ttl_s, float("inf") if limit is None else limit))
         now = self.clock()
         if (not isinstance(state, RuntimeSnapshot) or state.simulated is not True
                 or type(state.placement) is not str or type(state.workers) is not frozenset
                 or any(type(id) is not str for id in state.workers)
                 or type(state.evidence) is not dict or set(state.evidence) != set(self.workers)
                 or type(state.memory) is not dict or set(state.memory) != set(self.workers)
+                or type(state.memory_at) is not dict or set(state.memory_at) != set(self.workers)
                 or any(type(t) not in (int, float) or not math.isfinite(t) or not 0 <= now - t <= self.ttl_s
-                       for t in (state.observed_at, state.memory_at))
+                       for t in (state.observed_at, *state.memory_at.values()))
                 or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 <= v <= 1
                        for v in state.memory.values())
                 or not state.workers <= self.workers.keys()):
@@ -238,6 +264,11 @@ class PlacementExecutor:
         if record:
             record.last_verified = state
         return state
+
+    def _target_ready(self, state, candidate):
+        if any(state.evidence[w.id].state != "running" or not state.evidence[w.id].ready
+               or not state.evidence[w.id].routing for w in self.configs[candidate].workers):
+            raise ValueError("target placement unready")
 
     def _safe(self, state, members, reserve):
         if (any(sum(state.memory[id] for id in members if self.workers[id].gpu_uuid == gpu) > 1 - reserve + 1e-9
@@ -278,12 +309,15 @@ class PlacementExecutor:
             self._emit("placement_rejected", None, None, reason=str(error))
             return Result("rejected", None, None, str(error))
         name = recommendation.current
+        def reject(reason, state=None):
+            self._emit("placement_rejected", key, name, reason=reason)
+            return Result("rejected", state.placement if state else None,
+                          state.workers if state else None, reason, last_verified=state)
         if (not iscoroutinefunction(getattr(runtime, "snapshot", None))
                 or not iscoroutinefunction(getattr(runtime, "command", None))):
-            self._emit("placement_rejected", key, name, reason="async simulated adapter required")
-            return Result("rejected", None, None, "async simulated adapter required")
+            return reject("async simulated adapter required")
         if abs(self.clock() - asyncio.get_running_loop().time()) > .1:
-            return Result("rejected", None, None, "clock must share the event loop time base")
+            return reject("clock must share the event loop time base")
         acquired = []
         try:
             for resource in self.resources:
@@ -293,18 +327,25 @@ class PlacementExecutor:
             group = self.resources
             record = self.journal.get(key)
             if self.active.get(group) not in (None, key):
-                self._emit("placement_rejected", key, name, reason="unfinished resource-group operation")
-                return Result("rejected", None, None, "unfinished resource-group operation")
+                return reject("unfinished resource-group operation")
             try:
                 state = await self._observe(runtime, record)
             except (ValueError, TimeoutError) as error:
                 if record and not record.result:
+                    self._emit("placement_degraded", key, name, reason=str(error), failed_compensation=["observation"])
                     return Result("degraded", None, None, str(error), ("observation",), record.last_verified)
-                return Result("rejected", None, None, str(error))
+                return reject(str(error))
             if record and record.result:
-                if (state.placement, state.workers) == (record.result.placement, record.result.workers):
-                    return record.result
-                return Result("rejected", state.placement, state.workers, "superseded recommendation", last_verified=state)
+                try:
+                    self._safe(state, state.workers, recommendation.profile["memory_reserve"])
+                    if ((state.placement, state.workers) != (record.result.placement, record.result.workers)
+                            or any(state.evidence[id].generation != gen for id, gen in record.generations.items())):
+                        raise ValueError("superseded recommendation")
+                    if record.result.status == "succeeded":
+                        self._target_ready(state, recommendation.candidate)
+                except ValueError as error:
+                    return reject(str(error), state)
+                return record.result
             try:
                 original = self._transition(recommendation, state)
                 if not record:
@@ -320,8 +361,7 @@ class PlacementExecutor:
                         record.rollback_index = min(record.index, len(recommendation.transition) - 1)
                         record.direction = "rollback"
                 else:
-                    self._emit("placement_rejected", key, name, reason=str(error))
-                    return Result("rejected", state.placement, state.workers, str(error), last_verified=state)
+                    return reject(str(error), state)
             if not record:
                 record = Operation(name, original, {id: ev.generation for id, ev in state.evidence.items()}, last_verified=state)
                 self.journal[key] = record
@@ -330,8 +370,8 @@ class PlacementExecutor:
                 self._emit("placement_reconcile", key, name, phase=record.direction)
             reserve = recommendation.profile["memory_reserve"]
             steps = recommendation.transition
-            async def observe():
-                snapshot = await self._observe(runtime, record)
+            async def observe(limit=None):
+                snapshot = await self._observe(runtime, record, limit)
                 if any(snapshot.evidence[id].generation != gen for id, gen in record.generations.items()):
                     raise ValueError("worker generation changed")
                 self._safe(snapshot, snapshot.workers, reserve)
@@ -344,16 +384,22 @@ class PlacementExecutor:
             async def command(action, worker, snapshot, index, phase):
                 limit = deadline(index, phase)
                 record.intent = (record.direction, index, phase, action)
+                if action == "activate":
+                    record.activation_pending = True
                 self._emit("placement_" + action, key, name, worker)
                 await self._bounded(runtime.command(action, worker, snapshot, reserve=reserve,
                                                     models=self.models, deadline=limit), limit)
                 record.mutated = True
-                await observe()
+                await observe(limit)
                 record.intent = None
             async def drive(step, index, action):
                 worker = step.worker
+                phase = "startup" if action == "add" else "drain"
+                deadline(index, phase)
                 while True:
-                    snapshot = await observe()
+                    if phase == "drain" and (record.direction, index, "shutdown") in record.deadlines:
+                        phase = "shutdown"
+                    snapshot = await observe(deadline(index, phase))
                     before = frozenset(step.available_before if record.direction == "forward" else step.available_after)
                     after = frozenset(step.available_after if record.direction == "forward" else step.available_before)
                     if snapshot.workers not in (before, after):
@@ -391,12 +437,14 @@ class PlacementExecutor:
                                 raise TimeoutError("drain deadline exceeded")
                             self._safe(snapshot, snapshot.workers - {worker}, reserve)
                             await command("stop", worker, snapshot, index, "shutdown")
-            async def terminal(status, reason="", failed=()):
+            async def terminal(status, reason="", failed=(), limit=None):
                 try:
-                    snapshot = await self._observe(runtime, record)
+                    snapshot = await self._observe(runtime, record, limit)
                 except (ValueError, TimeoutError):
                     snapshot = None
                 if snapshot is None:
+                    self._emit("placement_degraded", key, name, reason=reason or "state unverified",
+                               failed_compensation=list(failed) or ["verification"])
                     return Result("degraded", None, None, reason or "state unverified", tuple(failed) or ("verification",), record.last_verified)
                 if status != "degraded":
                     try:
@@ -407,14 +455,19 @@ class PlacementExecutor:
                         status, reason = "degraded", str(error)
                 if status == "succeeded":
                     target = frozenset(w.id for w in self.configs[recommendation.candidate].workers)
-                    if snapshot.placement != recommendation.candidate or snapshot.workers != target:
-                        status, reason = "degraded", "target placement unconfirmed"
+                    try:
+                        if snapshot.placement != recommendation.candidate or snapshot.workers != target:
+                            raise ValueError("target placement unconfirmed")
+                        self._target_ready(snapshot, recommendation.candidate)
+                    except ValueError as error:
+                        status, reason = "degraded", str(error)
                 elif status in {"rolled_back", "failed"}:
                     if snapshot.placement != name or snapshot.workers != original or any(
                             not snapshot.evidence[id].routing for id in original):
                         status, reason = "degraded", "original placement unconfirmed"
                 result = Result(status, snapshot.placement, snapshot.workers, reason, tuple(failed), snapshot)
                 if status != "degraded":
+                    record.activation_pending = False
                     record.result = result
                     self.active.pop(group, None)
                 self._emit("placement_" + status, key, name, reason=reason, workers=sorted(snapshot.workers),
@@ -430,15 +483,18 @@ class PlacementExecutor:
                         self._emit("placement_step_completed", key, name, step.worker, action=step.action)
                     snapshot = await observe()
                     await command("activate", recommendation.candidate, snapshot, len(steps), "activation")
-                    return await terminal("succeeded")
+                    outcome = await terminal("succeeded", limit=deadline(len(steps), "activation"))
+                    if outcome.status == "degraded" and outcome.workers is not None:
+                        raise ValueError(outcome.reason)
+                    return outcome
                 raise ValueError(record.reason or "compensation pending")
             except (ValueError, TimeoutError) as error:
                 if not record.mutated:
                     try:
-                        unchanged = await self._observe(runtime, record)
+                        unchanged = await self._observe(runtime, record, min(record.deadlines.values(), default=None))
                         if (unchanged.placement == name and unchanged.workers == original and
                                 all(unchanged.evidence[id].ready and unchanged.evidence[id].routing for id in original)):
-                            return await terminal("failed", str(error))
+                            return await terminal("failed", str(error), limit=min(record.deadlines.values(), default=None))
                     except (ValueError, TimeoutError):
                         pass
                 if record.direction != "rollback":
@@ -455,14 +511,23 @@ class PlacementExecutor:
                         record.rollback_index = index - 1
                         record.intent = None
                         self._emit("placement_rollback_step", key, name, step.worker)
-                    if (await observe()).placement != name:
-                        raise ValueError("original placement not restored")
-                    return await terminal("failed" if not record.mutated else "rolled_back", record.reason)
+                    snapshot = await observe()
+                    if snapshot.placement != name:
+                        if not record.activation_pending or snapshot.placement != recommendation.candidate:
+                            raise ValueError("runtime placement mismatch")
+                        if snapshot.workers != original or any(not snapshot.evidence[id].ready or
+                                not snapshot.evidence[id].routing for id in original):
+                            raise ValueError("original placement not ready for activation")
+                        await command("activate", name, snapshot, len(steps), "compensation")
+                    return await terminal("failed" if not record.mutated else "rolled_back", record.reason,
+                                          limit=deadline(len(steps), "compensation") if record.activation_pending else None)
                 except (ValueError, TimeoutError) as failure:
                     failed.append(steps[max(record.rollback_index, 0)].worker if record.rollback_index >= 0 else "verification")
                     self._emit("placement_timeout" if isinstance(failure, TimeoutError) else "placement_compensation_failed",
                                key, name, failed[0], reason=str(failure))
-                    return await terminal("degraded", record.reason or str(failure), failed)
+                    return await terminal("degraded", record.reason or str(failure), failed,
+                                          limit=min((value for (direction, _, _), value in record.deadlines.items()
+                                                     if direction == record.direction), default=None))
         finally:
             for lock in reversed(acquired):
                 lock.release()
