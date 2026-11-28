@@ -134,7 +134,7 @@ class SimulatedRuntime:
                 self.placement = worker
             elif action == "start":
                 self.members.add(worker)
-                self.evidence[worker] = WorkerEvidence(ev.generation, "starting", False, False, 0, now)
+                self.evidence[worker] = WorkerEvidence(ev.generation + 1, "starting", False, False, 0, now)
             elif action == "route":
                 self.evidence[worker] = WorkerEvidence(ev.generation, "running", True, True, ev.inflight, now)
             elif action == "unroute":
@@ -331,6 +331,8 @@ class PlacementExecutor:
             try:
                 state = await self._observe(runtime, record)
             except (ValueError, TimeoutError) as error:
+                if isinstance(error, TimeoutError):
+                    self._emit("placement_timeout", key, name, phase="observation", reason=str(error))
                 if record and not record.result:
                     self._emit("placement_degraded", key, name, reason=str(error), failed_compensation=["observation"])
                     return Result("degraded", None, None, str(error), ("observation",), record.last_verified)
@@ -343,6 +345,8 @@ class PlacementExecutor:
                         raise ValueError("superseded recommendation")
                     if record.result.status == "succeeded":
                         self._target_ready(state, recommendation.candidate)
+                    elif record.result.status in {"rolled_back", "failed"}:
+                        self._target_ready(state, record.origin)
                 except ValueError as error:
                     return reject(str(error), state)
                 record.result = replace(record.result, last_verified=state)
@@ -373,6 +377,12 @@ class PlacementExecutor:
             steps = recommendation.transition
             async def observe(limit=None):
                 snapshot = await self._observe(runtime, record, limit)
+                if record.intent and record.intent[3] == "start":
+                    worker = steps[record.intent[1]].worker
+                    evidence = snapshot.evidence[worker]
+                    if (worker in snapshot.workers and evidence.state in {"starting", "running"}
+                            and evidence.generation == record.generations[worker] + 1):
+                        record.generations[worker] = evidence.generation
                 if any(snapshot.evidence[id].generation != gen for id, gen in record.generations.items()):
                     raise ValueError("worker generation changed")
                 self._safe(snapshot, snapshot.workers, reserve)
@@ -441,7 +451,13 @@ class PlacementExecutor:
             async def terminal(status, reason="", failed=(), limit=None):
                 try:
                     snapshot = await self._observe(runtime, record, limit)
-                except (ValueError, TimeoutError):
+                except TimeoutError as error:
+                    intent = record.intent
+                    worker = steps[intent[1]].worker if intent and intent[1] < len(steps) else None
+                    self._emit("placement_timeout", key, name, worker,
+                               phase=intent[2] if intent else "terminal_verification", reason=str(error))
+                    snapshot = None
+                except ValueError:
                     snapshot = None
                 if snapshot is None:
                     self._emit("placement_degraded", key, name, reason=reason or "state unverified",
@@ -463,9 +479,13 @@ class PlacementExecutor:
                     except ValueError as error:
                         status, reason = "degraded", str(error)
                 elif status in {"rolled_back", "failed"}:
-                    if snapshot.placement != name or snapshot.workers != original or any(
-                            not snapshot.evidence[id].routing for id in original):
+                    if snapshot.placement != name or snapshot.workers != original:
                         status, reason = "degraded", "original placement unconfirmed"
+                    else:
+                        try:
+                            self._target_ready(snapshot, name)
+                        except ValueError as error:
+                            status, reason = "degraded", str(error)
                 result = Result(status, snapshot.placement, snapshot.workers, reason, tuple(failed), snapshot)
                 if status != "degraded":
                     record.activation_pending = False

@@ -105,6 +105,31 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.members, set(self.old))
         self.assertNotEqual(result.status, "succeeded")
 
+    async def test_restart_increments_worker_generation(self):
+        configs = {name.upper(): load_config(f"configs/serving-{name}.json") for name in "abc"}
+        memory = dict.fromkeys({w.id for cfg in configs.values() for w in cfg.workers}, .1)
+        runtime = SimulatedRuntime(configs, "C", memory)
+        stale = await runtime.snapshot()
+        loop = asyncio.get_running_loop()
+        models = {model.id for model in configs["C"].models.values()}
+
+        async def command(action):
+            state = await runtime.snapshot()
+            await runtime.command(action, "large-0", state, reserve=.2, models=models,
+                                  deadline=loop.time() + 5)
+
+        await command("unroute")
+        await command("stop")
+        await command("start")
+        await runtime.update_worker("large-0", state="running", ready=True)
+        await command("route")
+        current = await runtime.snapshot()
+        self.assertEqual(current.workers, stale.workers)
+        self.assertEqual(current.evidence["large-0"].generation, stale.evidence["large-0"].generation + 1)
+        with self.assertRaisesRegex(ValueError, "stale worker generation or state"):
+            await runtime.command("unroute", "large-0", stale, reserve=.2, models=models,
+                                  deadline=loop.time() + 5)
+
     async def test_other_key_cannot_bypass_active_resource_group(self):
         cancelled = False
         async def interrupt(action, worker):
@@ -181,6 +206,34 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.members, set(self.old))
         self.assertIn(("stop", "large-0"), self.runtime.actions)
 
+    async def test_cached_rollback_rechecks_original_readiness(self):
+        configs = {name.upper(): load_config(f"configs/serving-{name}.json") for name in "abc"}
+        workers = {w.id for cfg in configs.values() for w in cfg.workers}
+        runtime = FaultRuntime(configs, "C", dict.fromkeys(workers, .1))
+        executor = PlacementExecutor(configs)
+        original = {w.id for w in configs["C"].workers}
+        after_add = tuple(sorted(original | {"small-1"}))
+        target = tuple(sorted((original | {"small-1"}) - {"large-1"}))
+        rec = Recommendation(
+            1, 0, "C", "B", "recommend", "test", {}, {}, None,
+            {"demand": "simulated", "capacity": "simulated", "memory": "simulated"},
+            asdict(SHORT_EXPERIMENT),
+            (Step("add", "small-1", 10, tuple(sorted(original)), after_add),
+             Step("remove", "large-1", 10, after_add, target)), 0, History())
+
+        async def fail_stop(action, worker):
+            if action == "stop" and worker == "large-1":
+                raise ValueError("shutdown failed")
+
+        runtime.before = fail_stop
+        result = await executor.execute(rec, runtime)
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "C", frozenset(original)))
+        await runtime.update_worker("large-0", routing=False)
+        cached = await executor.execute(rec, runtime)
+        self.assertEqual(cached.status, "rejected")
+        self.assertEqual(executor.events[-1]["event"], "placement_rejected")
+
     async def test_blocked_observation_cannot_mutate_after_timeout(self):
         blocked = asyncio.Event()
         async def hold():
@@ -195,6 +248,35 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(self.runtime.placement, "A")
         self.assertNotIn("small-1", self.runtime.members)
+
+    async def test_initial_observation_timeout_emits_timeout_event(self):
+        self.executor.ttl_s = .02
+
+        async def block():
+            await asyncio.Event().wait()
+
+        self.runtime.read = block
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "rejected")
+        self.assertTrue(any(event["event"] == "placement_timeout" and event["phase"] == "observation"
+                            for event in self.executor.events))
+
+    async def test_terminal_observation_timeout_emits_timeout_event(self):
+        reads_after_activation = 0
+        self.executor.shutdown_timeout_s = .2
+
+        async def block_terminal_read():
+            nonlocal reads_after_activation
+            if self.runtime.placement == "B":
+                reads_after_activation += 1
+                if reads_after_activation == 2:
+                    await asyncio.Event().wait()
+
+        self.runtime.read = block_terminal_read
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "degraded")
+        self.assertTrue(any(event["event"] == "placement_timeout" and
+                            event["phase"] == "terminal_verification" for event in self.executor.events))
 
     async def test_blocked_command_is_cancelled_before_mutation(self):
         gate = asyncio.Event()
@@ -370,7 +452,8 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
         await self.asyncSetUp()
         self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "succeeded")
-        await self.runtime.update_worker("small-1", generation=1)
+        current_generation = (await self.runtime.snapshot()).evidence["small-1"].generation
+        await self.runtime.update_worker("small-1", generation=current_generation + 1)
         self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
         self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
         await self.asyncSetUp()
