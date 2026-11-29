@@ -130,33 +130,50 @@ fn cancel_waiting_future_keeps_reservation_queued_until_owner_releases() {
 }
 
 #[test]
-fn cancellation_racing_promotion_is_accounted_once() {
-    for _ in 0..64 {
-        let a = admission();
-        let mut active = reserve(&a);
-        let mut queued = reserve(&a);
-        let wait = Box::pin(queued.wait_ready());
-        let barrier = Arc::new(Barrier::new(2));
-        let thread_barrier = barrier.clone();
-        let thread = std::thread::spawn(move || {
-            thread_barrier.wait();
-            active.release(Outcome::Completed)
-        });
-        barrier.wait();
-        drop(wait); // Future cancellation never cancels its owner.
-        assert!(queued.release(Outcome::Canceled));
-        assert!(thread.join().unwrap());
-        let w = snapshot(&a);
-        assert_eq!(
-            (
-                w.active,
-                w.queued,
-                w.counters.completed,
-                w.counters.canceled
-            ),
-            (0, 0, 1, 1)
-        );
-    }
+fn cancellation_and_promotion_in_both_orders() {
+    // Cancellation wins: the polled waiter is removed before promotion.
+    let a = admission();
+    let mut active = reserve(&a);
+    let mut queued = reserve(&a);
+    let (count, waker) = counter();
+    let mut wait = Box::pin(queued.wait_ready());
+    assert_eq!(poll(wait.as_mut(), &waker), Poll::Pending);
+    let barrier = Arc::new(Barrier::new(2));
+    let thread_barrier = barrier.clone();
+    let thread = std::thread::spawn(move || {
+        thread_barrier.wait();
+        active.release(Outcome::Completed)
+    });
+    drop(wait);
+    barrier.wait();
+    assert!(thread.join().unwrap());
+    assert_eq!(wakes(&count), 0);
+    assert!(queued.release(Outcome::Canceled));
+    let w = snapshot(&a);
+    assert_eq!((w.active, w.queued, w.counters.completed, w.counters.canceled), (0, 0, 1, 1));
+
+    // Promotion wins: cancellation drops only the future, not its reservation.
+    let a = admission();
+    let mut active = reserve(&a);
+    let mut queued = reserve(&a);
+    let (count, waker) = counter();
+    let mut wait = Box::pin(queued.wait_ready());
+    assert_eq!(poll(wait.as_mut(), &waker), Poll::Pending);
+    let barrier = Arc::new(Barrier::new(2));
+    let thread_barrier = barrier.clone();
+    let thread = std::thread::spawn(move || {
+        thread_barrier.wait();
+        active.release(Outcome::Completed)
+    });
+    barrier.wait();
+    assert!(thread.join().unwrap());
+    assert_eq!(wakes(&count), 1);
+    drop(wait);
+    let mut ready = Box::pin(queued.wait_ready());
+    assert_eq!(poll(ready.as_mut(), &waker), Poll::Ready(Ok(())));
+    assert!(queued.release(Outcome::Completed));
+    let w = snapshot(&a);
+    assert_eq!((w.active, w.queued, w.counters.completed), (0, 0, 2));
 }
 
 #[test]
