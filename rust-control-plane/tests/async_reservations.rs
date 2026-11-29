@@ -150,7 +150,15 @@ fn cancellation_and_promotion_in_both_orders() {
     assert_eq!(wakes(&count), 0);
     assert!(queued.release(Outcome::Canceled));
     let w = snapshot(&a);
-    assert_eq!((w.active, w.queued, w.counters.completed, w.counters.canceled), (0, 0, 1, 1));
+    assert_eq!(
+        (
+            w.active,
+            w.queued,
+            w.counters.completed,
+            w.counters.canceled
+        ),
+        (0, 0, 1, 1)
+    );
 
     // Promotion wins: cancellation drops only the future, not its reservation.
     let a = admission();
