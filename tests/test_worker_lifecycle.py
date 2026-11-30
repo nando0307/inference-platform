@@ -272,6 +272,57 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(pin.generation, lifecycle.generations[worker.definition.id])
         self.assertEqual(lifecycle.acquire("recovered").instance_id, "recovered")
 
+    async def test_process_failure_retires_disconnected_generation(self):
+        manager = await self.manager()
+        worker = self.ready_worker(manager)
+        lifecycle = manager.lifecycle
+        owner = self.acquire(manager)
+        lifecycle.pin(owner, worker.definition.id, worker.generation, "orphan")
+        await lifecycle.prepare(owner, worker.definition.id, worker.generation, "orphan", LOW_MODEL, [], 1)
+        lifecycle.authorize_dispatch(owner, worker.definition.id, worker.generation, "orphan")
+        lifecycle.disconnect(owner)
+
+        worker.engine.alive = False
+        await manager._probe(worker)
+
+        self.assertFalse(lifecycle.pins)
+        self.assertEqual(worker.generation, 1)
+        self.assertIn(0, lifecycle.generations[worker.definition.id])
+        self.assertEqual(lifecycle.acquire("replacement").instance_id, "replacement")
+
+    async def test_release_process_failure_retires_disconnected_generation(self):
+        manager = await self.manager()
+        worker = self.ready_worker(manager)
+        lease = manager.submit(type("Request", (), {
+            "model": LOW_MODEL, "messages": [], "max_tokens": 1})(), "orphan")
+        await lease.ready
+        owner = self.acquire(manager)
+        lifecycle = manager.lifecycle
+        lifecycle.pin(owner, worker.definition.id, worker.generation, "orphan")
+        await lifecycle.prepare(owner, worker.definition.id, worker.generation, "orphan", LOW_MODEL, [], 1)
+        lifecycle.authorize_dispatch(owner, worker.definition.id, worker.generation, "orphan")
+        lifecycle.disconnect(owner)
+        worker.engine.alive = False
+        lease.dispatched = True
+
+        await manager.release(lease, False)
+
+        self.assertFalse(lifecycle.pins)
+        self.assertEqual(worker.generation, 1)
+        self.assertIn(0, lifecycle.generations[worker.definition.id])
+
+    async def test_shutdown_retries_after_transient_stop_failure(self):
+        manager = await self.manager(fail_stop=True)
+        with self.assertRaisesRegex(RuntimeError, "cleanup"):
+            await manager.shutdown()
+
+        for worker in manager.workers.values():
+            worker.engine.fail_stop = False
+        await manager.shutdown()
+
+        self.assertIsNone(manager.shutdown_task.exception())
+        self.assertIsNone(manager.lifecycle._lock_file)
+
     async def test_shutdown_invalidates_readiness_and_old_owner(self):
         manager = await self.manager()
         owner = self.acquire(manager)

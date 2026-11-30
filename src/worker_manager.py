@@ -253,6 +253,13 @@ class MultiWorkerManager:
     def _quarantined(worker):
         return worker.state == "unavailable"
 
+    async def _retire_failed_worker(self, worker):
+        if self.mode == "local" and not worker.engine.is_alive():
+            try:
+                await self.lifecycle.drain(worker.definition.id)
+            except Exception:
+                pass
+
     async def _probe(self, worker, generation=None):
         if (generation is not None and worker.generation != generation) or worker.state != "ready":
             return
@@ -277,6 +284,7 @@ class MultiWorkerManager:
             worker.last_error = "health_check_failed"
             self.emit("unready", worker)
             self._fail_queued(worker, "not_ready")
+            await self._retire_failed_worker(worker)
             for lease in list(worker.active):
                 if lease.task and lease.task is not asyncio.current_task():
                     lease.task.cancel()
@@ -496,6 +504,7 @@ class MultiWorkerManager:
                 worker.last_error = "process_exited"
                 self.emit("unready", worker)
                 self._fail_queued(worker, "not_ready")
+                await self._retire_failed_worker(worker)
         self._promote(worker)
 
     def fail(self, reason="upstream_failed", exclude=None):
@@ -584,11 +593,15 @@ class MultiWorkerManager:
         self.accepting = False
         self.closing = True
         self.lifecycle.manager_stopping()
+        if self.shutdown_task is not None and self.shutdown_task.done() and (
+                self.shutdown_task.cancelled() or self.shutdown_task.exception() is not None):
+            self.shutdown_task = None
         if self.shutdown_task is None:
             self.shutdown_task = asyncio.create_task(self._shutdown())
         await asyncio.shield(self.shutdown_task)
 
     async def _shutdown(self):
+        self.cleanup_error = False
         for task in self.startup_tasks:
             task.cancel()
         if self.startup_tasks:
