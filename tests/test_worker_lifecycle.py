@@ -296,6 +296,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         lease = manager.submit(type("Request", (), {
             "model": LOW_MODEL, "messages": [], "max_tokens": 1})(), "orphan")
         await lease.ready
+        await manager.release(lease, True)
         owner = self.acquire(manager)
         lifecycle = manager.lifecycle
         lifecycle.pin(owner, worker.definition.id, worker.generation, "orphan")

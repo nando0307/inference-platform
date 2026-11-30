@@ -379,15 +379,16 @@ class WorkerLifecycle:
             record = self._read_journal().get(worker.definition.id, {})
             return (stop_succeeded and worker.engine.process is None
                     and record.get("pgid") is None and record.get("generation") == worker.generation)
-        # Local CPU engines must return from stop only after the managed process is gone.
-        return stop_succeeded and not worker.engine.is_alive()
+        # A locally managed engine that is already dead needs no additional stop call.
+        return not worker.engine.is_alive()
 
     async def _drain_worker(self, worker_id, worker, generation):
         try:
             stop_succeeded = False
             try:
-                await self.manager._stop_worker(worker)
-                stop_succeeded = True
+                if worker.engine.is_alive():
+                    await self.manager._stop_worker(worker)
+                    stop_succeeded = True
             except BaseException:
                 if not self._termination_proven(worker):
                     raise
