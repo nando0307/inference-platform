@@ -1,7 +1,14 @@
 """In-process, manager-owned worker lifecycle fencing for gateway control."""
 
 import asyncio
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import tempfile
 from dataclasses import dataclass, field
+from pathlib import Path
 from uuid import uuid4
 
 from .vllm_engine import VLLMEngine
@@ -35,6 +42,18 @@ class WorkerLifecycle:
 
     def __init__(self, manager):
         self.manager = manager
+        workers = sorted((row.id, row.endpoint, row.host, row.gpu_uuid)
+                         for row in manager.config.workers)
+        identity = json.dumps(workers, separators=(",", ":")).encode()
+        self._pool_key = hashlib.sha256(identity).hexdigest()
+        state_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+        self._state_dir = state_root / "inference-platform" / "worker-lifecycle"
+        self._state_path = self._state_dir / f"{self._pool_key}.json"
+        self._lock_path = self._state_dir / f"{self._pool_key}.lock"
+        self._lock_file = None
+        self._started = False
+        self._recovery_required = False
+        self._current_generations = {}
         self.epoch = uuid4().hex
         self.fence = 0
         self.owner = None
@@ -44,6 +63,160 @@ class WorkerLifecycle:
         self.quarantined = set()
         self.pins = {}
         self.generations = {worker_id: [] for worker_id in manager.workers}
+
+    def _acquire_pool_lock(self):
+        if self._lock_file is not None:
+            return True
+        self._state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self._state_dir, 0o700)
+        lock_file = self._lock_path.open("a+")
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            lock_file.close()
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                self._recovery_required = True
+                return False
+            raise
+        self._lock_file = lock_file
+        return True
+
+    def _read_journal(self):
+        try:
+            state = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as error:
+            raise LifecycleError("Worker lifecycle journal is unreadable.") from error
+        if (not isinstance(state, dict) or state.get("version") != 1
+                or state.get("pool") != self._pool_key or not isinstance(state.get("workers"), dict)):
+            raise LifecycleError("Worker lifecycle journal is invalid.")
+        return state["workers"]
+
+    def _write_journal(self, workers):
+        if self._lock_file is None:
+            raise LifecycleError("Worker pool lock is not held.")
+        if not workers:
+            self._state_path.unlink(missing_ok=True)
+            directory = os.open(self._state_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return
+        payload = json.dumps({"version": 1, "pool": self._pool_key, "workers": workers},
+                             sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        fd, name = tempfile.mkstemp(dir=self._state_dir, prefix=".lifecycle-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self._state_path)
+            directory = os.open(self._state_dir, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+    @staticmethod
+    def _group_is_gone(pgid):
+        if type(pgid) is not int or pgid <= 0:
+            return False
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        return False
+
+    def begin_manager(self):
+        self.manager.accepting = False
+        if self._started:
+            return not self._recovery_required
+        return self.recover()
+
+    def recover(self):
+        """Allow startup only after every journaled prior process group is absent."""
+        if self._started:
+            return True
+        if not self._acquire_pool_lock():
+            return False
+        workers = self._read_journal()
+        remaining = {worker_id: record for worker_id, record in workers.items()
+                     if not isinstance(record, dict) or not self._group_is_gone(record.get("pgid"))}
+        self._write_journal(remaining)
+        self._recovery_required = bool(remaining)
+        self._started = not remaining
+        return self._started
+
+    def worker_starting(self, worker):
+        if not self._started or self._recovery_required:
+            raise LifecycleError("Worker pool recovery is required before startup.")
+        workers = self._read_journal()
+        if worker.definition.id in workers:
+            raise LifecycleError("Worker already has an unresolved process group.")
+        workers[worker.definition.id] = {"generation": worker.generation, "pgid": None}
+        self._write_journal(workers)
+        self._current_generations[worker.definition.id] = worker.generation
+
+    def worker_started(self, worker):
+        worker_id = worker.definition.id
+        generation = self._current_generations.get(worker_id)
+        if generation is None:
+            return
+        process = getattr(worker.engine, "process", None)
+        workers = self._read_journal()
+        record = workers.get(worker_id)
+        if record is None or record.get("generation") != generation:
+            raise LifecycleError("Worker lifecycle journal generation changed.")
+        if process is not None:
+            if record.get("pgid") != process.pid:
+                raise LifecycleError("Process group was not journaled at spawn.")
+        # No process handle on a CPU fake is safe only after its stop is proven.
+
+    def spawned(self, worker, process):
+        """Synchronous write-ahead handoff immediately after Popen, before its first await."""
+        workers = self._read_journal()
+        record = workers.get(worker.definition.id)
+        if (record is None or record.get("generation") != worker.generation
+                or record.get("pgid") is not None or process.pid <= 0):
+            raise LifecycleError("Process spawn does not match the armed generation.")
+        record["pgid"] = process.pid  # start_new_session=True makes the leader its group ID.
+        self._write_journal(workers)
+
+    def worker_stopped(self, worker, *, stop_succeeded=False):
+        worker_id = worker.definition.id
+        generation = self._current_generations.get(worker_id)
+        if generation is None or not self._termination_proven(worker, stop_succeeded):
+            return False
+        workers = self._read_journal()
+        record = workers.get(worker_id)
+        if record is None or record.get("generation") != generation:
+            raise LifecycleError("Worker lifecycle journal generation changed.")
+        if record.get("pgid") is not None and not self._group_is_gone(record["pgid"]):
+            return False
+        workers.pop(worker_id, None)
+        self._write_journal(workers)
+        self._current_generations.pop(worker_id, None)
+        return True
+
+    def finish_manager(self):
+        if self._lock_file is None:
+            return False
+        if self._read_journal():
+            return False
+        self._write_journal({})
+        fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+        self._lock_file.close()
+        self._lock_file = None
+        self._started = False
+        return True
 
     def _owned(self, lease):
         if lease is not self.owner or lease.epoch != self.epoch or lease.fence != self.fence:
@@ -66,7 +239,8 @@ class WorkerLifecycle:
             raise LifecycleError("Lifecycle ownership requires co-located managed workers.")
         if not isinstance(instance_id, str) or not instance_id:
             raise ValueError("Owner instance ID must be a non-empty string.")
-        if self.manager.closing or self.owner is not None or self.pins:
+        if (not self._started or self._recovery_required or self._lock_file is None
+                or self.manager.closing or self.owner is not None or self.pins):
             raise LifecycleError("Worker pool is already owned or has outstanding pins.")
         if not self.transferred and (not self.manager.accepting or any(
                 w.active or w.queue for w in self.manager.workers.values())):
@@ -84,14 +258,21 @@ class WorkerLifecycle:
             return
         self.owner = None
         self.fence += 1
-        for pin in self.pins.values():
-            self.quarantined.add(pin.worker_id)
+        for key, pin in list(self.pins.items()):
+            if pin.possible_dispatch:
+                self.quarantined.add(pin.worker_id)
+            else:
+                self._remove_unexecuted_pin(key, pin)
 
     def manager_stopping(self):
         if self.owner is not None:
             self.owner = None
             self.fence += 1
-        self.quarantined.update(pin.worker_id for pin in self.pins.values())
+        for key, pin in list(self.pins.items()):
+            if pin.possible_dispatch:
+                self.quarantined.add(pin.worker_id)
+            else:
+                self._remove_unexecuted_pin(key, pin)
 
     def pin(self, lease, worker_id, generation, request_id):
         self._owned(lease)
@@ -183,6 +364,8 @@ class WorkerLifecycle:
             generation = worker.generation
             self.draining.add(worker_id)
             self.quarantined.add(worker_id)
+            if worker.state == "ready":
+                worker.state = "draining"
             task = asyncio.create_task(self._drain_worker(worker_id, worker, generation))
             self._drain_tasks[worker_id] = task
         return await asyncio.shield(task)
@@ -190,7 +373,12 @@ class WorkerLifecycle:
     def _termination_proven(self, worker, stop_succeeded=False):
         if isinstance(worker.engine, VLLMEngine):
             cleanup = worker.engine.metadata.get("cleanup", {})
-            return (cleanup.get("stopped") is True and worker.engine.process is None)
+            if cleanup.get("stopped") is True and worker.engine.process is None:
+                return True
+            # No process ever reached the synchronous spawn callback in this live manager.
+            record = self._read_journal().get(worker.definition.id, {})
+            return (stop_succeeded and worker.engine.process is None
+                    and record.get("pgid") is None and record.get("generation") == worker.generation)
         # Local CPU engines must return from stop only after the managed process is gone.
         return stop_succeeded and not worker.engine.is_alive()
 
@@ -208,6 +396,9 @@ class WorkerLifecycle:
         except BaseException:
             self.quarantined.add(worker_id)
             raise
+        if not self.worker_stopped(worker, stop_succeeded=stop_succeeded):
+            self.quarantined.add(worker_id)
+            raise RuntimeError("Worker process-group termination is unproven.")
         self.generations[worker_id].append(generation)
         worker.generation = generation + 1
         for key, pin in list(self.pins.items()):

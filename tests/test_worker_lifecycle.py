@@ -1,11 +1,18 @@
 import asyncio
+import os
+import signal
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.serving_config import load_config
 from src.worker_lifecycle import LifecycleError
+from src.model_router import RouterError
 from src.worker_manager import MultiWorkerManager
-from src.vllm_engine import LOW_MODEL
+from src.vllm_engine import LOW_MODEL, VLLMEngine
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -44,6 +51,13 @@ class Engine:
 
 
 class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state_dir.cleanup)
+        state_env = patch.dict(os.environ, {"XDG_STATE_HOME": self.state_dir.name})
+        state_env.start()
+        self.addCleanup(state_env.stop)
+
     def config(self):
         return load_config(ROOT / "configs/serving-d.json")
 
@@ -96,11 +110,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         first = lifecycle.pin(owner, worker.definition.id, worker.generation, "same")
         self.assertIs(first, lifecycle.pin(owner, worker.definition.id, worker.generation, "same"))
         lifecycle.disconnect(owner)
-        with self.assertRaises(LifecycleError):
-            lifecycle.acquire("replacement")
-        self.assertTrue(lifecycle.snapshot()["workers"][worker.definition.id]["quarantined"])
-        self.assertTrue(lifecycle.release(owner, worker.definition.id, "same", completed=True))
-        self.assertFalse(lifecycle.snapshot()["workers"][worker.definition.id]["quarantined"])
+        self.assertFalse(lifecycle.pins)  # No dispatch was authorized.
         self.assertEqual(lifecycle.acquire("replacement").instance_id, "replacement")
 
     async def test_prepare_failure_releases_unexecuted_pin(self):
@@ -143,14 +153,12 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             owner, worker.definition.id, worker.generation, "blocked", LOW_MODEL, [], 1))
         await entered.wait()
         lifecycle.disconnect(owner)
-        with self.assertRaises(LifecycleError):
-            lifecycle.acquire("replacement")
+        self.assertEqual(lifecycle.acquire("replacement").instance_id, "replacement")
         finish.set()
         with self.assertRaisesRegex(LifecycleError, "Stale"):
             await preparation
         self.assertIsNone(pin.prepared)
         self.assertFalse(lifecycle.pins)
-        self.assertEqual(lifecycle.acquire("replacement").instance_id, "replacement")
 
     async def test_dispatch_marked_before_return_and_unknown_work_retained_until_completion(self):
         manager = await self.manager()
@@ -229,6 +237,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(lifecycle.pins)
         self.assertIsNotNone(pin)
 
+        await manager.shutdown()
         broken = await self.manager(fail_stop=True)
         broken_lifecycle = broken.lifecycle
         broken_worker = self.ready_worker(broken)
@@ -267,6 +276,131 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(manager.lifecycle.snapshot()["ready"])
         with self.assertRaisesRegex(LifecycleError, "Stale"):
             manager.lifecycle.pin(owner, "small-0", 0, "late")
+
+    async def test_restart_rejects_live_group_then_recovers_after_independent_stop(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                                   start_new_session=True, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            old = MultiWorkerManager(self.config(), engine_factory=Engine)
+            self.assertTrue(old.lifecycle.begin_manager())
+            worker = self.ready_worker(old)
+            old.lifecycle.worker_starting(worker)
+            worker.engine.process = process
+            old.lifecycle.spawned(worker, process)
+            old.lifecycle.worker_started(worker)
+            old.lifecycle._lock_file.close()  # Simulate manager death without retiring the group.
+            old.lifecycle._lock_file = None
+            manager = MultiWorkerManager(self.config(), engine_factory=Engine)
+            self.assertFalse(await manager.start())
+            with self.assertRaises(LifecycleError):
+                manager.lifecycle.acquire("new-owner")
+            with self.assertRaises(RouterError):
+                manager.submit(type("Request", (), {"model": LOW_MODEL})(), "native")
+        finally:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+        self.assertTrue(await manager.start())
+        self.assertEqual(manager.lifecycle.acquire("new-owner").instance_id, "new-owner")
+        await manager.shutdown()
+
+    async def test_stop_timeout_does_not_start_overlapping_cleanup(self):
+        entered, finish = asyncio.Event(), asyncio.Event()
+        calls = 0
+
+        class SlowStop(Engine):
+            async def stop(self):
+                nonlocal calls
+                calls += 1
+                entered.set()
+                await finish.wait()
+                await super().stop()
+
+        manager = MultiWorkerManager(self.config(), engine_factory=SlowStop)
+        self.assertTrue(await manager.start())
+        worker = self.ready_worker(manager)
+        owner = manager.lifecycle.acquire("gateway")
+        manager.lifecycle.pin(owner, worker.definition.id, worker.generation, "held")
+        with patch("src.worker_manager.STOP_TIMEOUT", 0.01):
+            first = asyncio.create_task(manager.lifecycle.drain(worker.definition.id, lease=owner))
+            await entered.wait()
+            with self.assertRaises(TimeoutError):
+                await first
+            self.assertEqual(calls, 1)
+            self.assertIn((worker.definition.id, "held"), manager.lifecycle.pins)
+            with self.assertRaises(TimeoutError):
+                await manager.lifecycle.drain(worker.definition.id, lease=owner)
+            self.assertEqual(calls, 1)
+        finish.set()
+        self.assertEqual(await manager.lifecycle.drain(worker.definition.id, lease=owner), 1)
+        self.assertEqual(calls, 1)
+        await manager.shutdown()
+
+    async def test_manager_start_journals_spawn_before_readiness(self):
+        spawned, ready = asyncio.Event(), asyncio.Event()
+
+        class Spawned(Engine):
+            def __init__(self, definition):
+                super().__init__(definition)
+                self.process = None
+
+            async def start(self, model):
+                self.process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                                                start_new_session=True, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL)
+                self.on_spawn(self.process)
+                spawned.set()
+                await ready.wait()
+                await super().start(model)
+
+            async def stop(self):
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=5)
+                await super().stop()
+
+        manager = MultiWorkerManager(self.config(), engine_factory=Spawned)
+        starting = asyncio.create_task(manager.start())
+        try:
+            await asyncio.wait_for(spawned.wait(), 2)
+            worker = self.ready_worker(manager)
+            self.assertEqual(manager.lifecycle._read_journal()[worker.definition.id]["pgid"],
+                             worker.engine.process.pid)
+            self.assertNotEqual(worker.state, "ready")
+            ready.set()
+            self.assertTrue(await starting)
+        finally:
+            ready.set()
+            await starting
+            await manager.shutdown()
+
+    async def test_preflight_failure_without_spawn_clears_live_manager_journal(self):
+        manager = MultiWorkerManager(self.config())
+        with patch.object(VLLMEngine, "start", side_effect=RuntimeError("preflight failed")):
+            self.assertFalse(await manager.start())
+        await manager.shutdown()
+        replacement = MultiWorkerManager(self.config(), engine_factory=Engine)
+        self.assertTrue(await replacement.start())
+        await replacement.shutdown()
+
+    async def test_unknown_start_and_second_manager_fail_closed(self):
+        manager = await self.manager()
+        other = MultiWorkerManager(self.config(), engine_factory=Engine)
+        self.assertFalse(await other.start())
+        with self.assertRaises(LifecycleError):
+            other.lifecycle.acquire("conflict")
+        await manager.shutdown()
+        lifecycle = manager.lifecycle
+        worker = self.ready_worker(manager)
+        self.assertTrue(lifecycle.begin_manager())
+        lifecycle.worker_starting(worker)  # Crash before the spawned PID is journaled.
+        self.assertFalse(lifecycle.finish_manager())
+        lifecycle._lock_file.close()  # Simulate process death, retaining unknown journal.
+        lifecycle._lock_file = None
+        fresh = MultiWorkerManager(self.config(), engine_factory=Engine)
+        self.assertFalse(await fresh.start())
+        with self.assertRaises(LifecycleError):
+            fresh.lifecycle.acquire("unsafe")
+        fresh.lifecycle._lock_file.close()
 
     async def test_remote_worker_lifecycle_is_rejected(self):
         manager = MultiWorkerManager(self.config(), engine_factory=Engine, mode="remote")

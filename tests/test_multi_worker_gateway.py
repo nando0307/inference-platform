@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -62,6 +63,11 @@ class SlowDelivery:
 
 class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        state_env = patch.dict(os.environ, {"XDG_STATE_HOME": state_dir.name})
+        state_env.start()
+        self.addCleanup(state_env.stop)
         self.config = load_config(ROOT / "configs/serving-b.json")
         self.tokens = {row.service_token_env: f"internal-{row.id}" for row in self.config.workers}
         self.tokens["INFERENCE_API_TOKEN"] = "CLIENT-SECRET"
@@ -209,6 +215,7 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/ready")).json(), {"status": "ready"})
 
     async def test_explicit_mode_starts_the_configured_worker_pool(self):
+        await self.app.state.manager.shutdown()  # One manager owns this pool at a time.
         app = create_app(config=self.config, worker_engine_factory=FakeWorkerEngine, mode="local")
         async with app.router.lifespan_context(app):
             manager = app.state.manager
@@ -216,6 +223,7 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(manager.readiness()["ready"])
 
     async def test_stream_deadline_reports_request_timeout_and_keeps_replica(self):
+        await self.app.state.manager.shutdown()  # The alternate app takes over this pool.
         config = replace(self.config, workers=tuple(
             replace(row, request_timeout_s=0.1) for row in self.config.workers))
         stall = asyncio.Event()

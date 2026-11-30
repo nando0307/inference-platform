@@ -133,6 +133,9 @@ class MultiWorkerManager:
             engine_factory = (lambda definition: VLLMEngine(worker=definition)) if mode == "local" else RemoteWorkerEngine
         self.workers = {row.id: Worker(row, engine_factory(row)) for row in config.workers}
         self.lifecycle = WorkerLifecycle(self)
+        if mode == "local":
+            for worker in self.workers.values():
+                worker.engine.on_spawn = lambda process, worker=worker: self.lifecycle.spawned(worker, process)
         self.accepting = True
         self.closing = False
         self.tasks = set()
@@ -187,14 +190,12 @@ class MultiWorkerManager:
         return next(model.revision for model in self.config.models.values() if model.id == model_id)
 
     async def _stop_worker(self, worker):
-        if worker.stop_task is not None and worker.stop_task.done() and (
-                worker.stop_task.cancelled() or worker.stop_task.exception() is not None):
+        if worker.stop_task is not None and worker.stop_task.done() and worker.stop_task.exception() is not None:
             worker.stop_task = None
         if worker.stop_task is None:
             async def stop():
                 try:
-                    async with asyncio.timeout(STOP_TIMEOUT):
-                        await worker.engine.stop()
+                    await worker.engine.stop()
                     if worker.state != "unavailable" or self.closing:
                         worker.state = "stopped"
                 except BaseException:
@@ -202,18 +203,22 @@ class MultiWorkerManager:
                     self.cleanup_error = True
                     raise
             worker.stop_task = asyncio.create_task(stop())
-        await asyncio.shield(worker.stop_task)
+        await asyncio.wait_for(asyncio.shield(worker.stop_task), STOP_TIMEOUT)
         if self.closing and worker.state == "unavailable":
             worker.state = "stopped"
 
     async def start(self):
-        if self.closing:
+        if self.closing or (self.mode == "local" and not self.lifecycle.begin_manager()):
             return False
 
         async def start_worker(worker):
             try:
+                if self.mode == "local":
+                    self.lifecycle.worker_starting(worker)
                 async with asyncio.timeout(worker.definition.startup_timeout_s):
                     await worker.engine.start(worker.definition.model)
+                if self.mode == "local":
+                    self.lifecycle.worker_started(worker)
                 if self.closing:
                     return
                 if worker.engine.model != worker.definition.model or not worker.engine.is_alive():
@@ -242,6 +247,7 @@ class MultiWorkerManager:
             return False
         self.health_task = asyncio.create_task(self._health_loop(), name="multi-gpu-worker-health")
         self.metrics_task = asyncio.create_task(self._metrics_loop(), name="vllm-metrics-poll")
+        self.accepting = not self.lifecycle.transferred
         return any(w.state == "ready" for w in self.workers.values())
 
     @staticmethod
@@ -616,7 +622,16 @@ class MultiWorkerManager:
                     await asyncio.sleep(0.01)
         except TimeoutError:
             self.cleanup_error = True
-        await asyncio.gather(*(self._stop_worker(worker) for worker in self.workers.values()),
-                             return_exceptions=True)
+        if self.mode == "local" and self.lifecycle._lock_file is not None:
+            stopped = await asyncio.gather(*(self.lifecycle.drain(worker.definition.id)
+                                            for worker in self.workers.values()), return_exceptions=True)
+        else:
+            stopped = await asyncio.gather(*(self._stop_worker(worker)
+                                            for worker in self.workers.values()), return_exceptions=True)
+        if any(isinstance(result, BaseException) for result in stopped):
+            self.cleanup_error = True
+        if (self.mode == "local" and self.lifecycle._lock_file is not None
+                and not self.cleanup_error and not self.lifecycle.finish_manager()):
+            self.cleanup_error = True
         if self.cleanup_error:
             raise RuntimeError("At least one worker process group failed cleanup.")
