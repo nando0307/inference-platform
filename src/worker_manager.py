@@ -256,6 +256,7 @@ class MultiWorkerManager:
     async def _retire_failed_worker(self, worker):
         if self.mode == "local" and not worker.engine.is_alive():
             try:
+                await self._stop_worker(worker)
                 await self.lifecycle.drain(worker.definition.id)
             except Exception:
                 pass
@@ -620,12 +621,17 @@ class MultiWorkerManager:
         for worker in self.workers.values():
             self._fail_queued(worker, "not_ready")
         for task in list(self.tasks):
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         if self.tasks:
             done, pending = await asyncio.wait(self.tasks, timeout=DRAIN_TIMEOUT)
             await asyncio.gather(*done, return_exceptions=True)
             if pending:
                 self.cleanup_error = True
+        if any(lease.prepare_task is not None and not lease.prepare_task.done()
+               for worker in self.workers.values()
+               for lease in (*worker.active, *worker.queue)):
+            self.cleanup_error = True
         for worker in self.workers.values():
             for lease in list(worker.active):
                 if lease.task and lease.task is not asyncio.current_task():
