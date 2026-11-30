@@ -161,6 +161,8 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await lifecycle.prepare(owner, worker.definition.id, worker.generation, "dispatched", LOW_MODEL, [], 1)
         self.assertIs(pin, lifecycle.authorize_dispatch(owner, worker.definition.id, worker.generation, "dispatched"))
         self.assertTrue(pin.possible_dispatch)
+        with self.assertRaisesRegex(LifecycleError, "not current"):
+            lifecycle.authorize_dispatch(owner, worker.definition.id, worker.generation, "dispatched")
         self.assertFalse(lifecycle.release(owner, worker.definition.id, "dispatched"))
         lifecycle.disconnect(owner)
         self.assertFalse(lifecycle.release(owner, worker.definition.id, "dispatched"))

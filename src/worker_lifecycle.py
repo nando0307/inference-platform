@@ -150,7 +150,7 @@ class WorkerLifecycle:
         worker = self._worker(worker_id)
         pin = self.pins.get((worker_id, request_id))
         if (pin is None or pin.owner is not lease or pin.generation != generation
-                or pin.prepared is None or worker.generation != generation
+                or pin.prepared is None or pin.possible_dispatch or worker.generation != generation
                 or not self._ready(worker_id, worker)):
             raise LifecycleError("Dispatch authorization is not current.")
         # Record possible execution synchronously before granting permission.
