@@ -356,9 +356,6 @@ class WorkerLifecycle:
             self._owned(lease)
         worker = self._worker(worker_id)
         task = self._drain_tasks.get(worker_id)
-        if task is not None and task.done() and task.exception() is None and self.manager.closing:
-            self._drain_tasks.pop(worker_id, None)
-            task = None
         if task is not None and task.done() and (
                 task.cancelled() or task.exception() is not None):
             task = None
