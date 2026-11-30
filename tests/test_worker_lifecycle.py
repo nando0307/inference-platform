@@ -251,6 +251,9 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await broken_lifecycle.drain(broken_worker.definition.id, lease=broken_owner),
                          broken_worker.generation)
         self.assertFalse(broken_lifecycle.pins)
+        for item in broken.workers.values():
+            item.engine.fail_stop = False
+        await broken.shutdown()  # A failed first stop must not poison verified recovery.
 
     async def test_disconnected_uncertain_work_recovers_only_after_generation_stop(self):
         manager = await self.manager()

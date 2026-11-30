@@ -200,7 +200,6 @@ class MultiWorkerManager:
                         worker.state = "stopped"
                 except BaseException:
                     worker.state = "cleanup_failed"
-                    self.cleanup_error = True
                     raise
             worker.stop_task = asyncio.create_task(stop())
         await asyncio.wait_for(asyncio.shield(worker.stop_task), STOP_TIMEOUT)
