@@ -356,6 +356,9 @@ class WorkerLifecycle:
             self._owned(lease)
         worker = self._worker(worker_id)
         task = self._drain_tasks.get(worker_id)
+        if task is not None and task.done() and task.exception() is None and self.manager.closing:
+            self._drain_tasks.pop(worker_id, None)
+            task = None
         if task is not None and task.done() and (
                 task.cancelled() or task.exception() is not None):
             task = None
@@ -386,7 +389,7 @@ class WorkerLifecycle:
         try:
             stop_succeeded = False
             try:
-                if worker.engine.is_alive():
+                if worker.engine.is_alive() or self.manager.closing:
                     await self.manager._stop_worker(worker)
                     stop_succeeded = True
             except BaseException:
