@@ -377,8 +377,8 @@ class WorkerLifecycle:
                 return True
             # No process ever reached the synchronous spawn callback in this live manager.
             record = self._read_journal().get(worker.definition.id, {})
-            return (stop_succeeded and worker.engine.process is None
-                    and record.get("pgid") is None and record.get("generation") == worker.generation)
+            return (worker.engine.process is None and record.get("pgid") is None
+                    and record.get("generation") == worker.generation)
         # A locally managed engine that is already dead needs no additional stop call.
         return not worker.engine.is_alive()
 

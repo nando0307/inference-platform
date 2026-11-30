@@ -480,6 +480,8 @@ class MultiWorkerManager:
         outcome = outcome or ("completed" if completed else "failed")
         self.cancel_waiting(lease, outcome)
         if lease not in worker.active:
+            if not completed and lease.dispatched and not self.closing:
+                await self._retire_failed_worker(worker)
             return
         if lease.upstream is not None:
             try:
