@@ -238,6 +238,10 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await broken_lifecycle.drain(broken_worker.definition.id, lease=broken_owner)
         self.assertIn((broken_worker.definition.id, "unknown"), broken_lifecycle.pins)
         self.assertTrue(broken_lifecycle.snapshot()["workers"][broken_worker.definition.id]["quarantined"])
+        broken_worker.engine.fail_stop = False
+        self.assertEqual(await broken_lifecycle.drain(broken_worker.definition.id, lease=broken_owner),
+                         broken_worker.generation)
+        self.assertFalse(broken_lifecycle.pins)
 
     async def test_disconnected_uncertain_work_recovers_only_after_generation_stop(self):
         manager = await self.manager()

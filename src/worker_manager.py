@@ -187,6 +187,9 @@ class MultiWorkerManager:
         return next(model.revision for model in self.config.models.values() if model.id == model_id)
 
     async def _stop_worker(self, worker):
+        if worker.stop_task is not None and worker.stop_task.done() and (
+                worker.stop_task.cancelled() or worker.stop_task.exception() is not None):
+            worker.stop_task = None
         if worker.stop_task is None:
             async def stop():
                 try:
