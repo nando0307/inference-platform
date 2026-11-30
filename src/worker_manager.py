@@ -16,6 +16,7 @@ from .measurements import DurationWindow, parse_vllm_metrics
 from .serving_config import ServingConfig
 from .routing import Candidate, select
 from .vllm_engine import VLLMEngine
+from .worker_lifecycle import WorkerLifecycle
 
 _nvml_initialized = False
 
@@ -131,6 +132,7 @@ class MultiWorkerManager:
         if engine_factory is None:
             engine_factory = (lambda definition: VLLMEngine(worker=definition)) if mode == "local" else RemoteWorkerEngine
         self.workers = {row.id: Worker(row, engine_factory(row)) for row in config.workers}
+        self.lifecycle = WorkerLifecycle(self)
         self.accepting = True
         self.closing = False
         self.tasks = set()
@@ -573,6 +575,7 @@ class MultiWorkerManager:
     async def shutdown(self):
         self.accepting = False
         self.closing = True
+        self.lifecycle.manager_stopping()
         if self.shutdown_task is None:
             self.shutdown_task = asyncio.create_task(self._shutdown())
         await asyncio.shield(self.shutdown_task)
