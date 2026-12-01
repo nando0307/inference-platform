@@ -32,6 +32,7 @@ Run the CPU test suite with:
 ## Project guides
 
 - [Request routing](docs/request-routing.md): static worker policies, admission behavior, and CPU-only simulation.
+- [Local worker lifecycle recovery](docs/worker-lifecycle-recovery.md): GPU ownership locks, restart recovery, and cleanup behavior.
 - [Adaptive placement](docs/adaptive-placement.md): placement planning and its constraints.
 - [Workload generator](docs/workload-generator.md): reproducible workload generation.
 - [Modal T4 lab operator guide](docs/modal-t4-lab.md): pinned one-T4 validation workflow.
