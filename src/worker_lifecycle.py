@@ -290,7 +290,7 @@ class WorkerLifecycle:
         return (not self.manager.closing and worker.state == "ready"
                 and worker_id not in self.draining and worker_id not in self.quarantined)
 
-    def acquire(self, instance_id):
+    def acquire(self, instance_id, *, native=False):
         if self.manager.mode != "local":
             raise LifecycleError("Lifecycle ownership requires co-located managed workers.")
         if not isinstance(instance_id, str) or not instance_id:
@@ -298,13 +298,17 @@ class WorkerLifecycle:
         if (not self._started or self._recovery_required or self._lock_file is None
                 or self.manager.closing or self.owner is not None or self.pins):
             raise LifecycleError("Worker pool is already owned or has outstanding pins.")
-        if not self.transferred and (not self.manager.accepting or any(
+        if native:
+            if not self.manager.accepting or self.transferred:
+                raise LifecycleError("Native admission is fenced.")
+        elif not self.transferred and (not self.manager.accepting or any(
                 w.active or w.queue for w in self.manager.workers.values())):
             raise LifecycleError("Native admission is not quiescent.")
         lease = OwnerLease(instance_id, self.epoch, self.fence + 1, uuid4().hex)
         # No await between quiescence validation, native admission fencing, and ownership.
-        self.manager.accepting = False
-        self.transferred = True
+        if not native:
+            self.manager.accepting = False
+            self.transferred = True
         self.fence = lease.fence
         self.owner = lease
         return lease

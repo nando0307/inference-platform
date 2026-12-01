@@ -32,7 +32,8 @@ async def simulate(policy, scenario, seed=17):
     config = load_config(CONFIG)
     config = replace(config, policy=policy, workers=tuple(replace(w, capacity_weight=3)
         if scenario == "uneven-capacity" and w.id == "small-0" else w for w in config.workers))
-    manager = MultiWorkerManager(config, engine_factory=SimulatedEngine)
+    # Virtual routing never starts workers or acquires physical GPU lifecycle locks.
+    manager = MultiWorkerManager(config, engine_factory=SimulatedEngine, mode="remote")
     for worker in manager.workers.values():
         worker.state = "ready"
     rate = 20 if scenario == "saturation" else 6

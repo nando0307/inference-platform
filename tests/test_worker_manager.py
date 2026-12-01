@@ -486,8 +486,10 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*manager.tasks, return_exceptions=True)
         self.assertFalse(lease.worker.active)
         self.assertFalse(manager.tasks)
-        with self.assertRaisesRegex(RuntimeError, "cleanup"):
-            await manager.shutdown()
+        await manager.shutdown()
+        self.assertTrue(manager.cleanup_error)
+        self.assertTrue(manager.shutdown_incomplete)
+        self.assertFalse(manager.cleanup_pending)
 
     async def test_stop_timeout_is_reported_without_duplicate_cleanup(self):
         class StuckEngine(FakeEngine):

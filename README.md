@@ -39,7 +39,7 @@ Run the CPU test suite with:
 - [Results summary](logs/results-summary.md): scoped experiment results and caveats.
 - [Learning log](logs/practice.md) and [roadmap](plan.md): detailed history and remaining learning work.
 
-The lifecycle recovery module currently provides ownership and cleanup controls for lifecycle-managed operations. Standard gateway requests still use the native lease path and do not yet create lifecycle pins or dispatch authorizations, so gateway work is not yet covered by lifecycle-level disconnect accounting. See the lifecycle recovery guide for deployment and recovery constraints.
+For locally managed workers, the gateway keeps native admission in `MultiWorkerManager.submit()` and pins each admitted lease to its worker generation before preparation. Dispatch requires lifecycle authorization; confirmed completion releases the pin, while an uncertain dispatched request (including a disconnect) requires generation retirement before its pin can clear. Shutdown retries track current cleanup separately from sticky prior failure evidence. See [local worker lifecycle recovery](docs/worker-lifecycle-recovery.md) for deployment and recovery constraints; remote workers do not use local GPU lifecycle ownership.
 
 ## Optional GPU and multi-worker experiments
 

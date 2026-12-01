@@ -89,7 +89,8 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         manager = await self.manager()
         worker = self.ready_worker(manager)
         native = manager.submit(type("Request", (), {"model": LOW_MODEL, "messages": [], "max_tokens": 1})(), "native")
-        with self.assertRaisesRegex(LifecycleError, "quiescent"):
+        self.assertIn((worker.definition.id, "native"), manager.lifecycle.pins)
+        with self.assertRaisesRegex(LifecycleError, "already owned"):
             self.acquire(manager)
         await native.ready
         await manager.release(native, True)
@@ -319,12 +320,16 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         manager = await self.manager(fail_stop=True)
         with self.assertRaisesRegex(RuntimeError, "cleanup"):
             await manager.shutdown()
+        self.assertTrue(manager.cleanup_error)
+        self.assertTrue(manager.cleanup_pending)
 
         for worker in manager.workers.values():
             worker.engine.fail_stop = False
         await manager.shutdown()
 
         self.assertIsNone(manager.shutdown_task.exception())
+        self.assertTrue(manager.cleanup_error)  # Failure history survives verified recovery.
+        self.assertFalse(manager.cleanup_pending)  # Current cleanup has succeeded.
         self.assertIsNone(manager.lifecycle._lock_file)
 
     async def test_shutdown_invalidates_readiness_and_old_owner(self):

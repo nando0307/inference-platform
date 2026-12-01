@@ -133,6 +133,7 @@ class MultiWorkerManager:
             engine_factory = (lambda definition: VLLMEngine(worker=definition)) if mode == "local" else RemoteWorkerEngine
         self.workers = {row.id: Worker(row, engine_factory(row)) for row in config.workers}
         self.lifecycle = WorkerLifecycle(self)
+        self.gateway_owner = None
         if mode == "local":
             for worker in self.workers.values():
                 worker.engine.on_spawn = lambda process, worker=worker: self.lifecycle.spawned(worker, process)
@@ -144,6 +145,7 @@ class MultiWorkerManager:
         self.shutdown_task = None
         self.cleanup_error = None
         self.shutdown_incomplete = False
+        self.cleanup_pending = False
         self.events = deque(maxlen=2048)
         interval = float(os.environ.get("VLLM_METRICS_INTERVAL_S", "5"))
         if not math.isfinite(interval) or not 1 <= interval <= 60:
@@ -388,6 +390,14 @@ class MultiWorkerManager:
         lease = Lease(request_id, body, asyncio.get_running_loop().create_future())
         lease.ready.add_done_callback(_observe)
         lease.worker, lease.generation = worker, worker.generation
+        if self.mode == "local":
+            try:
+                if self.gateway_owner is None:
+                    self.gateway_owner = self.lifecycle.acquire("gateway", native=True)
+                self.lifecycle.pin(self.gateway_owner, worker.definition.id, worker.generation, request_id)
+            except Exception:
+                self._release_gateway_owner()
+                raise RouterError(503, "not_ready", "The selected worker became unavailable.") from None
         if len(worker.active) < worker.definition.max_sequences:
             worker.active.add(lease)
         else:
@@ -403,13 +413,31 @@ class MultiWorkerManager:
         task.add_done_callback(self.tasks.discard)
         return lease
 
+    def _release_gateway_owner(self):
+        if self.gateway_owner is not None and not self.lifecycle.pins:
+            self.lifecycle.disconnect(self.gateway_owner)
+            self.gateway_owner = None
+
+    def authorize_dispatch(self, lease):
+        if self.mode == "local":
+            try:
+                self.lifecycle.authorize_dispatch(self.gateway_owner, lease.worker.definition.id,
+                                                  lease.generation, lease.request_id)
+            except Exception:
+                raise RouterError(503, "not_ready", "The selected worker became unavailable.") from None
+
     async def _prepare(self, lease):
         worker = lease.worker
         try:
-            lease.prepared = await worker.engine.prepare(
-                lease.request.model, [message.model_dump() for message in lease.request.messages],
-                lease.request.max_tokens,
-            )
+            prepare = (self.lifecycle.prepare(self.gateway_owner, worker.definition.id,
+                                              lease.generation, lease.request_id,
+                                              lease.request.model,
+                                              [message.model_dump() for message in lease.request.messages],
+                                              lease.request.max_tokens)
+                       if self.mode == "local" else worker.engine.prepare(
+                           lease.request.model, [message.model_dump() for message in lease.request.messages],
+                           lease.request.max_tokens))
+            lease.prepared = await prepare
             while lease in worker.queue:
                 worker.available.clear()
                 if lease not in worker.queue:
@@ -445,6 +473,9 @@ class MultiWorkerManager:
                         self._fail_queued(worker, "not_ready")
                 lease.ready.set_exception(public)
             worker.requests["failed"] += 1
+            if self.mode == "local":
+                self.lifecycle.release(self.gateway_owner, worker.definition.id, lease.request_id)
+                self._release_gateway_owner()
             worker.available.set()
 
     def cancel_waiting(self, lease, outcome="canceled"):
@@ -466,6 +497,9 @@ class MultiWorkerManager:
             if not lease.ready.done():
                 lease.ready.cancel()
             worker.requests[outcome] += 1
+            if self.mode == "local":
+                self.lifecycle.release(self.gateway_owner, worker.definition.id, lease.request_id)
+                self._release_gateway_owner()
             self.emit("canceled", worker, request_id=lease.request_id)
             worker.available.set()
 
@@ -481,6 +515,9 @@ class MultiWorkerManager:
             lease = worker.queue.popleft()
             failed = True
             worker.requests["failed"] += 1
+            if self.mode == "local":
+                self.lifecycle.release(self.gateway_owner, worker.definition.id, lease.request_id)
+                self._release_gateway_owner()
             if not lease.ready.done():
                 lease.ready.set_exception(RouterError(503, code, "The selected worker became unavailable."))
             task = lease.prepare_task
@@ -514,7 +551,20 @@ class MultiWorkerManager:
             worker.tokens["prompt"] += lease.usage["prompt_tokens"]
             worker.tokens["completion"] += lease.usage["completion_tokens"]
         self.emit("released", worker, request_id=lease.request_id, outcome=outcome)
-        if not completed and lease.dispatched and not self.closing:
+        uncertain = False
+        if self.mode == "local":
+            uncertain = not self.lifecycle.release(self.gateway_owner, worker.definition.id,
+                                                   lease.request_id, completed=completed)
+            self._release_gateway_owner()
+        if uncertain and not self.closing:
+            worker.state = "unavailable"
+            worker.last_error = "completion_unconfirmed"
+            self._fail_queued(worker, "not_ready")
+            for other in list(worker.active):
+                if other.task and other.task is not asyncio.current_task():
+                    other.task.cancel()
+            await self._retire_failed_worker(worker)
+        elif not completed and lease.dispatched and not self.closing:
             if self.mode == "local" and not worker.engine.is_alive():
                 worker.state = "unavailable"
                 worker.last_error = "process_exited"
@@ -617,7 +667,7 @@ class MultiWorkerManager:
         await asyncio.shield(self.shutdown_task)
 
     async def _shutdown(self):
-        self.cleanup_error = False
+        self.cleanup_pending = False
         for task in self.startup_tasks:
             task.cancel()
         if self.startup_tasks:
@@ -625,7 +675,7 @@ class MultiWorkerManager:
             await asyncio.gather(*done, return_exceptions=True)
             if pending:
                 self.shutdown_incomplete = True
-                self.cleanup_error = True
+                self.cleanup_pending = True
         if self.health_task:
             self.health_task.cancel()
             await asyncio.gather(self.health_task, return_exceptions=True)
@@ -642,12 +692,12 @@ class MultiWorkerManager:
             await asyncio.gather(*done, return_exceptions=True)
             if pending:
                 self.shutdown_incomplete = True
-                self.cleanup_error = True
+                self.cleanup_pending = True
         if any(lease.prepare_task is not None and not lease.prepare_task.done()
                for worker in self.workers.values()
                for lease in (*worker.active, *worker.queue)):
             self.shutdown_incomplete = True
-            self.cleanup_error = True
+            self.cleanup_pending = True
         for worker in self.workers.values():
             for lease in list(worker.active):
                 if lease.task and lease.task is not asyncio.current_task():
@@ -658,7 +708,7 @@ class MultiWorkerManager:
                     await asyncio.sleep(0.01)
         except TimeoutError:
             self.shutdown_incomplete = True
-            self.cleanup_error = True
+            self.cleanup_pending = True
         if self.mode == "local" and self.lifecycle._lock_file is not None:
             stopped = await asyncio.gather(*(self.lifecycle.drain(worker.definition.id)
                                             for worker in self.workers.values()), return_exceptions=True)
@@ -666,10 +716,10 @@ class MultiWorkerManager:
             stopped = await asyncio.gather(*(self._stop_worker(worker)
                                             for worker in self.workers.values()), return_exceptions=True)
         if any(isinstance(result, BaseException) for result in stopped):
-            self.cleanup_error = True
+            self.cleanup_pending = True
         if (self.mode == "local" and self.lifecycle._lock_file is not None
-                and not self.cleanup_error and not self.lifecycle.finish_manager()):
-            self.cleanup_error = True
-        self.cleanup_error = self.cleanup_error or self.shutdown_incomplete
-        if self.cleanup_error:
+                and not self.cleanup_pending and not self.lifecycle.finish_manager()):
+            self.cleanup_pending = True
+        self.cleanup_error = bool(self.cleanup_error or self.cleanup_pending)
+        if self.cleanup_pending:
             raise RuntimeError("At least one worker process group failed cleanup.")
