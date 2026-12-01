@@ -78,6 +78,7 @@ class VLLMEngine:
         self.worker = worker
         self.model = None
         self.process = None
+        self.on_spawn = None
         self.events = deque(maxlen=256)
         self.metadata = {}
         self._tokenizers = {}
@@ -196,6 +197,8 @@ class VLLMEngine:
                 )},
             }
             self.process = subprocess.Popen(command, start_new_session=True, env=child_env)
+            if self.on_spawn is not None:
+                self.on_spawn(self.process)
             auth = {"authorization": f"Bearer {token}"} if token else {}
             async with asyncio.timeout(max(0.001, self.startup_timeout - (perf_counter() - started))):
                 async with httpx.AsyncClient(timeout=2, trust_env=False) as client:
