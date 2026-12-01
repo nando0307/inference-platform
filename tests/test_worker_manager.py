@@ -1,4 +1,6 @@
 import asyncio
+import os
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +53,13 @@ class FakeEngine:
 
 
 class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        state_env = patch.dict(os.environ, {"XDG_STATE_HOME": state_dir.name})
+        state_env.start()
+        self.addCleanup(state_env.stop)
+
     def config(self, placement):
         return load_config(ROOT / f"configs/serving-{placement.lower()}.json")
 
@@ -437,6 +446,7 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_shutdown_timeout_reports_failure_and_stops_once(self):
         manager = MultiWorkerManager(self.config("D"), engine_factory=FakeEngine)
+        self.addCleanup(lambda: manager.lifecycle._lock_file and manager.lifecycle._lock_file.close())
         await manager.start()
         lease = manager.submit(request(), "stuck")
         await lease.ready
@@ -463,6 +473,7 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
                 return await super().prepare(model, messages, max_tokens)
 
         manager = MultiWorkerManager(self.config("D"), engine_factory=SlowPrepare)
+        self.addCleanup(lambda: manager.lifecycle._lock_file and manager.lifecycle._lock_file.close())
         await manager.start()
         lease = manager.submit(request(), "stuck-prepare")
         await asyncio.wait_for(preparing.wait(), 1)
@@ -475,8 +486,10 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(*manager.tasks, return_exceptions=True)
         self.assertFalse(lease.worker.active)
         self.assertFalse(manager.tasks)
-        with self.assertRaisesRegex(RuntimeError, "cleanup"):
-            await manager.shutdown()
+        await manager.shutdown()
+        self.assertTrue(manager.cleanup_error)
+        self.assertTrue(manager.shutdown_incomplete)
+        self.assertFalse(manager.cleanup_pending)
 
     async def test_stop_timeout_is_reported_without_duplicate_cleanup(self):
         class StuckEngine(FakeEngine):
@@ -485,11 +498,12 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.Event().wait()
 
         manager = MultiWorkerManager(self.config("D"), engine_factory=StuckEngine)
+        self.addCleanup(lambda: manager.lifecycle._lock_file and manager.lifecycle._lock_file.close())
         await manager.start()
         with patch("src.worker_manager.STOP_TIMEOUT", 0.01):
             with self.assertRaisesRegex(RuntimeError, "cleanup"):
                 await asyncio.wait_for(manager.shutdown(), 1)
-        self.assertTrue(all(w.state == "cleanup_failed" and w.engine.stops == 1
+        self.assertTrue(all(w.definition.id in manager.lifecycle.quarantined and w.engine.stops == 1
                             for w in manager.workers.values()))
         with self.assertRaisesRegex(RuntimeError, "cleanup"):
             await manager.shutdown()

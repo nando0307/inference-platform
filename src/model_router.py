@@ -629,6 +629,8 @@ async def _complete(request, lease):
         "POST", engine.base_url.rstrip("/") + "/v1/chat/completions",
         json=payload, headers=headers,
     )
+    if worker is not None:
+        request.app.state.manager.authorize_dispatch(lease)
     lease.dispatched = True
     lease.upstream = await client.send(upstream, stream=True)
     if lease.upstream.status_code != 200:

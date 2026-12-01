@@ -32,11 +32,14 @@ Run the CPU test suite with:
 ## Project guides
 
 - [Request routing](docs/request-routing.md): static worker policies, admission behavior, and CPU-only simulation.
+- [Local worker lifecycle recovery](docs/worker-lifecycle-recovery.md): GPU ownership locks, restart recovery, and cleanup behavior.
 - [Adaptive placement](docs/adaptive-placement.md): placement planning and its constraints.
 - [Workload generator](docs/workload-generator.md): reproducible workload generation.
 - [Modal T4 lab operator guide](docs/modal-t4-lab.md): pinned one-T4 validation workflow.
 - [Results summary](logs/results-summary.md): scoped experiment results and caveats.
 - [Learning log](logs/practice.md) and [roadmap](plan.md): detailed history and remaining learning work.
+
+For locally managed workers, the gateway keeps native admission in `MultiWorkerManager.submit()` and pins each admitted lease to its worker generation before preparation. Dispatch requires lifecycle authorization; confirmed completion releases the pin, while an uncertain dispatched request (including a disconnect) requires generation retirement before its pin can clear. Shutdown retries track current cleanup separately from sticky prior failure evidence. See [local worker lifecycle recovery](docs/worker-lifecycle-recovery.md) for deployment and recovery constraints; remote workers do not use local GPU lifecycle ownership.
 
 ## Optional GPU and multi-worker experiments
 

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -62,6 +63,11 @@ class SlowDelivery:
 
 class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(state_dir.cleanup)
+        state_env = patch.dict(os.environ, {"XDG_STATE_HOME": state_dir.name})
+        state_env.start()
+        self.addCleanup(state_env.stop)
         self.config = load_config(ROOT / "configs/serving-b.json")
         self.tokens = {row.service_token_env: f"internal-{row.id}" for row in self.config.workers}
         self.tokens["INFERENCE_API_TOKEN"] = "CLIENT-SECRET"
@@ -159,6 +165,20 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertTrue(all(w.inflight == 0 for w in manager.workers.values()))
 
+    async def test_failed_queued_admission_drops_unexecuted_pin(self):
+        manager = self.app.state.manager
+        worker = manager.workers["small-0"]
+        manager.workers["small-1"].state = "draining"
+        leases = [manager.submit(self.request(), str(index)) for index in range(4)]
+        self.assertEqual(len(worker.queue), 2)
+        manager.fail("health_check_failed", exclude=leases[0])
+        self.assertEqual(set(manager.lifecycle.pins), {(worker.definition.id, "0"),
+                                                        (worker.definition.id, "1")})
+        for lease in leases[:2]:
+            manager.cancel_waiting(lease)
+        self.assertFalse(manager.lifecycle.pins)
+        await asyncio.sleep(0)
+
     async def test_concurrent_admissions_and_prepare_failure_release(self):
         manager = self.app.state.manager
         manager.config = replace(manager.config, policy="round-robin")
@@ -197,25 +217,46 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
 
     async def test_model_dispatch_credentials_and_openai_response(self):
-        for model in (LOW_MODEL, HIGH_MODEL):
-            response = await self.post(model)
-            self.assertEqual(response.status_code, 200, response.text)
-            self.assertEqual(response.json()["model"], model)
-            self.assertEqual(response.json()["choices"][0]["message"]["content"], "hello")
-            self.assertEqual(response.json()["usage"]["total_tokens"], 4)
+        manager = self.app.state.manager
+        prepared, authorized = [], []
+        prepare, authorize = manager.lifecycle.prepare, manager.lifecycle.authorize_dispatch
+
+        async def tracked_prepare(owner, worker_id, generation, request_id, *args):
+            self.assertIn((worker_id, request_id), manager.lifecycle.pins)
+            prepared.append(request_id)
+            return await prepare(owner, worker_id, generation, request_id, *args)
+
+        def tracked_authorize(owner, worker_id, generation, request_id):
+            self.assertIn(request_id, prepared)
+            authorized.append(request_id)
+            return authorize(owner, worker_id, generation, request_id)
+
+        with patch.object(manager.lifecycle, "prepare", tracked_prepare), patch.object(
+                manager.lifecycle, "authorize_dispatch", tracked_authorize):
+            for model in (LOW_MODEL, HIGH_MODEL):
+                response = await self.post(model)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["model"], model)
+                self.assertEqual(response.json()["choices"][0]["message"]["content"], "hello")
+                self.assertEqual(response.json()["usage"]["total_tokens"], 4)
+        self.assertEqual(len(prepared), 2)
+        self.assertEqual(authorized, prepared)
+        self.assertFalse(manager.lifecycle.pins)
         self.assertEqual([row[2] for row in self.forwarded], [LOW_MODEL, HIGH_MODEL])
         self.assertEqual([row[1] for row in self.forwarded], ["Bearer internal-small-0", "Bearer internal-large-0"])
         self.assertNotIn("CLIENT-SECRET", str(self.forwarded))
         self.assertEqual((await self.client.get("/ready")).json(), {"status": "ready"})
 
     async def test_explicit_mode_starts_the_configured_worker_pool(self):
+        await self.app.state.manager.shutdown()  # One manager owns this pool at a time.
         app = create_app(config=self.config, worker_engine_factory=FakeWorkerEngine, mode="local")
         async with app.router.lifespan_context(app):
             manager = app.state.manager
             self.assertEqual(set(manager.workers), {row.id for row in self.config.workers})
             self.assertTrue(manager.readiness()["ready"])
 
-    async def test_stream_deadline_reports_request_timeout_and_keeps_replica(self):
+    async def test_stream_deadline_reports_request_timeout_and_retires_generation(self):
+        await self.app.state.manager.shutdown()  # The alternate app takes over this pool.
         config = replace(self.config, workers=tuple(
             replace(row, request_timeout_s=0.1) for row in self.config.workers))
         stall = asyncio.Event()
@@ -254,10 +295,11 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('"code": "request_timeout"', response.text)
             manager = app.state.manager
             worker = manager.workers["small-0"]
-            self.assertEqual(worker.state, "ready")
+            self.assertEqual(worker.state, "unavailable")
             self.assertEqual(worker.engine.starts, 1)
-            self.assertEqual(worker.engine.stops, 0)
-            self.assertIsNone(worker.last_error)
+            self.assertEqual(worker.engine.stops, 1)
+            self.assertEqual(worker.generation, 1)
+            self.assertFalse(manager.lifecycle.pins)
 
     async def test_quarantine_between_admission_and_dispatch_returns_not_ready(self):
         manager = self.app.state.manager
@@ -350,6 +392,15 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
                 "max_tokens": 1, "stream": True,
             }).encode(), "more_body": False})
             waiting, release = asyncio.Event(), asyncio.Event()
+            draining, finish_drain = asyncio.Event(), asyncio.Event()
+            lifecycle = self.app.state.manager.lifecycle
+            original_drain = lifecycle._drain_worker
+
+            async def held_drain(*args):
+                draining.set()
+                await finish_drain.wait()
+                return await original_drain(*args)
+
             sent = []
             scope = {
                 "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -370,20 +421,33 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
                     raise OSError("client disappeared")
                 sent.append(message)
 
-            with self.assertLogs("inference.router.lifecycle") as captured:
-                task = asyncio.create_task(self.app(scope, incoming.get, send))
-                try:
-                    await asyncio.wait_for(waiting.wait(), 2)
-                    metrics = self.app.state.manager.metrics()
-                    self.assertEqual(metrics["http"]["first_content_ms"]["count"],
-                                     1 if fail_terminal else 0)
-                finally:
-                    release.set()
-                    if fail_terminal:
-                        with self.assertRaises(ClientDisconnect):
-                            await asyncio.wait_for(task, 3)
-                    else:
-                        await asyncio.wait_for(task, 3)
+            with patch.object(lifecycle, "_drain_worker", held_drain) if fail_terminal else patch.object(
+                    lifecycle, "_drain_worker", original_drain):
+                with self.assertLogs("inference.router.lifecycle") as captured:
+                    task = asyncio.create_task(self.app(scope, incoming.get, send))
+                    try:
+                        await asyncio.wait_for(waiting.wait(), 2)
+                        metrics = self.app.state.manager.metrics()
+                        self.assertEqual(metrics["http"]["first_content_ms"]["count"],
+                                         1 if fail_terminal else 0)
+                    finally:
+                        release.set()
+                        try:
+                            if fail_terminal:
+                                await asyncio.wait_for(draining.wait(), 3)
+                                pins = list(lifecycle.pins.values())
+                                self.assertEqual(len(pins), 1)
+                                self.assertTrue(pins[0].possible_dispatch)
+                                self.assertIn(pins[0].worker_id, lifecycle.quarantined)
+                                finish_drain.set()
+                                with self.assertRaises(ClientDisconnect):
+                                    await asyncio.wait_for(task, 3)
+                                self.assertFalse(lifecycle.pins)
+                                self.assertIn(0, lifecycle.generations["small-0"])
+                            else:
+                                await asyncio.wait_for(task, 3)
+                        finally:
+                            finish_drain.set()
             rows = [json.loads(line[line.index("{"):]) for line in captured.output]
             self.assertEqual(len(rows), 1)
             request_id = dict(sent[0]["headers"])[b"x-request-id"].decode()
