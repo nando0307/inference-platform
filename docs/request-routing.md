@@ -11,7 +11,7 @@ Only ready workers serving the exact requested model and having an active or bou
 The manager snapshots candidates, selects synchronously, and reserves the lease before yielding to the event loop.
 Lifecycle and generation checks remain in preparation and forwarding; an unavailable worker is never replayed to another worker.
 A model with ready but saturated replicas returns 429 `server_busy`; one without a ready replica returns 503 `not_ready`.
-Queues, cancellation, timeout, shutdown, and backpressure retain their existing behavior.
+Routing policy does not change native admission or backpressure. For local-worker preparation, dispatch authorization, cancellation, and shutdown recovery, see [local worker lifecycle recovery](worker-lifecycle-recovery.md).
 
 | Policy | Choice from eligible workers | Trade-off |
 |---|---|---|
