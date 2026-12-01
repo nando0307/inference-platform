@@ -125,7 +125,11 @@ async def python_trace(case):
             return {}
 
     config = validate_config(json.loads((ROOT / f"configs/serving-{case['placement']}.json").read_text()))
-    manager = MultiWorkerManager(replace(config, policy=case["policy"]), engine_factory=lambda row: Engine())
+    # These fixtures compare routing and reservation semantics. Local managers
+    # require worker-lifecycle startup, which is outside this admission-only test.
+    manager = MultiWorkerManager(
+        replace(config, policy=case["policy"]), engine_factory=lambda row: Engine(), mode="remote"
+    )
     for w in manager.workers.values():
         w.state = "ready"
     leases, results = {}, []
