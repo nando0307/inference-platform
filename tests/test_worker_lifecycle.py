@@ -4,8 +4,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import json
 import unittest
 from pathlib import Path
+from dataclasses import replace
 from unittest.mock import patch
 
 from src.serving_config import load_config
@@ -461,6 +464,171 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         manager = MultiWorkerManager(self.config(), engine_factory=Engine, mode="remote")
         with self.assertRaisesRegex(LifecycleError, "co-located"):
             manager.lifecycle.acquire("remote")
+
+
+    async def test_port_changes_and_partial_gpu_overlap_cannot_bypass_ownership(self):
+        manager = await self.manager()
+        owner = self.acquire(manager)
+        worker = self.ready_worker(manager)
+        lifecycle = manager.lifecycle
+        lifecycle.pin(owner, worker.definition.id, 0, "held")
+        await lifecycle.prepare(owner, worker.definition.id, 0, "held", LOW_MODEL, [], 1)
+        lifecycle.authorize_dispatch(owner, worker.definition.id, 0, "held")
+        for rows in (self.config().workers, self.config().workers[:1]):
+            changed = tuple(replace(row, id=row.id + "-new",
+                                    endpoint=row.endpoint.replace("810", "820")) for row in rows)
+            other = MultiWorkerManager(replace(self.config(), workers=changed), engine_factory=Engine)
+            try:
+                self.assertFalse(await other.start())
+                with self.assertRaises(LifecycleError):
+                    other.lifecycle.acquire("conflict")
+            finally:
+                if other.lifecycle._lock_file:
+                    other.lifecycle._lock_file.close()
+        self.assertIn((worker.definition.id, "held"), lifecycle.pins)
+
+    async def test_disjoint_gpus_can_have_independent_owners(self):
+        manager = await self.manager()
+        self.acquire(manager)
+        rows = tuple(replace(row, gpu_uuid=self.config().hosts["local"].gpu_uuids[1],
+                             endpoint=row.endpoint.replace("810", "820")) for row in self.config().workers)
+        other = MultiWorkerManager(replace(self.config(), workers=rows), engine_factory=Engine)
+        try:
+            self.assertTrue(await other.start())
+            self.assertEqual(other.lifecycle.acquire("independent").instance_id, "independent")
+        finally:
+            await other.shutdown()
+
+    async def test_alive_unhealthy_worker_retires_dispatched_pin_and_retries_cleanup(self):
+        manager = await self.manager(fail_stop=True)
+        worker = self.ready_worker(manager)
+        lifecycle = manager.lifecycle
+        owner = self.acquire(manager)
+        lifecycle.pin(owner, worker.definition.id, 0, "orphan")
+        await lifecycle.prepare(owner, worker.definition.id, 0, "orphan", LOW_MODEL, [], 1)
+        lifecycle.authorize_dispatch(owner, worker.definition.id, 0, "orphan")
+        lifecycle.disconnect(owner)
+        with patch("src.worker_manager.httpx.AsyncClient", side_effect=RuntimeError("unreachable")):
+            await manager._probe(worker)
+        self.assertIsNotNone(worker.stop_task)
+        self.assertIn((worker.definition.id, "orphan"), lifecycle.pins)
+        with self.assertRaises(LifecycleError):
+            lifecycle.acquire("too-soon")
+        self.assertTrue(worker.engine.is_alive())
+        worker.engine.fail_stop = False
+        await manager._probe(worker)
+        self.assertFalse(worker.engine.is_alive())
+        self.assertFalse(lifecycle.pins)
+        self.assertEqual(worker.generation, 1)
+        self.assertEqual(lifecycle.acquire("recovered").instance_id, "recovered")
+        for item in manager.workers.values():
+            item.engine.fail_stop = False
+
+    async def test_restart_with_changed_ports_and_worker_ids_checks_old_group(self):
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                                   start_new_session=True, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        old = MultiWorkerManager(self.config(), engine_factory=Engine)
+        other = None
+        try:
+            self.assertTrue(old.lifecycle.begin_manager())
+            worker = self.ready_worker(old)
+            old.lifecycle.worker_starting(worker)
+            old.lifecycle.spawned(worker, process)
+            old.lifecycle._lock_file.close()
+            old.lifecycle._lock_file = None
+            rows = tuple(replace(row, id=row.id + "-new", endpoint=row.endpoint.replace("810", "820"))
+                         for row in self.config().workers)
+            other = MultiWorkerManager(replace(self.config(), workers=rows), engine_factory=Engine)
+            self.assertFalse(await other.start())
+            with self.assertRaises(LifecycleError):
+                other.lifecycle.acquire("unsafe")
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait(timeout=5)
+            self.assertTrue(await other.start())
+            other.lifecycle.acquire("recovered")
+            await other.shutdown()
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+            if old.lifecycle._lock_file:
+                old.lifecycle._lock_file.close()
+            if other and other.lifecycle._lock_file:
+                other.lifecycle._lock_file.close()
+
+
+    async def test_thread_backed_stop_survives_timeout_and_waiter_cancellation(self):
+        entered, finish = threading.Event(), threading.Event()
+        calls = 0
+
+        class ThreadStop(Engine):
+            async def stop(self):
+                def physical_stop():
+                    nonlocal calls
+                    calls += 1
+                    entered.set()
+                    if not finish.wait(5):
+                        raise RuntimeError("test cleanup gate expired")
+                await asyncio.to_thread(physical_stop)
+                await super().stop()
+
+        manager = MultiWorkerManager(self.config(), engine_factory=ThreadStop)
+        await manager.start()
+        worker = self.ready_worker(manager)
+        try:
+            with patch("src.worker_manager.STOP_TIMEOUT", 0.01):
+                with self.assertRaises(TimeoutError):
+                    await manager.lifecycle.drain(worker.definition.id)
+                self.assertTrue(entered.is_set())
+                self.assertFalse(worker.stop_task.done())
+                with self.assertRaises(TimeoutError):
+                    await manager.lifecycle.drain(worker.definition.id)
+                self.assertEqual(calls, 1)
+            waiter = asyncio.create_task(manager.lifecycle.drain(worker.definition.id))
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await waiter
+            self.assertFalse(worker.stop_task.done())
+            finish.set()
+            await manager.lifecycle.drain(worker.definition.id)
+            self.assertEqual(calls, 1)
+        finally:
+            finish.set()
+            await manager.shutdown()
+
+    async def test_legacy_journal_unknown_or_permission_denied_blocks_changed_config(self):
+        manager = MultiWorkerManager(self.config(), engine_factory=Engine)
+        directory = manager.lifecycle._state_dir
+        directory.mkdir(parents=True)
+        journal = directory / ("a" * 64 + ".json")
+        state = {"version": 1, "pool": "a" * 64,
+                 "workers": {"legacy": {"generation": 0, "pgid": None}}}
+        journal.write_text(json.dumps(state))
+        self.assertFalse(await manager.start())
+        self.assertIsNone(manager.lifecycle._lock_file)
+        state["workers"]["legacy"]["pgid"] = 12345
+        journal.write_text(json.dumps(state))
+        with patch("src.worker_lifecycle.os.killpg", side_effect=PermissionError("unknown group")):
+            self.assertFalse(await manager.start())
+        self.assertTrue(journal.exists())
+        with patch("src.worker_lifecycle.os.killpg", side_effect=ProcessLookupError):
+            self.assertTrue(await manager.start())
+        self.assertFalse(journal.exists())
+        await manager.shutdown()
+
+    async def test_live_legacy_manager_lock_blocks_new_manager(self):
+        import fcntl
+        manager = MultiWorkerManager(self.config(), engine_factory=Engine)
+        directory = manager.lifecycle._state_dir
+        directory.mkdir(parents=True)
+        with (directory / ("b" * 64 + ".lock")).open("a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(await manager.start())
+            self.assertIsNone(manager.lifecycle._lock_file)
+        self.assertTrue(await manager.start())
+        await manager.shutdown()
 
 
 if __name__ == "__main__":

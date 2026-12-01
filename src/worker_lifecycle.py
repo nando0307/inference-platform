@@ -8,6 +8,7 @@ import json
 import os
 import tempfile
 from dataclasses import dataclass, field
+from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
@@ -42,14 +43,13 @@ class WorkerLifecycle:
 
     def __init__(self, manager):
         self.manager = manager
-        workers = sorted((row.id, row.endpoint, row.host, row.gpu_uuid)
-                         for row in manager.config.workers)
-        identity = json.dumps(workers, separators=(",", ":")).encode()
-        self._pool_key = hashlib.sha256(identity).hexdigest()
+        # GPU UUIDs are physical resource identities, independent of ports, worker names,
+        # pool membership, and host aliases. Lock each resource to cover partial overlap.
+        self._resources = sorted({row.gpu_uuid for row in manager.config.workers})
         state_root = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
         self._state_dir = state_root / "inference-platform" / "worker-lifecycle"
-        self._state_path = self._state_dir / f"{self._pool_key}.json"
-        self._lock_path = self._state_dir / f"{self._pool_key}.lock"
+        self._resource_keys = {resource: hashlib.sha256(resource.encode()).hexdigest()
+                               for resource in self._resources}
         self._lock_file = None
         self._started = False
         self._recovery_required = False
@@ -69,42 +69,97 @@ class WorkerLifecycle:
             return True
         self._state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self._state_dir, 0o700)
-        lock_file = self._lock_path.open("a+")
+        locks = ExitStack()
         try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for key in sorted(self._resource_keys.values()):
+                lock_file = locks.enter_context((self._state_dir / f"gpu-{key}.lock").open("a+"))
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # V1 journals cannot identify which GPUs they protect. During upgrade,
+            # fail closed on any live legacy manager or unresolved legacy group.
+            legacy_paths = {path.with_suffix(".lock")
+                            for pattern in ("*.lock", "*.json")
+                            for path in self._state_dir.glob(pattern)
+                            if not path.name.startswith("gpu-")}
+            for path in sorted(legacy_paths):
+                with path.open("a+") as legacy_lock:
+                    fcntl.flock(legacy_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    journal = path.with_suffix(".json")
+                    if journal.exists():
+                        state = self._load_journal(journal, version=1, identity=path.stem)
+                        if any(not isinstance(record, dict) or not self._group_is_gone(record.get("pgid"))
+                               for record in state.values()):
+                            self._recovery_required = True
+                            locks.close()
+                            return False
+                        journal.unlink(missing_ok=True)
+                        self._sync_directory()
         except OSError as error:
-            lock_file.close()
+            locks.close()
             if error.errno in (errno.EACCES, errno.EAGAIN):
                 self._recovery_required = True
                 return False
             raise
-        self._lock_file = lock_file
+        except BaseException:
+            locks.close()
+            raise
+        self._lock_file = locks
         return True
 
-    def _read_journal(self):
+    def _load_journal(self, path, *, version, identity):
         try:
-            state = json.loads(self._state_path.read_text(encoding="utf-8"))
+            state = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as error:
             raise LifecycleError("Worker lifecycle journal is unreadable.") from error
-        if (not isinstance(state, dict) or state.get("version") != 1
-                or state.get("pool") != self._pool_key or not isinstance(state.get("workers"), dict)):
+        if (not isinstance(state, dict) or state.get("version") != version
+                or state.get("pool") != identity or not isinstance(state.get("workers"), dict)):
             raise LifecycleError("Worker lifecycle journal is invalid.")
         return state["workers"]
+
+    def _read_journal(self):
+        workers = {}
+        for resource, key in self._resource_keys.items():
+            records = self._read_resource_journal(resource, key)
+            if workers.keys() & records.keys():
+                raise LifecycleError("Worker lifecycle journal has duplicate worker IDs.")
+            workers.update(records)
+        return workers
+
+    def _read_resource_journal(self, resource, key):
+        records = self._load_journal(self._state_dir / f"gpu-{key}.json", version=2, identity=key)
+        if any(not isinstance(record, dict) or record.get("resource") != resource
+               for record in records.values()):
+            raise LifecycleError("Worker lifecycle journal resource is invalid.")
+        return records
+
+    def _sync_directory(self):
+        directory = os.open(self._state_dir, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
     def _write_journal(self, workers):
         if self._lock_file is None:
             raise LifecycleError("Worker pool lock is not held.")
-        if not workers:
-            self._state_path.unlink(missing_ok=True)
-            directory = os.open(self._state_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+        if any(not isinstance(record, dict) or record.get("resource") not in self._resource_keys
+               for record in workers.values()):
+            raise LifecycleError("Worker lifecycle journal resource is invalid.")
+        for resource, key in self._resource_keys.items():
+            records = {worker_id: record for worker_id, record in workers.items()
+                       if record["resource"] == resource}
+            self._write_resource_journal(key, records)
+
+    def _write_resource_journal(self, key, records):
+        if self._lock_file is None:
+            raise LifecycleError("Worker pool lock is not held.")
+        path = self._state_dir / f"gpu-{key}.json"
+        if not records:
+            path.unlink(missing_ok=True)
+            self._sync_directory()
             return
-        payload = json.dumps({"version": 1, "pool": self._pool_key, "workers": workers},
+        payload = json.dumps({"version": 2, "pool": key, "workers": records},
                              sort_keys=True, separators=(",", ":")).encode() + b"\n"
         fd, name = tempfile.mkstemp(dir=self._state_dir, prefix=".lifecycle-")
         try:
@@ -113,12 +168,8 @@ class WorkerLifecycle:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(name, self._state_path)
-            directory = os.open(self._state_dir, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            os.replace(name, path)
+            self._sync_directory()
         finally:
             if os.path.exists(name):
                 os.unlink(name)
@@ -147,12 +198,17 @@ class WorkerLifecycle:
             return True
         if not self._acquire_pool_lock():
             return False
-        workers = self._read_journal()
-        remaining = {worker_id: record for worker_id, record in workers.items()
-                     if not isinstance(record, dict) or not self._group_is_gone(record.get("pgid"))}
-        self._write_journal(remaining)
-        self._recovery_required = bool(remaining)
-        self._started = not remaining
+        unresolved = False
+        # Recover each physical resource separately: former disjoint pools may
+        # have reused worker IDs before being combined into this configuration.
+        for resource, key in self._resource_keys.items():
+            workers = self._read_resource_journal(resource, key)
+            remaining = {worker_id: record for worker_id, record in workers.items()
+                         if not self._group_is_gone(record.get("pgid"))}
+            self._write_resource_journal(key, remaining)
+            unresolved = unresolved or bool(remaining)
+        self._recovery_required = unresolved
+        self._started = not unresolved
         return self._started
 
     def worker_starting(self, worker):
@@ -161,7 +217,8 @@ class WorkerLifecycle:
         workers = self._read_journal()
         if worker.definition.id in workers:
             raise LifecycleError("Worker already has an unresolved process group.")
-        workers[worker.definition.id] = {"generation": worker.generation, "pgid": None}
+        workers[worker.definition.id] = {"generation": worker.generation, "pgid": None,
+                                          "resource": worker.definition.gpu_uuid}
         self._write_journal(workers)
         self._current_generations[worker.definition.id] = worker.generation
 
@@ -212,7 +269,6 @@ class WorkerLifecycle:
         if self._read_journal():
             return False
         self._write_journal({})
-        fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
         self._lock_file.close()
         self._lock_file = None
         self._started = False
@@ -379,14 +435,14 @@ class WorkerLifecycle:
             record = self._read_journal().get(worker.definition.id, {})
             return (worker.engine.process is None and record.get("pgid") is None
                     and record.get("generation") == worker.generation)
-        # A locally managed engine that is already dead needs no additional stop call.
-        return not worker.engine.is_alive()
+        # Custom engines must complete stop; leader liveness alone is insufficient.
+        return stop_succeeded and not worker.engine.is_alive()
 
     async def _drain_worker(self, worker_id, worker, generation):
         try:
             stop_succeeded = False
             try:
-                if worker.engine.is_alive() or self.manager.closing:
+                if not self._termination_proven(worker):
                     await self.manager._stop_worker(worker)
                     stop_succeeded = True
             except BaseException:

@@ -143,6 +143,7 @@ class MultiWorkerManager:
         self.startup_tasks = set()
         self.shutdown_task = None
         self.cleanup_error = None
+        self.shutdown_incomplete = False
         self.events = deque(maxlen=2048)
         interval = float(os.environ.get("VLLM_METRICS_INTERVAL_S", "5"))
         if not math.isfinite(interval) or not 1 <= interval <= 60:
@@ -254,15 +255,27 @@ class MultiWorkerManager:
         return worker.state == "unavailable"
 
     async def _retire_failed_worker(self, worker):
-        if self.mode == "local" and not worker.engine.is_alive():
-            try:
-                await self._stop_worker(worker)
-                await self.lifecycle.drain(worker.definition.id)
-            except Exception:
-                pass
+        if self.mode != "local":
+            return
+        has_pins = any(pin.worker_id == worker.definition.id for pin in self.lifecycle.pins.values())
+        # Native-only leader death needs no eager stop. Lifecycle pins require
+        # generation retirement, and alive-but-unhealthy groups require cleanup.
+        if not has_pins and (not worker.engine.is_alive() or worker.state == "ready"):
+            return
+        try:
+            await self.lifecycle.drain(worker.definition.id)
+        except Exception as error:
+            worker.state = "cleanup_failed"
+            worker.last_error = type(error).__name__
+            self.emit("cleanup_failed", worker, reason=worker.last_error)
 
     async def _probe(self, worker, generation=None):
-        if (generation is not None and worker.generation != generation) or worker.state != "ready":
+        if generation is not None and worker.generation != generation:
+            return
+        if worker.state in {"unavailable", "cleanup_failed"}:
+            await self._retire_failed_worker(worker)
+            return
+        if worker.state != "ready":
             return
         alive = self.mode != "local" or worker.engine.is_alive()
         if not alive:
@@ -285,10 +298,10 @@ class MultiWorkerManager:
             worker.last_error = "health_check_failed"
             self.emit("unready", worker)
             self._fail_queued(worker, "not_ready")
-            await self._retire_failed_worker(worker)
             for lease in list(worker.active):
                 if lease.task and lease.task is not asyncio.current_task():
                     lease.task.cancel()
+            await self._retire_failed_worker(worker)
 
     async def _health_loop(self):
         try:
@@ -611,6 +624,7 @@ class MultiWorkerManager:
             done, pending = await asyncio.wait(self.startup_tasks, timeout=DRAIN_TIMEOUT)
             await asyncio.gather(*done, return_exceptions=True)
             if pending:
+                self.shutdown_incomplete = True
                 self.cleanup_error = True
         if self.health_task:
             self.health_task.cancel()
@@ -627,10 +641,12 @@ class MultiWorkerManager:
             done, pending = await asyncio.wait(self.tasks, timeout=DRAIN_TIMEOUT)
             await asyncio.gather(*done, return_exceptions=True)
             if pending:
+                self.shutdown_incomplete = True
                 self.cleanup_error = True
         if any(lease.prepare_task is not None and not lease.prepare_task.done()
                for worker in self.workers.values()
                for lease in (*worker.active, *worker.queue)):
+            self.shutdown_incomplete = True
             self.cleanup_error = True
         for worker in self.workers.values():
             for lease in list(worker.active):
@@ -641,6 +657,7 @@ class MultiWorkerManager:
                 while any(w.active for w in self.workers.values()):
                     await asyncio.sleep(0.01)
         except TimeoutError:
+            self.shutdown_incomplete = True
             self.cleanup_error = True
         if self.mode == "local" and self.lifecycle._lock_file is not None:
             stopped = await asyncio.gather(*(self.lifecycle.drain(worker.definition.id)
@@ -653,5 +670,6 @@ class MultiWorkerManager:
         if (self.mode == "local" and self.lifecycle._lock_file is not None
                 and not self.cleanup_error and not self.lifecycle.finish_manager()):
             self.cleanup_error = True
+        self.cleanup_error = self.cleanup_error or self.shutdown_incomplete
         if self.cleanup_error:
             raise RuntimeError("At least one worker process group failed cleanup.")
