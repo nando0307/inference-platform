@@ -39,6 +39,8 @@ Run the CPU test suite with:
 - [Results summary](logs/results-summary.md): scoped experiment results and caveats.
 - [Learning log](logs/practice.md) and [roadmap](plan.md): detailed history and remaining learning work.
 
+The lifecycle recovery module currently provides ownership and cleanup controls for lifecycle-managed operations. Standard gateway requests still use the native lease path and do not yet create lifecycle pins or dispatch authorizations, so gateway work is not yet covered by lifecycle-level disconnect accounting. See the lifecycle recovery guide for deployment and recovery constraints.
+
 ## Optional GPU and multi-worker experiments
 
 GPU, Modal, and multi-GPU commands can consume paid resources. Do not run them without explicit approval for the specific workload, hardware, and expected cost; check current provider pricing and budget first. The repo's CPU tests do not validate GPU memory, hardware performance, or co-resident placement. The static multi-GPU configurations contain placeholder device UUIDs and require operator review and real device UUIDs before use. Their memory-utilization settings are not physical memory partitions; placement, recovery, and failover are limited and operator-controlled. Follow the [operator guide](docs/modal-t4-lab.md) and [routing guide](docs/request-routing.md), not historical measurements in isolation.
