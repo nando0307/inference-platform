@@ -39,7 +39,7 @@ Committed measurements: [`benchmarks/raw.jsonl`](benchmarks/raw.jsonl) and [`ben
 
 The benchmark harness was rerun after gateway lifecycle ownership was added. Its Python admission baseline now explicitly uses `MultiWorkerManager(mode="remote")` with a no-op engine, isolating routing and reservation behavior without starting local worker lifecycle or processes. The 2026-11-27 figures were not numerically reproduced. This run used the same Apple M1 Pro, macOS 26.6.2, and Rust 1.95.0, but Python 3.13.7 instead of 3.12.13; keep the runs separate and do not interpret their differences as a code regression or a production speedup.
 
-Raw samples and metadata: [`benchmarks/2026-12-01/raw.jsonl`](benchmarks/2026-12-01/raw.jsonl) and [`summary.json`](benchmarks/2026-12-01/summary.json). Each workload used one warmup and five measured repeats with the same iteration counts described above.
+Raw samples and metadata: [`benchmarks/2026-12-01/raw.jsonl`](benchmarks/2026-12-01/raw.jsonl) and [`benchmarks/2026-12-01/summary.json`](benchmarks/2026-12-01/summary.json). Each workload used one warmup and five measured repeats with the same iteration counts described above.
 
 | Workload | Language | P50/P95/P99 (µs) | Attempt throughput (/s) | Peak RSS (MiB) | Capacity / rejected |
 |---|---|---:|---:|---:|---:|
