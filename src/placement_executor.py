@@ -431,7 +431,7 @@ class PlacementExecutor:
                     worker = (steps[index].worker if action != "activate" else
                               recommendation.candidate if direction == "forward" else name)
                     evidence = snapshot.evidence[worker] if action != "activate" else None
-                    if record.mutated is None:
+                    if record.mutated is not True:
                         generation = record.generations.get(worker)
                         if action == "start":
                             committed = (worker in snapshot.workers and evidence.state in {"starting", "running"}

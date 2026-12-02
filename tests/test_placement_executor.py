@@ -523,6 +523,52 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
         self.assertEqual(self.runtime.members, set(self.old))
 
+    async def test_unexpired_start_retry_retains_committed_mutation_during_readiness_wait(self):
+        self.executor.startup_timeout_s = .2
+        self.runtime.provide_readiness = False
+
+        async def interrupt(action, worker):
+            if action == "start" and worker == "large-0":
+                raise asyncio.CancelledError()
+
+        self.runtime.after = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        self.runtime.after = None
+        result = await self.executor.execute(self.rec, self.runtime)
+        state = await self.runtime.snapshot()
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+        self.assertEqual(self.runtime.actions.count(("start", "large-0")), 1)
+        self.assertIn(("stop", "large-0"), self.runtime.actions)
+
+    async def test_unexpired_unroute_retry_retains_committed_mutation_during_drain(self):
+        configs = {name: load_config(f"configs/serving-{name.lower()}.json") for name in "BD"}
+        runtime = FaultRuntime(configs, "B", dict.fromkeys(
+            {worker.id for config in configs.values() for worker in config.workers}, .1))
+        executor = PlacementExecutor(configs, drain_timeout_s=.2)
+        original = frozenset({"large-0", "small-0", "small-1"})
+        rec = replace(self.rec, current="B", candidate="D", transition=(
+            Step("remove", "small-1", 10, tuple(sorted(original)), ("large-0", "small-0")),))
+
+        async def interrupt(action, worker):
+            if action == "unroute" and worker == "small-1":
+                await runtime.update_worker(worker, inflight=1)
+                raise asyncio.CancelledError()
+
+        runtime.after = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await executor.execute(rec, runtime)
+        runtime.after = None
+        result = await executor.execute(rec, runtime)
+        state = await runtime.snapshot()
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "B", original))
+        self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+        self.assertEqual(runtime.actions.count(("unroute", "small-1")), 1)
+        self.assertIn(("route", "small-1"), runtime.actions)
+
     async def test_readiness_precedes_route_and_timeout_keeps_deadline(self):
         self.runtime.provide_readiness = False
         self.executor.startup_timeout_s = .02
