@@ -1,11 +1,18 @@
+import asyncio
 import json
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 
 from benchmarks.client import _summary
-from benchmarks.multi_gpu_serving import REPEATS, WARMUPS, _lifecycle, _partition_by_model, _save_protocol
+from benchmarks import multi_gpu_serving as protocol
+from benchmarks.multi_gpu_serving import (LONG, REPEATS, SHORT, WARMUPS, _lifecycle,
+                                          _partition_by_model, _save_protocol)
+from src.serving_config import load_config
+from src.vllm_engine import HIGH_MODEL, LOW_MODEL
+from unittest.mock import patch
 
 
 def row(phase, *, status="success", http_status=200, tokens=10, e2e_ms=100.0, first_text_ms=20.0):
@@ -84,6 +91,51 @@ class LifecycleEvidenceTests(unittest.TestCase):
 
 
 class ProtocolArtifactTests(unittest.TestCase):
+    def test_interrupted_case_and_remaining_cases_persist_incomplete(self):
+        async def run_request(client, url, workload, case, phase, iteration):
+            run_request.calls += 1
+            if run_request.calls == REPEATS + WARMUPS + 1:
+                raise RuntimeError("injected request failure")
+            return {**row(phase), "model": workload["model"], "case": case["name"]}
+        run_request.calls = 0
+
+        workloads = {}
+        config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
+        for model in (LOW_MODEL, HIGH_MODEL):
+            revision = next(item.revision for item in config.models.values() if item.id == model)
+            workloads[model] = {
+                "model": model, "model_revision": revision, "tokenizer_revision": revision,
+                "chat_template_sha256": "fixture",
+                "cases": [{"name": SHORT}, {"name": LONG}],
+            }
+
+        class Client:
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def get(self, url):
+                if url.endswith("/ready"):
+                    return types.SimpleNamespace(status_code=200, json=lambda: {})
+                return types.SimpleNamespace(json=lambda: {"workers": {"large-1": {"state": "ready"}}})
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "protocol.json"
+            with patch.object(protocol, "_load_workload", side_effect=lambda path: workloads[
+                    LOW_MODEL if "small" in path else HIGH_MODEL]), \
+                 patch.object(protocol, "run_request", side_effect=run_request), \
+                 patch.object(protocol, "environment", return_value={}), \
+                 patch.object(protocol.httpx, "AsyncClient", return_value=Client()):
+                with self.assertRaisesRegex(RuntimeError, "injected request failure"):
+                    asyncio.run(protocol.run_protocol(
+                        "http://127.0.0.1:8000", "A", config, "small.json", "large.json",
+                        "large-1", output))
+
+            artifact = json.loads(output.read_text())
+            self.assertEqual(artifact["status"], "incomplete")
+            self.assertEqual(len(artifact["cases"]), 8)
+            self.assertEqual([case["status"] for case in artifact["cases"]],
+                             ["pass", *["incomplete"] * 7])
+            self.assertEqual(len(artifact["cases"][0]["rows"]), REPEATS + WARMUPS)
+
     def test_concurrent_writers_preserve_one_complete_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "protocol.json"

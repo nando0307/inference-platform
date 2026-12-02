@@ -7,6 +7,7 @@ import os
 import signal
 import sys
 import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -117,8 +118,15 @@ def _partition_by_model(rows, failed_model):
     return affected, unaffected
 
 
-async def run_protocol(url, placement, config, small, large, failure_worker, output,
-                       fault_worker_pgid=None, gateway_pgid=None,
+def _planned_case_names():
+    return [f"{model}: {label} prompt/output"
+            for model in (LOW_MODEL, HIGH_MODEL) for label in ("short", "long")] + [
+        "small: simultaneous same-model burst", "large: simultaneous same-model burst",
+        "mixed small+large concurrent traffic", "replica/failure isolation"]
+
+
+async def _run_protocol(url, placement, config, small, large, failure_worker, output,
+                       run_id, fault_worker_pgid=None, gateway_pgid=None,
                        expected_gateway_exit_status=None):
     parsed_url = httpx.URL(url)
     if (parsed_url.scheme not in {"http", "https"} or not parsed_url.host
@@ -141,7 +149,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
     other_model = HIGH_MODEL if failed_config.model == LOW_MODEL else LOW_MODEL
     artifact = {
         "schema_version": 1, "experiment": "static-multi-gpu-serving",
-        "status": "running", "placement": placement,
+        "run_id": run_id, "status": "running", "placement": placement,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "runtime": {"environment": environment(), "url": url,
                     "models": {model: {"revision": workload["model_revision"],
@@ -152,7 +160,8 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
                      "same_model_burst": BURST, "mixed_requests_per_model": MIXED_PER_MODEL,
                      "sampling": {"temperature": 0, "top_p": 1},
                      "case_8_worker": failure_worker},
-        "cases": [], "checks": {},
+        "cases": [{"name": name, "status": "incomplete", "rows": []}
+                  for name in _planned_case_names()], "checks": {},
     }
     _save_protocol(output, artifact)
     auth = os.environ.get("INFERENCE_API_TOKEN")
@@ -165,25 +174,37 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
                 or before_metrics.get("workers", {}).get(failure_worker, {}).get("state") != "ready"):
             raise RuntimeError("The selected failure worker must be ready before the benchmark starts.")
         artifact["case_8_worker_ready_before_run"] = True
-        async def execute(name, targets, *, warmups=0, concurrent=False):
+        case_index = 0
+        async def execute(name, targets, *, passes, warmups=0, concurrent=False):
+            nonlocal case_index
             rows = []
             started = None
-            for phase, count in (("warmup", warmups), ("measured", REPEATS if warmups else 1)):
-                if phase == "measured":
-                    started = perf_counter()
-                for iteration in range(1, count + 1):
-                    calls = [run_request(client, url, workloads[model], case, phase, iteration)
-                             for model, case in targets]
-                    if concurrent:
-                        rows.extend(await asyncio.gather(*calls))
-                    else:
-                        for call in calls:
-                            rows.append(await call)
-            elapsed = perf_counter() - started if started is not None else 0
-            entry = {"name": name, "rows": rows, "elapsed_seconds": elapsed}
-            entry["summary"] = _summary(rows, elapsed)
-            artifact["cases"].append(entry)
+            entry = {"name": name, "status": "incomplete", "rows": rows}
+            try:
+                for phase, count in (("warmup", warmups), ("measured", REPEATS if warmups else 1)):
+                    if phase == "measured":
+                        started = perf_counter()
+                    for iteration in range(1, count + 1):
+                        calls = [run_request(client, url, workloads[model], case, phase, iteration)
+                                 for model, case in targets]
+                        if concurrent:
+                            rows.extend(await asyncio.gather(*calls))
+                        else:
+                            for call in calls:
+                                rows.append(await call)
+                elapsed = perf_counter() - started if started is not None else 0
+                entry["elapsed_seconds"] = elapsed
+                entry["summary"] = _summary(rows, elapsed)
+                entry["status"] = "pass" if passes(entry) else "fail"
+            except BaseException as error:
+                entry["error_type"] = type(error).__name__
+                artifact["cases"][case_index] = entry
+                artifact["status"] = "incomplete"
+                _save_protocol(output, artifact, update=True)
+                raise
+            artifact["cases"][case_index] = entry
             _save_protocol(output, artifact, update=True)
+            case_index += 1
             return entry
 
         singles = {}
@@ -193,19 +214,26 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
             for label, case_name in (("short", SHORT), ("long", LONG)):
                 case = {**selected[case_name], "model": model,
                         "model_revision": workload["model_revision"]}
-                entry = await execute(f"{model}: {label} prompt/output", [(model, case)], warmups=WARMUPS)
+                entry = await execute(
+                    f"{model}: {label} prompt/output", [(model, case)], warmups=WARMUPS,
+                    passes=lambda result: result["summary"]["successes"] == REPEATS)
                 singles[(model, label)] = (workload, case)
                 artifact["checks"][f"single_{'small' if model == LOW_MODEL else 'large'}_{label}"] = entry["summary"]["successes"] == REPEATS
 
         for model, label in ((LOW_MODEL, "small"), (HIGH_MODEL, "large")):
             workload, case = singles[(model, "short")]
             targets = [(model, case)] * BURST
-            entry = await execute(f"{label}: simultaneous same-model burst", targets, concurrent=True)
+            entry = await execute(
+                f"{label}: simultaneous same-model burst", targets, concurrent=True,
+                passes=lambda result: result["summary"]["successes"] + result["summary"]["rejections"] == BURST)
             artifact["checks"][f"burst_{label}_bounded"] = (entry["summary"]["successes"] + entry["summary"]["rejections"] == BURST)
 
         mixed = [*([(LOW_MODEL, singles[(LOW_MODEL, "short")][1])] * MIXED_PER_MODEL),
                  *([(HIGH_MODEL, singles[(HIGH_MODEL, "short")][1])] * MIXED_PER_MODEL)]
-        mixed_entry = await execute("mixed small+large concurrent traffic", mixed, concurrent=True)
+        mixed_entry = await execute(
+            "mixed small+large concurrent traffic", mixed, concurrent=True,
+            passes=lambda result: len(result["rows"]) == 2 * MIXED_PER_MODEL
+            and all(row["status"] == "success" for row in result["rows"]))
         artifact["checks"]["mixed_model_identity"] = (
             len(mixed_entry["rows"]) == 2 * MIXED_PER_MODEL
             and all(row["status"] == "success" for row in mixed_entry["rows"])
@@ -243,7 +271,19 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
         artifact["case_8_expectation"] = "same-model replica remains routable" if should_retain else "model returns 503; no substitution to the idle/dedicated other GPU"
         failure_targets = [(failed_config.model, singles[(failed_config.model, "short")][1]),
                           (other_model, singles[(other_model, "short")][1])]
-        failure_entry = await execute("replica/failure isolation", failure_targets, concurrent=True)
+        def case8_pass(result):
+            affected, unaffected = _partition_by_model(result["rows"], failed_config.model)
+            worker_unavailable = initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "unavailable"
+            expected_availability = (
+                failed_ready > 0 and bool(affected)
+                and all(row["status"] == "success" for row in affected)
+                if should_retain else failed_ready == 0 and bool(affected)
+                and all(row["http_status"] == 503 for row in affected))
+            return (worker_unavailable and expected_availability and bool(unaffected)
+                    and all(row["status"] == "success" for row in unaffected))
+
+        failure_entry = await execute(
+            "replica/failure isolation", failure_targets, concurrent=True, passes=case8_pass)
         affected, unaffected = _partition_by_model(failure_entry["rows"], failed_config.model)
         artifact["checks"]["case_8_worker_unready"] = initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "unavailable"
         artifact["checks"]["case_8_expected_availability"] = (
@@ -267,6 +307,25 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
     artifact["status"] = "completed" if all(artifact["checks"].values()) else "failed"
     _save_protocol(output, artifact, update=True)
     return artifact
+
+
+async def run_protocol(url, placement, config, small, large, failure_worker, output,
+                       fault_worker_pgid=None, gateway_pgid=None,
+                       expected_gateway_exit_status=None):
+    run_id = uuid.uuid4().hex
+    try:
+        return await _run_protocol(
+            url, placement, config, small, large, failure_worker, output, run_id,
+            fault_worker_pgid=fault_worker_pgid, gateway_pgid=gateway_pgid,
+            expected_gateway_exit_status=expected_gateway_exit_status)
+    except BaseException:
+        path = Path(output)
+        if path.exists():
+            artifact = json.loads(path.read_text(encoding="utf-8"))
+            if artifact.get("run_id") == run_id:
+                artifact["status"] = "incomplete"
+                _save_protocol(path, artifact, update=True)
+        raise
 
 
 def main():
