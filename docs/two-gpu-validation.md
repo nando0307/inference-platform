@@ -20,7 +20,7 @@ Modal remote functions do not receive terminal input unless the function attache
 modal run -i modal_two_gpu_validation.py --probe-interactive-stdin
 ```
 
-It should display a prompt and return `interactive_stdin_verified` after Enter. If it fails, stop here. Do not run the placement protocol. The probe itself is a short CPU-only remote invocation and may have a small charge. It has not been run as part of implementation.
+It should display a prompt and return `interactive_stdin_verified` after Enter. If it fails, stop here. Do not run the placement protocol. The probe is a 60-second CPU-only remote invocation; its estimated compute charge is about $0.00023 using the dated rates below. It has not been run as part of implementation.
 
 ## Per-command review checklist
 
@@ -28,25 +28,35 @@ Before each invocation, review the specific command and confirm all of these fro
 
 - Workspace/profile and region are the intended ones, authentication succeeds, workspace budget and spend limits are understood, and there is no competing T4 run.
 - The verified cache Volume already contains both exact revisions. The runner will fail closed if it does not; use the separately approved cache preparation workflow before a placement run.
-- Current provider pricing, expected maximum run duration, image/volume/network charges, and an exact app/container stop command are known. A timeout is not a dollar cap.
+- Verify the active workspace/profile budget and current provider rates. Compare the command's dated estimate below with image, volume, network, and other workspace charges, and have the exact stop command ready. A timeout is not a dollar cap.
 - Review the requested resources and whether a full eight-case run fits the 900-second application budget. Confirm cleanup and container handoff before another placement.
 - Approve the exact command for exactly one placement. The order is A, D, B, C; review D before authorizing B/C because they share its GPU 0 co-residency.
 
-A command to present for review (do not execute as a batch):
+## Paid-run command and cost packet
+
+Rates checked 2026-12-02: T4 $0.000164/GPU-second, CPU $0.0000131/core-second, and memory $0.00000222/GiB-second. These estimates multiply the configured timeout by requested resources and are compute estimates, not hard workspace spend caps.
+
+| Run separately, in order | Exact command | Timeout basis | Estimated compute maximum |
+|---|---|---:|---:|
+| Interactive stdin probe | `modal run -i modal_two_gpu_validation.py --probe-interactive-stdin` | 60 seconds; 0.25 CPU core, 0.25 GiB RAM | $0.0002298 (about $0.00023) |
+| Placement A | `modal run -i modal_two_gpu_validation.py --placement A` | 958 seconds; 2 T4s, 4 CPU cores, 8 GiB RAM | $0.38143728 (about $0.382) |
+| Placement D | `modal run -i modal_two_gpu_validation.py --placement D` | 958 seconds; 2 T4s, 4 CPU cores, 8 GiB RAM | $0.38143728 (about $0.382) |
+| Placement B | `modal run -i modal_two_gpu_validation.py --placement B` | 958 seconds; 2 T4s, 4 CPU cores, 8 GiB RAM | $0.38143728 (about $0.382) |
+| Placement C | `modal run -i modal_two_gpu_validation.py --placement C` | 958 seconds; 2 T4s, 4 CPU cores, 8 GiB RAM | $0.38143728 (about $0.382) |
+
+For one probe and one invocation of each placement, the estimated requested-resource compute exposure is about $1.526 total. Do not batch these commands: review and run at most one at a time, confirm cleanup before the next, and review D before authorizing B/C. The runner normally stops its ephemeral App and verifies `STOPPED` itself. Do not use `--detach`.
+
+Before every invocation, confirm the active Modal workspace/profile, available workspace budget and spend limits, region, and current rates. The rates above are a dated estimate and must be rechecked; actual billing rules may differ. Estimates exclude image transfer/build, network egress, cache and result Volume storage, taxes, plan-specific charges, and any other workspace charges. Provider scheduling and charges can also exceed the function timeout; this estimate is not a hard spending cap.
+
+If runner cleanup fails, first identify the exact app created by that run in the active workspace. The emergency fallback is:
 
 ```bash
-modal run -i modal_two_gpu_validation.py --placement A
+modal app stop --yes inference-two-gpu-validation
 ```
 
-Then, only after reviewing and approving a separate command, substitute one of `D`, `B`, or `C`. Do not use `--detach`. Check the active app/container in Modal after every run and stop only the exact app created for that invocation if cleanup did not finish.
+This stops the named app and its running containers. Confirm the app name/identity matches the intended run before issuing it; do not use it to stop another invocation. The runner normally stops and verifies its own ephemeral App, so use this only when that cleanup path fails.
 
-Estimate compute using current rates and provider billing rules:
-
-```text
-max seconds × (2 × current T4 rate + 4 × current physical-core rate + 8 × current GiB rate)
-```
-
-Add applicable image transfer/build, model-cache storage/download/egress, plan, taxes, and other workspace charges. No provider rate is embedded here because rates and billing terms change. See Modal's [GPU](https://modal.com/docs/guide/gpu), [timeout](https://modal.com/docs/guide/timeouts), [pricing](https://modal.com/pricing), and [budget](https://modal.com/docs/guide/budgets) references at approval time.
+See the official Modal [GPU](https://modal.com/docs/guide/gpu), [timeout](https://modal.com/docs/guide/timeouts), [pricing](https://modal.com/pricing), [budget](https://modal.com/docs/guide/budgets), and [app CLI](https://modal.com/docs/reference/cli/app) references; verify them again before approval. Hardware validation remains pending until reviewed real-run evidence is produced.
 
 ## Evidence and limits
 
