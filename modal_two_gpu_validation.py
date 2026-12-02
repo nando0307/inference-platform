@@ -28,7 +28,7 @@ PYTHON_ALIAS_SETUP = 'RUN ln -s "$(command -v python3)" "$(dirname "$(command -v
 APP_BUDGET_SECONDS = 900
 PROVIDER_TIMEOUT_SECONDS = 958
 STARTUP_LIMIT_SECONDS = 360
-COMPLETION_RECONCILE_RESERVE_SECONDS = 2
+COMPLETION_RECONCILE_RESERVE_SECONDS = 5
 LOG_TAIL_BYTES = 16_384
 UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
 RESULT_VOLUME = "inference-two-gpu-validation-evidence"
@@ -866,39 +866,56 @@ def _publish_final_summary(summary, deadline):
         raise TimeoutError("Provider finalization deadline expired during evidence upload.")
 
 
+def _volume_write(payload, path, deadline):
+    async def write():
+        async with result_volume.batch_upload(force=True) as batch:
+            batch.put_file(io.BytesIO(payload), path)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Provider finalization deadline expired before volume write.")
+    asyncio.run(asyncio.wait_for(write(), timeout=remaining))
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired during volume write.")
+
+
+def _read_volume_file(path, deadline):
+    async def read():
+        chunks = []
+        async for chunk in result_volume.read_file.aio(path):
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Provider finalization deadline expired before volume read.")
+    payload = asyncio.run(asyncio.wait_for(read(), timeout=remaining))
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired during volume read.")
+    return payload
+
+
 def _publish_completion_marker(summary, deadline):
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired before completion marker.")
     payload = json.dumps({"run_id": summary["run_id"], "status": "completed",
                           "provider_termination": summary["provider_termination"]},
                          indent=2, allow_nan=False).encode() + b"\n"
-    with result_volume.batch_upload(force=True) as batch:
-        batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/completion-v1.json")
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired during completion marker.")
+    _volume_write(payload, f"/{summary['run_id']}/completion-v1.json", deadline)
 
 
 def _reconcile_completion_marker(summary, deadline):
     path = f"/{summary['run_id']}/completion-v1.json"
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired before marker reconciliation.")
     try:
-        current = json.loads(result_volume.read_file(path))
+        current = json.loads(_read_volume_file(path, deadline))
     except FileNotFoundError:
         current = None
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired reading completion marker.")
     if not current or current.get("status") != "pending":
         pending = json.dumps({"run_id": summary["run_id"], "status": "pending",
                               "provider_termination": summary["provider_termination"]},
                              indent=2, allow_nan=False).encode() + b"\n"
-        with result_volume.batch_upload(force=True) as batch:
-            batch.put_file(io.BytesIO(pending), path)
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired restoring pending marker.")
-    verified = json.loads(result_volume.read_file(path))
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired verifying pending marker.")
+        _volume_write(pending, path, deadline)
+    verified = json.loads(_read_volume_file(path, deadline))
     if verified.get("status") != "pending":
         raise RuntimeError("Completion marker could not be reconciled to pending.")
 

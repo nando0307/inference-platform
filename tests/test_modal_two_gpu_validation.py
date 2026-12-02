@@ -52,6 +52,38 @@ def load_runner():
 runner = load_runner()
 
 
+def fake_volume(artifacts, on_write=None):
+    class Call:
+        def __init__(self, sync_call, async_call):
+            self.sync_call, self.aio = sync_call, async_call
+        def __call__(self, *args, **kwargs):
+            return self.sync_call(*args, **kwargs)
+
+    class Batch:
+        def __enter__(self): return self
+        def __exit__(self, *args): return False
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        def __init__(self):
+            self.put_file = Call(self.put, self.put_async)
+        def put(self, data, path):
+            payload = data.read()
+            artifacts[path] = payload
+            if on_write: on_write(path, payload)
+        async def put_async(self, data, path):
+            self.put(data, path)
+
+    def batch_upload(**kwargs): return Batch()
+    async def batch_upload_async(**kwargs): return Batch()
+    def read_file(path): return artifacts[path]
+    async def read_file_async(path):
+        yield artifacts[path]
+
+    return types.SimpleNamespace(
+        batch_upload=Call(batch_upload, batch_upload_async),
+        read_file=Call(read_file, read_file_async))
+
+
 class DeviceEvidenceTests(unittest.TestCase):
     uuids = ["GPU-00000000-0000-0000-0000-000000000001",
              "GPU-00000000-0000-0000-0000-000000000002"]
@@ -415,16 +447,11 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_confirmed_completion_is_durably_published(self):
         artifacts = {}
-        class Batch:
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def put_file(self, data, path): artifacts[path] = data.read()
         summary = {"status": "pending", "run_id": "run-complete",
                    "provider_termination": {"status": "unknown"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
-             patch.object(runner, "result_volume", types.SimpleNamespace(
-                 batch_upload=lambda **kwargs: Batch())):
+             patch.object(runner, "result_volume", fake_volume(artifacts)):
             result = runner._finalize_provider_run(summary, runner.time.monotonic() + 10)
         self.assertEqual(result["status"], "completed")
         self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "pending")
@@ -432,19 +459,16 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_late_completion_marker_is_reconciled_to_pending(self):
         artifacts = {}
-        class Batch:
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def put_file(self, data, path): artifacts[path] = data.read()
-        volume = types.SimpleNamespace(
-            batch_upload=lambda **kwargs: Batch(),
-            read_file=lambda path: artifacts[path])
+        clock = [0]
+        def on_write(path, payload):
+            if path.endswith("completion-v1.json") and json.loads(payload)["status"] == "completed":
+                clock[0] = 9
         summary = {"status": "pending", "run_id": "run-marker-late",
                    "provider_termination": {"status": "unknown"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
-             patch.object(runner, "result_volume", volume), \
-             patch.object(runner.time, "monotonic", side_effect=(0, 0, 0, 9, 9, 9, 9, 9)):
+             patch.object(runner, "result_volume", fake_volume(artifacts, on_write)), \
+             patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]):
             result = runner._finalize_provider_run(summary, deadline=10)
         marker = json.loads(artifacts["/run-marker-late/completion-v1.json"])
         self.assertEqual(result["status"], "incomplete")
