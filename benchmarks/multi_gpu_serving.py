@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -30,12 +31,23 @@ LIFECYCLE_POLL_TIMEOUT = 30.0
 GRACEFUL_EXIT_STATUSES = (0, -15)
 
 
-def _save_protocol(path, artifact):
+def _save_protocol(path, artifact, *, update=False):
     path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(artifact, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-                         encoding="utf-8")
-    os.replace(temporary, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(artifact, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(payload)
+        if update:
+            os.replace(temporary, path)
+        else:
+            os.link(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _lifecycle(before_metrics, expected_workers, shutdown):
@@ -171,7 +183,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
             entry = {"name": name, "rows": rows, "elapsed_seconds": elapsed}
             entry["summary"] = _summary(rows, elapsed)
             artifact["cases"].append(entry)
-            _save_protocol(output, artifact)
+            _save_protocol(output, artifact, update=True)
             return entry
 
         singles = {}
@@ -253,7 +265,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
         artifact["checks"]["lifecycle_evidence"] = artifact["lifecycle"]["complete"]
 
     artifact["status"] = "completed" if all(artifact["checks"].values()) else "failed"
-    _save_protocol(output, artifact)
+    _save_protocol(output, artifact, update=True)
     return artifact
 
 

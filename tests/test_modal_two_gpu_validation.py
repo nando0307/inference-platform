@@ -414,6 +414,24 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         marker.assert_not_called()
 
+    def test_late_completion_marker_persists_only_pending_status(self):
+        artifacts = {}
+        class Batch:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def put_file(self, data, path): artifacts[path] = data.read()
+        summary = {"status": "pending", "run_id": "run-marker-late",
+                   "provider_termination": {"status": "unknown"}}
+        evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
+        with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+             patch.object(runner, "result_volume", types.SimpleNamespace(
+                 batch_upload=lambda **kwargs: Batch())), \
+             patch.object(runner.time, "monotonic", side_effect=(0, 0, 0, 2)):
+            result = runner._finalize_provider_run(summary, deadline=1)
+        marker = json.loads(artifacts["/run-marker-late/completion-v1.json"])
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(marker["status"], "pending")
+
     def test_provider_finalizer_keeps_pending_run_incomplete_without_stop_evidence(self):
         summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
         with patch.object(runner, "_observe_provider_termination", return_value={"status": "unknown"}), \

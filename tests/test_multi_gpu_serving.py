@@ -1,7 +1,11 @@
+import json
+import tempfile
+import threading
 import unittest
+from pathlib import Path
 
 from benchmarks.client import _summary
-from benchmarks.multi_gpu_serving import REPEATS, WARMUPS, _lifecycle, _partition_by_model
+from benchmarks.multi_gpu_serving import REPEATS, WARMUPS, _lifecycle, _partition_by_model, _save_protocol
 
 
 def row(phase, *, status="success", http_status=200, tokens=10, e2e_ms=100.0, first_text_ms=20.0):
@@ -77,6 +81,31 @@ class LifecycleEvidenceTests(unittest.TestCase):
         self.assertFalse(_lifecycle(
             {"uptime_seconds": 1.0, "workers": {"small-0": {}}},
             self.workers, self.shutdown())["complete"])
+
+
+class ProtocolArtifactTests(unittest.TestCase):
+    def test_concurrent_writers_preserve_one_complete_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "protocol.json"
+            barrier = threading.Barrier(2)
+            errors = []
+            artifacts = [{"writer": "first"}, {"writer": "second"}]
+
+            def save(artifact):
+                barrier.wait()
+                try:
+                    _save_protocol(path, artifact)
+                except FileExistsError as error:
+                    errors.append(error)
+
+            threads = [threading.Thread(target=save, args=(artifact,)) for artifact in artifacts]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            self.assertEqual(len(errors), 1)
+            self.assertIn(json.loads(path.read_text()), artifacts)
 
 
 class FailurePartitionTests(unittest.TestCase):

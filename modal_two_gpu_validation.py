@@ -868,7 +868,7 @@ def _publish_final_summary(summary, deadline):
 def _publish_completion_marker(summary, deadline):
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired before completion marker.")
-    payload = json.dumps({"run_id": summary["run_id"], "status": "completed",
+    payload = json.dumps({"run_id": summary["run_id"], "status": "pending",
                           "provider_termination": summary["provider_termination"]},
                          indent=2, allow_nan=False).encode() + b"\n"
     with result_volume.batch_upload(force=True) as batch:
