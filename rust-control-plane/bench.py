@@ -21,7 +21,8 @@ class Engine:
 
 def manager():
     config = load_config(Path(__file__).resolve().parents[1] / "configs/serving-b.json")
-    m = MultiWorkerManager(config, engine_factory=lambda _: Engine())
+    # Measure the native admission path without requiring local process lifecycle startup.
+    m = MultiWorkerManager(config, engine_factory=lambda _: Engine(), mode="remote")
     for w in m.workers.values():
         w.state = "ready"
     return m

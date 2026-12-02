@@ -1,0 +1,26 @@
+{
+  "python": "3.12.13 (main, Apr 14 2026, 14:33:40) [Clang 22.1.3 ]",
+  "platform": "macOS-26.6.2-arm64-arm-64bit",
+  "machine": "arm64",
+  "processor": "arm",
+  "head": "af16961769adb505c4680241beb959620797c472",
+  "source_sha256": {
+    "src/routing.py": "c40b42ccb177aa747157631703914d81e5caeccc200fc051fc886f1ada7598a1",
+    "rust-control-plane/src/routing.rs": "b835408276b4a9ef125249dbca519128b367ae5a3458732dbe68b93cab27ddd8",
+    "rust-python-selector/src/lib.rs": "22e6b9c93886a3b5539590adfa15ca68fc780a51704d1c2dad576dbb589e1704",
+    "rust-python-selector/Cargo.toml": "0ed9ab550782963f05aedaf693004c4af790c436e198abd32e8e0eb34d8b9e9a",
+    "rust-python-selector/Cargo.lock": "1c49f70a02f6ca2534e1d0df1591ab60e5103d55e2a5fbabd6450b753e3d40ad",
+    "rust-python-selector/python/inference_routing/__init__.py": "36cd38647042fd366c0366c9cad3004dd1437fa8545eb5eab000c490e249edeb",
+    "benchmarks/native_selector.py": "aa64319b06ee6d1c3760a13ac6a7690fe2936cc644799ac1ca1340668575b8f3"
+  },
+  "rustc": "rustc 1.95.0 (59807616e 2026-04-14) (built from a source tarball)",
+  "wheel": "inference_routing-0.1.0-cp312-cp312-macosx_11_0_arm64.whl",
+  "wheel_sha256": "a692eb00dfce89e5c1a126e3b992a62444bf037418aa1c9bc3eee339dffec48e",
+  "package_version": "0.1.0",
+  "build": "maturin --release --locked",
+  "timer": "perf_counter_ns; one synchronous adapter call per sample",
+  "warmup_calls": 1000,
+  "repeats": 5,
+  "samples_per_repeat": 10000,
+  "scope": "selector only; includes conversion; no HTTP, admission, workers or GPU"
+}

@@ -5,6 +5,9 @@ __pycache__/
 # Virtual environments
 .venv/
 venv/
+build-env/
+dist/
+rust-python-selector/target/
 
 # Local environment files and secrets
 .env

@@ -121,12 +121,13 @@ class RemoteWorkerEngine:
 
 class MultiWorkerManager:
     """Static workers, exact-model dispatch and per-worker bounded waiting."""
-    def __init__(self, config: ServingConfig, *, engine_factory=None, mode="local"):
+    def __init__(self, config: ServingConfig, *, engine_factory=None, mode="local", selector=select):
         if mode not in {"local", "remote"}:
             raise ValueError("Worker mode must be local or remote.")
         if mode == "local" and any(row.host != "local" for row in config.workers):
             raise ValueError("Local worker management requires host ID 'local'.")
         self.config = config
+        self.selector = selector
         self.mode = mode
         self.started = perf_counter()
         if engine_factory is None:
@@ -383,9 +384,11 @@ class MultiWorkerManager:
             raise RouterError(503, "not_ready", "The requested model is unavailable.")
         view = tuple(Candidate(w.definition.id, w.inflight, len(w.queue), w.definition.capacity_weight)
                      for w in candidates.values())
-        selected, next_credits = select(view, self.config.policy,
+        selected, next_credits = self.selector(view, self.config.policy,
                                         self.routing_cursor.get(body.model),
                                         self.routing_credits.get(body.model, {}))
+        if selected not in candidates:
+            raise RouterError(503, "not_ready", "The selected worker is ineligible.")
         worker = candidates[selected]
         lease = Lease(request_id, body, asyncio.get_running_loop().create_future())
         lease.ready.add_done_callback(_observe)

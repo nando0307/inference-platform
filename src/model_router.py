@@ -17,7 +17,6 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .api import AUTH_TOKEN_ENV, ChatCompletionRequest, ChatMessage, _AuthMiddleware, _DisconnectedResponse
-from .measurements import DurationWindow
 from .telemetry import close_tracer, create_tracer, start_request
 from .inference import ContextLimitError
 from .vllm_engine import MODEL_SPECS, VLLMEngine
@@ -681,11 +680,16 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
 
     @asynccontextmanager
     async def lifespan(app):
+        from .routing_backend import resolve_backend
+        backend, selector = resolve_backend()
+        app.state.routing_backend = backend
+        logger.info("Routing backend: %s", backend)
         if config is None:
             manager = ModelManager(engine)
         else:
             from .worker_manager import MultiWorkerManager
-            manager = MultiWorkerManager(config, engine_factory=worker_engine_factory, mode=mode)
+            manager = MultiWorkerManager(config, engine_factory=worker_engine_factory, mode=mode,
+                                         selector=selector)
         app.state.manager = manager
         app.state.tracer = None
         app.state.auth_token = os.environ.get(AUTH_TOKEN_ENV, "").strip() or None
