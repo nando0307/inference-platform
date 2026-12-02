@@ -432,6 +432,21 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "rejected")
         self.assertEqual(self.executor.events[-1]["event"], "placement_rejected")
 
+    async def test_post_commit_start_error_is_rolled_back(self):
+        failed = False
+
+        async def fail_after_start(action, worker):
+            nonlocal failed
+            if action == "start" and worker == "large-0" and not failed:
+                failed = True
+                raise ValueError("start acknowledgement lost")
+
+        self.runtime.after = fail_after_start
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual(self.runtime.members, set(self.old))
+
     async def test_committed_activation_failure_reverses_placement(self):
         once = True
         async def fail_after_commit(action, worker):
