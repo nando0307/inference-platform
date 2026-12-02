@@ -28,6 +28,7 @@ PYTHON_ALIAS_SETUP = 'RUN ln -s "$(command -v python3)" "$(dirname "$(command -v
 APP_BUDGET_SECONDS = 900
 PROVIDER_TIMEOUT_SECONDS = 958
 STARTUP_LIMIT_SECONDS = 360
+COMPLETION_RECONCILE_RESERVE_SECONDS = 2
 LOG_TAIL_BYTES = 16_384
 UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
 RESULT_VOLUME = "inference-two-gpu-validation-evidence"
@@ -868,13 +869,38 @@ def _publish_final_summary(summary, deadline):
 def _publish_completion_marker(summary, deadline):
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired before completion marker.")
-    payload = json.dumps({"run_id": summary["run_id"], "status": "pending",
+    payload = json.dumps({"run_id": summary["run_id"], "status": "completed",
                           "provider_termination": summary["provider_termination"]},
                          indent=2, allow_nan=False).encode() + b"\n"
     with result_volume.batch_upload(force=True) as batch:
         batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/completion-v1.json")
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired during completion marker.")
+
+
+def _reconcile_completion_marker(summary, deadline):
+    path = f"/{summary['run_id']}/completion-v1.json"
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired before marker reconciliation.")
+    try:
+        current = json.loads(result_volume.read_file(path))
+    except FileNotFoundError:
+        current = None
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired reading completion marker.")
+    if not current or current.get("status") != "pending":
+        pending = json.dumps({"run_id": summary["run_id"], "status": "pending",
+                              "provider_termination": summary["provider_termination"]},
+                             indent=2, allow_nan=False).encode() + b"\n"
+        with result_volume.batch_upload(force=True) as batch:
+            batch.put_file(io.BytesIO(pending), path)
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired restoring pending marker.")
+    verified = json.loads(result_volume.read_file(path))
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired verifying pending marker.")
+    if verified.get("status") != "pending":
+        raise RuntimeError("Completion marker could not be reconciled to pending.")
 
 
 def _finalize_provider_run(summary, deadline):
@@ -886,11 +912,16 @@ def _finalize_provider_run(summary, deadline):
     try:
         _publish_final_summary(summary, deadline)
         if eligible:
-            _publish_completion_marker(summary, deadline)
+            _publish_completion_marker(
+                summary, deadline - COMPLETION_RECONCILE_RESERVE_SECONDS)
             summary["status"] = "completed"
     except Exception as error:
         if eligible:
             summary["status"] = "incomplete"
+            try:
+                _reconcile_completion_marker(summary, deadline)
+            except Exception as reconcile_error:
+                summary["provider_termination"]["completion_reconcile_error"] = type(reconcile_error).__name__
         summary["provider_termination"]["summary_persist_error"] = type(error).__name__
     return summary
 

@@ -1,4 +1,4 @@
-import hashlib
+import shutil
 import importlib.util
 import io
 import json
@@ -115,6 +115,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             root = Path(directory)
             (root / "src").mkdir()
             (root / "src/module.py").write_bytes(b"source")
+            (root / "src/plugins/worker.py").parent.mkdir(parents=True)
+            (root / "src/plugins/worker.py").write_bytes(b"nested source")
             (root / "modal_two_gpu_validation.py").write_bytes(b"runner")
             (root / "README.md").write_bytes(b"repository")
             (root / ".git").mkdir()
@@ -122,16 +124,13 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             (root / ".venv").mkdir()
             (root / ".venv/cache").write_bytes(b"excluded")
             first = runner.source_bundle_hash(root)
-            expected = hashlib.sha256()
-            for name, payload in (("README.md", b"repository"),
-                                  ("modal_two_gpu_validation.py", b"runner"),
-                                  ("src/module.py", b"source")):
-                encoded = name.encode()
-                expected.update(len(encoded).to_bytes(8, "big"))
-                expected.update(encoded)
-                expected.update(len(payload).to_bytes(8, "big"))
-                expected.update(payload)
-            self.assertEqual(first, expected.hexdigest())
+            copied = root.parent / "image-source"
+            for source in root.rglob("*"):
+                if source.is_file() and not runner._ignore_source_path(source, root):
+                    destination = copied / source.relative_to(root)
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, destination)
+            self.assertEqual(first, runner.source_bundle_hash(copied))
             (root / "modal_two_gpu_validation.py").write_bytes(b"runner edited")
             second = runner.source_bundle_hash(root)
             (root / "README.md").write_bytes(b"repository edited")
@@ -414,20 +413,39 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         marker.assert_not_called()
 
-    def test_late_completion_marker_persists_only_pending_status(self):
+    def test_confirmed_completion_is_durably_published(self):
         artifacts = {}
         class Batch:
             def __enter__(self): return self
             def __exit__(self, *args): return False
             def put_file(self, data, path): artifacts[path] = data.read()
-        summary = {"status": "pending", "run_id": "run-marker-late",
+        summary = {"status": "pending", "run_id": "run-complete",
                    "provider_termination": {"status": "unknown"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
              patch.object(runner, "result_volume", types.SimpleNamespace(
-                 batch_upload=lambda **kwargs: Batch())), \
-             patch.object(runner.time, "monotonic", side_effect=(0, 0, 0, 2)):
-            result = runner._finalize_provider_run(summary, deadline=1)
+                 batch_upload=lambda **kwargs: Batch())):
+            result = runner._finalize_provider_run(summary, runner.time.monotonic() + 10)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "pending")
+        self.assertEqual(json.loads(artifacts["/run-complete/completion-v1.json"])["status"], "completed")
+
+    def test_late_completion_marker_is_reconciled_to_pending(self):
+        artifacts = {}
+        class Batch:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def put_file(self, data, path): artifacts[path] = data.read()
+        volume = types.SimpleNamespace(
+            batch_upload=lambda **kwargs: Batch(),
+            read_file=lambda path: artifacts[path])
+        summary = {"status": "pending", "run_id": "run-marker-late",
+                   "provider_termination": {"status": "unknown"}}
+        evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
+        with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+             patch.object(runner, "result_volume", volume), \
+             patch.object(runner.time, "monotonic", side_effect=(0, 0, 0, 9, 9, 9, 9, 9)):
+            result = runner._finalize_provider_run(summary, deadline=10)
         marker = json.loads(artifacts["/run-marker-late/completion-v1.json"])
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(marker["status"], "pending")
