@@ -394,7 +394,7 @@ class MultiWorkerManager:
         worker = candidates[selected]
         lease = Lease(request_id, body, asyncio.get_running_loop().create_future())
         lease.ready.add_done_callback(_observe)
-        lease.worker, lease.generation = worker, worker.generation
+        lease.worker, lease.worker_generation = worker, worker.generation
         if self.mode == "local":
             try:
                 if self.gateway_owner is None:
@@ -427,7 +427,7 @@ class MultiWorkerManager:
         if self.mode == "local":
             try:
                 self.lifecycle.authorize_dispatch(self.gateway_owner, lease.worker.definition.id,
-                                                  lease.generation, lease.request_id)
+                                                  lease.worker_generation, lease.request_id)
             except Exception:
                 raise RouterError(503, "not_ready", "The selected worker became unavailable.") from None
 
@@ -435,7 +435,7 @@ class MultiWorkerManager:
         worker = lease.worker
         try:
             prepare = (self.lifecycle.prepare(self.gateway_owner, worker.definition.id,
-                                              lease.generation, lease.request_id,
+                                              lease.worker_generation, lease.request_id,
                                               lease.request.model,
                                               [message.model_dump() for message in lease.request.messages],
                                               lease.request.max_tokens)
@@ -448,7 +448,7 @@ class MultiWorkerManager:
                 if lease not in worker.queue:
                     break
                 await worker.available.wait()
-            if worker.generation != lease.generation or worker.state != "ready":
+            if worker.generation != lease.worker_generation or worker.state != "ready":
                 raise RouterError(503, "not_ready", "The selected worker became unavailable.")
             if lease not in worker.active:
                 raise RouterError(503, "not_ready", "The selected worker lost its admission slot.")

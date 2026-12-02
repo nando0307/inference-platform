@@ -86,6 +86,7 @@ class Lease:
     request: RoutingRequest
     ready: asyncio.Future
     generation: int = field(default_factory=lambda: next(_lease_generations))
+    worker_generation: int | None = None
     prepared: dict | None = None
     task: asyncio.Task | None = None
     upstream: httpx.Response | None = None
@@ -621,7 +622,7 @@ async def _complete(request, lease):
         payload["stream_options"] = {"include_usage": True}
     client = request.app.state.client
     worker = getattr(lease, "worker", None)
-    if worker is not None and (worker.generation != lease.generation
+    if worker is not None and (worker.generation != lease.worker_generation
                                or lease not in worker.active or worker.state != "ready"):
         raise RouterError(503, "not_ready", "The selected worker became unavailable.")
     engine = worker.engine if worker is not None else request.app.state.manager.engine

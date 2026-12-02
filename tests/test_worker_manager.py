@@ -87,6 +87,27 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(caught.exception).lower())
         await manager.release(lease, True)
 
+    async def test_consecutive_requests_keep_unique_traffic_ids_and_worker_fence(self):
+        manager = MultiWorkerManager(self.config("A"), engine_factory=FakeEngine)
+        self.addAsyncCleanup(manager.shutdown)
+        await manager.start()
+        first = manager.submit(request(LOW_MODEL), "request-a")
+        await first.ready
+        before = manager.snapshot()["workers"]["small-0"]["active_lease_ids"]
+        worker_generation = first.worker_generation
+        await manager.release(first, True)
+
+        second = manager.submit(request(LOW_MODEL), "request-b")
+        await second.ready
+        after = manager.snapshot()["workers"]["small-0"]["active_lease_ids"]
+        self.assertEqual(first.worker_generation, second.worker_generation)
+        self.assertEqual(worker_generation, second.worker.generation)
+        self.assertNotEqual(first.generation, second.generation)
+        self.assertEqual(before, [first.generation])
+        self.assertEqual(after, [second.generation])
+        self.assertFalse(set(before) & set(after))
+        await manager.release(second, True)
+
     async def test_least_inflight_replica_routing_is_model_exact_and_stable(self):
         manager = MultiWorkerManager(self.config("B"), engine_factory=FakeEngine)
         self.addAsyncCleanup(manager.shutdown)
