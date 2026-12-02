@@ -278,6 +278,34 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(event["event"] == "placement_timeout" and
                             event["phase"] == "terminal_verification" for event in self.executor.events))
 
+    async def test_interrupted_activation_retry_observation_keeps_deadline(self):
+        interrupted = False
+
+        async def interrupt_after_commit(action, worker):
+            nonlocal interrupted
+            if action == "activate" and worker == "B" and not interrupted:
+                interrupted = True
+                raise asyncio.CancelledError()
+
+        self.runtime.after = interrupt_after_commit
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        record = next(iter(self.executor.journal.values()))
+        activation = ("forward", len(self.rec.transition), "activation")
+        record.deadlines[activation] = asyncio.get_running_loop().time() - 1
+
+        blocked = asyncio.Event()
+
+        async def block_retry_observation():
+            await blocked.wait()
+
+        self.runtime.read = block_retry_observation
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual(result.status, "degraded")
+        self.assertIsNone(result.placement)
+        self.assertIsNone(result.workers)
+        blocked.set()
+
     async def test_blocked_command_is_cancelled_before_mutation(self):
         gate = asyncio.Event()
         async def hold(action, worker):

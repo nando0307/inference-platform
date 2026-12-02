@@ -326,10 +326,14 @@ class PlacementExecutor:
                 acquired.append(lock)
             group = self.resources
             record = self.journal.get(key)
+            activation_retry_limit = (
+                record.deadlines.get(("forward", len(recommendation.transition), "activation"))
+                if record and record.activation_pending else None
+            )
             if self.active.get(group) not in (None, key):
                 return reject("unfinished resource-group operation")
             try:
-                state = await self._observe(runtime, record)
+                state = await self._observe(runtime, record, activation_retry_limit)
             except (ValueError, TimeoutError) as error:
                 if isinstance(error, TimeoutError):
                     self._emit("placement_timeout", key, name, phase="observation", reason=str(error))
@@ -502,7 +506,7 @@ class PlacementExecutor:
                         record.index = index + 1
                         record.intent = None
                         self._emit("placement_step_completed", key, name, step.worker, action=step.action)
-                    snapshot = await observe()
+                    snapshot = await observe(activation_retry_limit)
                     if record.activation_pending and snapshot.placement == recommendation.candidate:
                         # The adapter committed before cancellation interrupted its acknowledgement.
                         # Verify under the original deadline without repeating the mutation.
