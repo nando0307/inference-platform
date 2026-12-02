@@ -108,6 +108,27 @@ class DeviceEvidenceTests(unittest.TestCase):
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
+    def test_required_telemetry_rejects_missing_phase_and_unknown_after_cleanup(self):
+        sample = "\n".join(("GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver",
+                              "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"))
+        phases = ["before_load", "after_load_before_traffic", "during_protocol", "after_cleanup"]
+        complete = [{"phase": phase, "nvidia_smi": sample} for phase in phases]
+        self.assertTrue(runner._telemetry_complete(complete))
+        self.assertFalse(runner._telemetry_complete(complete[:-2]))
+        complete[-1] = {"phase": "after_cleanup", "status": "unknown", "nvidia_smi": sample}
+        self.assertFalse(runner._telemetry_complete(complete))
+
+    def test_main_skips_placement_for_probe_but_rejects_hardware_before_remote(self):
+        remote = types.SimpleNamespace(remote=lambda: {"status": "interactive_stdin_verified"})
+        with patch.object(runner, "interactive_stdin_probe", remote), \
+             patch("builtins.print") as output:
+            runner.main(probe_interactive_stdin=True)
+            output.assert_called_once()
+        with patch.object(runner, "validate") as validate:
+            with self.assertRaisesRegex(ValueError, "requires placement"):
+                runner.main("invalid")
+            validate.remote.assert_not_called()
+
     def test_deadline_clamps_sleep_and_expires(self):
         with patch.object(runner.time, "monotonic", return_value=10), \
              patch.object(runner.time, "sleep") as sleep:
@@ -146,7 +167,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertEqual(saved["repository_sha"], "test-sha")
             self.assertEqual(saved["cleanup"]["status"], "complete")
 
-    def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0):
+    def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0,
+                             post_cleanup_probe_failure=False):
         from src.serving_config import load_config
         config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
         leaders = {row.id: 1001 + index for index, row in enumerate(config.workers)}
@@ -196,10 +218,13 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner.modal, "interact"), \
              patch.object(runner, "_prepare_cache", return_value={"models": "verified"}), \
              patch.object(runner, "_check_gateway_imports", return_value={"vllm": "0.33.0"}), \
-             patch.object(runner, "_gpu_snapshot", return_value=(
-                 runner.validate_devices([{"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000001"},
-                                          {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000002"}]),
-                 {"nvidia_smi": "gpu-sample", "image": runner.IMAGE_DIGEST})), \
+             patch.object(runner, "_gpu_snapshot", side_effect=(
+                 [(runner.validate_devices([{"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+                                            {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000002"}]),
+                   {"nvidia_smi": "GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver\n"
+                                  "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver",
+                    "image": runner.IMAGE_DIGEST})] * (3 if post_cleanup_probe_failure else 4)
+                  + ([RuntimeError("post-cleanup probe failed")] if post_cleanup_probe_failure else []))), \
              patch.object(runner, "_gateway_metrics", return_value=metrics), \
              patch.object(runner.urllib.request, "urlopen", return_value=Response()), \
              patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
@@ -221,6 +246,12 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertTrue(result["checks"]["eight_case_protocol"])
             self.assertEqual(saved["repository_sha"], "mock-sha")
             self.assertEqual(len(saved["worker_processes"]), 2)
+
+    def test_post_cleanup_gpu_probe_failure_prevents_completed_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(directory, post_cleanup_probe_failure=True)
+            self.assertEqual(result["gpu_samples"][-1]["status"], "unknown")
+            self.assertNotEqual(result["status"], "completed")
 
     def test_run_placement_protocol_failure_stays_failed_after_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:

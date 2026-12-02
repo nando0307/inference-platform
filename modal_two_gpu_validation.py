@@ -380,6 +380,25 @@ def _gateway_metrics(token):
         return json.loads(response.read())
 
 
+def _has_device_telemetry(sample):
+    if sample.get("status") == "unknown":
+        return False
+    rows = [line.split(",") for line in sample.get("nvidia_smi", "").splitlines()]
+    if len(rows) != 2 or any(len(row) != 6 for row in rows):
+        return False
+    try:
+        return (len({row[0].strip() for row in rows}) == 2
+                and all(UUID_RE.fullmatch(row[0].strip()) for row in rows)
+                and all(float(row[index].strip()) >= 0 for row in rows for index in (2, 3, 4)))
+    except ValueError:
+        return False
+
+
+def _telemetry_complete(samples):
+    phases = {sample.get("phase") for sample in samples if _has_device_telemetry(sample)}
+    return {"before_load", "after_load_before_traffic", "during_protocol", "after_cleanup"} <= phases
+
+
 def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
     group_apps = [row for row in gpu_processes if pid_groups.get(row["pid"]) == pgid]
     if not group_apps or any(row.get("gpu_uuid") != expected_uuid for row in group_apps):
@@ -532,6 +551,9 @@ def run_placement(placement, repository_sha="unknown"):
                                                kwargs={"echo": True}, daemon=True)
         protocol_log_thread.start()
         last_gpu_sample = time.monotonic()
+        summary["gpu_samples"].append({"phase": "during_protocol",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
         while protocol.poll() is None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("The 900-second application deadline expired during protocol.")
@@ -621,6 +643,10 @@ def run_placement(placement, repository_sha="unknown"):
         except Exception as error:
             summary["gpu_samples"].append({"phase": "after_cleanup", "status": "unknown",
                 "reason": type(error).__name__, "recorded_at": datetime.now(timezone.utc).isoformat()})
+        if summary["status"] in {"running", "completed"} and not _telemetry_complete(summary["gpu_samples"]):
+            summary["status"] = "failed"
+            summary.setdefault("error", {"type": "TelemetryIncomplete",
+                                          "message": "Required per-device GPU telemetry is incomplete."})
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         summary["logs"] = {name: _tail(run_dir / f"{name}.log") for name in ("gateway", "protocol", "integration")}
         _checkpoint(run_dir, summary)
@@ -646,10 +672,12 @@ def validate(placement: str, repository_sha: str):
 
 
 @app.local_entrypoint()
-def main(placement: str, probe_interactive_stdin: bool = False):
+def main(placement: str = None, probe_interactive_stdin: bool = False):
     if probe_interactive_stdin:
         print(json.dumps(interactive_stdin_probe.remote(), indent=2))
         return
+    if placement not in {"A", "B", "C", "D"}:
+        raise ValueError("Hardware validation requires placement A, B, C, or D.")
     try:
         repository_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=5).strip()
     except (subprocess.SubprocessError, OSError):
