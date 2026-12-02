@@ -52,7 +52,7 @@ def load_runner():
 runner = load_runner()
 
 
-def fake_volume(artifacts, on_write=None):
+def fake_volume(artifacts, on_write=None, on_enter=None):
     class Call:
         def __init__(self, sync_call, async_call):
             self.sync_call, self.aio = sync_call, async_call
@@ -62,7 +62,10 @@ def fake_volume(artifacts, on_write=None):
     class Batch:
         def __enter__(self): return self
         def __exit__(self, *args): return False
-        async def __aenter__(self): return self
+        async def __aenter__(self):
+            if on_enter:
+                await on_enter()
+            return self
         async def __aexit__(self, *args): return False
         def __init__(self):
             self.put_file = Call(self.put, self.put_async)
@@ -251,7 +254,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 self.assertEqual(saved["status"], "incomplete")
                 self.assertEqual(saved["error"]["message"], "cache missing")
                 return {"protocol": None, "gateway": None, "worker_process_groups": {},
-                        "elapsed_seconds": 0.0}
+                        "worker_ownership_complete": True, "elapsed_seconds": 0.0}
 
             with patch.object(runner, "RUN_ROOT", Path(directory)), \
                  patch.object(runner.modal, "interact"), \
@@ -267,6 +270,64 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertEqual(saved["error"]["message"], "cache missing")
             self.assertEqual(saved["repository_sha"], "test-sha")
             self.assertEqual(saved["cleanup"]["status"], "complete")
+
+    def test_startup_exit_stops_engine_group_captured_before_all_workers_ready(self):
+        from src.serving_config import load_config
+        config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
+        worker = config.workers[0]
+        engine = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
+        gateway = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.exit(7)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True)
+        gateway.wait()
+        self.addCleanup(lambda: runner._stop_process_group_id(engine.pid))
+        devices = runner.validate_devices([
+            {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+            {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000002"}])
+        environment = {"image": runner.IMAGE_DIGEST,
+                       "nvidia_smi": "GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver\\n"
+                                     "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"}
+
+        def process_rows(timeout=10):
+            if engine.poll() is not None:
+                return []
+            return [{"pid": engine.pid, "ppid": 1, "pgid": engine.pid,
+                     "command": f"vllm serve {worker.model} --port {worker.endpoint.rsplit(':', 1)[-1]}"}]
+
+        process_group_gone = runner._process_group_gone
+        def group_gone(pgid):
+            if pgid == engine.pid:
+                return engine.poll() is not None
+            return process_group_gone(pgid)
+
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(runner, "RUN_ROOT", Path(directory)), \
+             patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
+             patch.object(runner.modal, "interact"), \
+             patch.object(runner, "_prepare_cache", return_value={"models": "verified"}), \
+             patch.object(runner, "_check_gateway_imports", return_value={"vllm": "0.33.0"}), \
+             patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
+             patch.object(runner, "_gpu_snapshot", side_effect=[(devices, environment),
+                                                                   (devices, environment)]), \
+             patch.object(runner, "_process_table", side_effect=process_rows), \
+             patch.object(runner, "_process_group_gone", side_effect=group_gone), \
+             patch.object(runner, "_process_groups", side_effect=lambda timeout=10: (
+                 {engine.pid: engine.pid} if engine.poll() is None else {})), \
+             patch.object(runner, "_gpu_processes", return_value=[]), \
+             patch.object(runner.subprocess, "Popen", return_value=gateway), \
+             patch.object(runner.result_volume, "commit") as commit:
+            commit.aio = AsyncMock()
+            result = runner.run_placement("A", "test-sha")
+        self.assertIsNotNone(engine.poll(), {"workers": result["worker_processes"],
+                                           "cleanup": result["cleanup"]})
+        self.assertEqual(result["worker_processes"][worker.id]["pgid"], engine.pid)
+        self.assertTrue(result["cleanup"]["worker_process_groups"][worker.id]["gone"])
+        self.assertFalse(result["cleanup"]["worker_ownership_complete"])
+        self.assertNotEqual(result["cleanup"]["status"], "complete")
 
     def test_expired_cache_preflight_never_launches_gateway(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -334,7 +395,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         cleanup = {"protocol": {"gone": True} if protocol_exit == 0 else {"gone": True},
                    "gateway": {"gone": True},
                    "worker_process_groups": {worker.id: {"gone": True} for worker in config.workers},
-                   "elapsed_seconds": 0.01}
+                   "worker_ownership_complete": True, "elapsed_seconds": 0.01}
         gpu_rows = [apps, []]
         group_rows = [{}, {}]
         with patch.object(runner, "RUN_ROOT", Path(directory)), \
@@ -401,17 +462,27 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_final_summary_upload_never_publishes_completed_status(self):
         uploaded = {}
-        class Batch:
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def put_file(self, data, path): uploaded[path] = data.read()
         summary = {"run_id": "run-1", "status": "completed",
                    "provider_termination": {"status": "confirmed", "state": "STOPPED"}}
-        with patch.object(runner, "result_volume", types.SimpleNamespace(batch_upload=lambda **kwargs: Batch())):
+        with patch.object(runner, "result_volume", fake_volume(uploaded)):
             runner._publish_final_summary(summary, runner.time.monotonic() + 2)
         persisted = json.loads(uploaded["/run-1/summary-v1.json"])
         self.assertEqual(persisted["provider_termination"]["state"], "STOPPED")
         self.assertEqual(persisted["status"], "pending")
+
+    def test_hanging_final_summary_upload_respects_deadline(self):
+        async def hang_upload():
+            await asyncio.Event().wait()
+        summary = {"status": "pending", "run_id": "run-summary-hangs",
+                   "provider_termination": {"status": "confirmed"}}
+        evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
+        started = time.monotonic()
+        with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+             patch.object(runner, "result_volume", fake_volume({}, on_enter=hang_upload)):
+            result = runner._finalize_provider_run(summary, deadline=started + 0.05)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("summary_persist_error", result["provider_termination"])
 
     def test_provider_finalizer_completes_only_after_confirmed_stop_and_persistence(self):
         summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
@@ -427,17 +498,16 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_late_persisted_pending_write_never_leaves_completed_evidence(self):
         artifacts = {}
-        class Batch:
-            def __enter__(self): return self
-            def __exit__(self, *args): return False
-            def put_file(self, data, path): artifacts[path] = data.read()
+        clock = [0]
+        def on_write(path, payload):
+            if path.endswith("summary-v1.json"):
+                clock[0] = 2
         summary = {"status": "pending", "run_id": "run-late",
                    "provider_termination": {"status": "confirmed"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
-             patch.object(runner, "result_volume", types.SimpleNamespace(
-                 batch_upload=lambda **kwargs: Batch())), \
-             patch.object(runner.time, "monotonic", side_effect=(0, 2)), \
+             patch.object(runner, "result_volume", fake_volume(artifacts, on_write)), \
+             patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
              patch.object(runner, "_publish_completion_marker") as marker:
             result = runner._finalize_provider_run(summary, deadline=1)
         persisted = json.loads(artifacts["/run-late/summary-v1.json"])
@@ -526,6 +596,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         complete = {"status": "complete", "protocol": {"gone": True}, "gateway": {"gone": True},
                     "worker_process_groups": {"small-0": {"gone": True}},
                     "worker_pgid_members_after": {"small-0": []},
+                    "worker_ownership_complete": True,
                     "owned_compute_pids_remaining": []}
         self.assertTrue(runner._cleanup_complete(complete))
         for key, value in (("gateway", {"gone": False}),
@@ -535,6 +606,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             broken = {**complete, key: value}
             self.assertFalse(runner._cleanup_complete(broken), key)
         self.assertFalse(runner._cleanup_complete({"status": "unknown"}))
+        unverified = {**complete, "worker_ownership_complete": False}
+        self.assertFalse(runner._cleanup_complete(unverified))
 
     def test_log_evidence_is_bounded(self):
         sanitized = runner._sanitize_log(b"x" * 20000)

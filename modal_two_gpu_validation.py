@@ -14,6 +14,7 @@ import time
 import threading
 import uuid
 import urllib.request
+from urllib.parse import urlsplit
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -236,6 +237,7 @@ def _record_failure(summary, error):
 def _cleanup_complete(cleanup):
     members = cleanup.get("worker_pgid_members_after")
     return (cleanup.get("status") == "complete"
+            and cleanup.get("worker_ownership_complete") is True
             and not cleanup.get("owned_compute_pids_remaining")
             and all(cleanup.get(name) is None
                     or cleanup.get(name, {}).get("gone") is True
@@ -310,7 +312,9 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
     if gateway is not None:
         targets["gateway"] = gateway.pid
     for worker_id, row in worker_processes.items():
-        targets[f"worker:{worker_id}"] = row["pgid"]
+        pgid = row.get("pgid")
+        if type(pgid) is int and pgid > 0:
+            targets[f"worker:{worker_id}"] = pgid
     records = {name: {"pgid": pgid, "term_sent": False, "kill_sent": False,
                       "gone": False} for name, pgid in targets.items()}
     started = time.monotonic()
@@ -369,10 +373,17 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
             except Exception as error:
                 records[name]["poll_error"] = type(error).__name__
     records["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    worker_records = {
+        worker_id: records.get(f"worker:{worker_id}",
+            {"pgid": row.get("pgid"), "gone": False, "ownership_status": "unknown"})
+        for worker_id, row in worker_processes.items()
+    }
+    ownership_complete = all(row.get("ownership_status") in {"observed", "verified"}
+                             and type(row.get("pgid")) is int for row in worker_processes.values())
     return {"protocol": records.get("protocol"), "gateway": records.get("gateway"),
-            "worker_process_groups": {
-                worker_id: records.get(f"worker:{worker_id}") for worker_id in worker_processes
-            }, "elapsed_seconds": records["elapsed_seconds"]}
+            "worker_process_groups": worker_records,
+            "worker_ownership_complete": ownership_complete,
+            "elapsed_seconds": records["elapsed_seconds"]}
 
 
 def _prepare_cache():
@@ -506,6 +517,27 @@ def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes,
     return group_apps
 
 
+def _capture_startup_worker_groups(summary, config, process_rows):
+    workers = summary.setdefault("worker_processes", {})
+    for worker in config.workers:
+        existing = workers.get(worker.id, {})
+        if existing.get("ownership_status") == "verified":
+            continue
+        port = urlsplit(worker.endpoint).port
+        matches = [row for row in process_rows
+                   if f"--port {port}" in row.get("command", "")
+                   and type(row.get("pgid")) is int and row["pgid"] > 0]
+        leader = next((row for row in matches if row.get("pid") == row["pgid"]), None)
+        if leader is not None:
+            workers[worker.id] = {"pid": leader["pid"], "pgid": leader["pgid"],
+                                  "gpu_uuid": worker.gpu_uuid,
+                                  "ownership_status": "observed"}
+    summary["worker_ownership_complete"] = all(
+        type(workers.get(worker.id, {}).get("pgid")) is int
+        and workers[worker.id].get("ownership_status") in {"observed", "verified"}
+        for worker in config.workers)
+
+
 def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
     """Run a single interactive A-D protocol and persist partial evidence on errors."""
     modal.interact()
@@ -518,7 +550,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                "placement": placement, "started_at": datetime.now(timezone.utc).isoformat(),
                "repository_sha": repository_sha, "source_bundle_sha256": source_sha256,
                "provider_termination": {"status": "unknown", "evidence": None},
-               "checks": {}, "cases": [], "gpu_samples": [],
+               "checks": {}, "cases": [], "gpu_samples": [], "worker_processes": {},
+               "owned_compute_pids": [], "worker_ownership_complete": True,
                "cleanup": {"status": "not_started"}}
     gateway = protocol = None
     cleanup_deadline = None
@@ -554,6 +587,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python"}
         gateway_log = run_dir / "gateway.log"
         _ensure_before_deadline(deadline)
+        summary["worker_ownership_complete"] = False
+        summary["worker_processes"] = {
+            worker.id: {"pid": None, "pgid": None, "gpu_uuid": worker.gpu_uuid,
+                        "ownership_status": "unknown"}
+            for worker in config.workers}
         gateway = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "src.model_router:create_app", "--factory",
              "--host", "127.0.0.1", "--port", "8000", "--workers", "1", "--no-access-log"],
@@ -568,6 +606,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         while time.monotonic() < ready_deadline:
             if gateway.poll() is not None:
                 raise RuntimeError(f"Gateway exited during startup ({gateway.returncode}).")
+            try:
+                _capture_startup_worker_groups(
+                    summary, config, _process_table(timeout=max(0.1, min(5, deadline - time.monotonic()))))
+            except (OSError, subprocess.SubprocessError, ValueError):
+                summary["worker_ownership_complete"] = False
             try:
                 _ensure_before_deadline(deadline)
                 with urllib.request.urlopen("http://127.0.0.1:8000/ready",
@@ -602,12 +645,14 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                 worker.id, worker.gpu_uuid, pgid,
                 summary["gpu_processes_before_protocol"], process_groups)
             worker_processes[worker.id] = {"pid": leader, "pgid": pgid,
+                                           "ownership_status": "verified",
                                            "gpu_compute_processes": assigned,
                                            "gpu_uuid": worker.gpu_uuid,
                                            "processes": _worker_process_evidence(
                                                worker.id, pgid, worker.gpu_uuid, process_rows,
                                                summary["gpu_processes_before_protocol"])}
         summary["worker_processes"] = worker_processes
+        summary["worker_ownership_complete"] = True
         summary["owned_compute_pids"] = sorted({row["pid"] for worker in worker_processes.values()
                                                 for row in worker["gpu_compute_processes"]})
         summary["ready_at"] = datetime.now(timezone.utc).isoformat()
@@ -725,6 +770,12 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             raise RuntimeError(f"Protocol exited without its artifact ({protocol.returncode}).")
         summary["status"] = "running"
     except BaseException as error:
+        if gateway is not None and not summary.get("worker_ownership_complete"):
+            try:
+                _capture_startup_worker_groups(
+                    summary, config, _process_table(timeout=max(0.1, min(5, deadline - time.monotonic()))))
+            except Exception as ownership_error:
+                summary["worker_ownership_error"] = type(ownership_error).__name__
         _record_failure(summary, error)
         cleanup_deadline = time.monotonic() + 58
         try:
@@ -770,7 +821,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                                  or summary["cleanup"].get(name, {}).get("gone") is True
                                  for name in ("protocol", "gateway"))
             summary["cleanup"]["status"] = (
-                "complete" if not remaining_owned and groups_stopped and groups_empty and runner_stopped
+                "complete" if summary["cleanup"].get("worker_ownership_complete") is True
+                and not remaining_owned and groups_stopped and groups_empty and runner_stopped
                 else "failed")
         except Exception as error:
             summary["cleanup"]["status"] = "unknown"
@@ -860,10 +912,7 @@ def _publish_final_summary(summary, deadline):
         raise TimeoutError("Provider finalization deadline expired before evidence upload.")
     pending = {**summary, "status": "pending" if summary.get("status") == "completed" else summary.get("status")}
     payload = json.dumps(pending, indent=2, allow_nan=False).encode() + b"\n"
-    with result_volume.batch_upload(force=True) as batch:
-        batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/summary-v1.json")
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired during evidence upload.")
+    _volume_write(payload, f"/{summary['run_id']}/summary-v1.json", deadline)
 
 
 def _volume_write(payload, path, deadline):
