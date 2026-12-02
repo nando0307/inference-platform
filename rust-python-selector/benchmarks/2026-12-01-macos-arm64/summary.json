@@ -1,0 +1,194 @@
+[
+  {
+    "backend": "python",
+    "candidates": 2,
+    "policy": "least-inflight",
+    "p50_us": 0.584,
+    "p95_us": 1.542,
+    "p99_us": 1.792
+  },
+  {
+    "backend": "rust",
+    "candidates": 2,
+    "policy": "least-inflight",
+    "p50_us": 1.625,
+    "p95_us": 1.959,
+    "p99_us": 4.791
+  },
+  {
+    "backend": "python",
+    "candidates": 2,
+    "policy": "least-queue-depth",
+    "p50_us": 0.584,
+    "p95_us": 1.583,
+    "p99_us": 1.709
+  },
+  {
+    "backend": "rust",
+    "candidates": 2,
+    "policy": "least-queue-depth",
+    "p50_us": 1.625,
+    "p95_us": 4.416,
+    "p99_us": 10.334
+  },
+  {
+    "backend": "python",
+    "candidates": 2,
+    "policy": "round-robin",
+    "p50_us": 0.5,
+    "p95_us": 1.375,
+    "p99_us": 1.542
+  },
+  {
+    "backend": "rust",
+    "candidates": 2,
+    "policy": "round-robin",
+    "p50_us": 1.625,
+    "p95_us": 2.333,
+    "p99_us": 4.833
+  },
+  {
+    "backend": "python",
+    "candidates": 2,
+    "policy": "weighted-capacity",
+    "p50_us": 1.125,
+    "p95_us": 2.958,
+    "p99_us": 3.167
+  },
+  {
+    "backend": "rust",
+    "candidates": 2,
+    "policy": "weighted-capacity",
+    "p50_us": 2.0,
+    "p95_us": 2.875,
+    "p99_us": 28.0
+  },
+  {
+    "backend": "python",
+    "candidates": 16,
+    "policy": "least-inflight",
+    "p50_us": 2.084,
+    "p95_us": 2.458,
+    "p99_us": 5.291
+  },
+  {
+    "backend": "rust",
+    "candidates": 16,
+    "policy": "least-inflight",
+    "p50_us": 10.25,
+    "p95_us": 26.584,
+    "p99_us": 184.458
+  },
+  {
+    "backend": "python",
+    "candidates": 16,
+    "policy": "least-queue-depth",
+    "p50_us": 2.083,
+    "p95_us": 5.208,
+    "p99_us": 12.791
+  },
+  {
+    "backend": "rust",
+    "candidates": 16,
+    "policy": "least-queue-depth",
+    "p50_us": 10.25,
+    "p95_us": 27.291,
+    "p99_us": 190.541
+  },
+  {
+    "backend": "python",
+    "candidates": 16,
+    "policy": "round-robin",
+    "p50_us": 1.125,
+    "p95_us": 1.333,
+    "p99_us": 3.334
+  },
+  {
+    "backend": "rust",
+    "candidates": 16,
+    "policy": "round-robin",
+    "p50_us": 10.208,
+    "p95_us": 26.584,
+    "p99_us": 178.833
+  },
+  {
+    "backend": "python",
+    "candidates": 16,
+    "policy": "weighted-capacity",
+    "p50_us": 4.5,
+    "p95_us": 11.083,
+    "p99_us": 63.375
+  },
+  {
+    "backend": "rust",
+    "candidates": 16,
+    "policy": "weighted-capacity",
+    "p50_us": 12.75,
+    "p95_us": 39.959,
+    "p99_us": 259.083
+  },
+  {
+    "backend": "python",
+    "candidates": 128,
+    "policy": "least-inflight",
+    "p50_us": 13.917,
+    "p95_us": 33.0,
+    "p99_us": 201.75
+  },
+  {
+    "backend": "rust",
+    "candidates": 128,
+    "policy": "least-inflight",
+    "p50_us": 78.833,
+    "p95_us": 294.583,
+    "p99_us": 936.209
+  },
+  {
+    "backend": "python",
+    "candidates": 128,
+    "policy": "least-queue-depth",
+    "p50_us": 13.667,
+    "p95_us": 33.375,
+    "p99_us": 115.625
+  },
+  {
+    "backend": "rust",
+    "candidates": 128,
+    "policy": "least-queue-depth",
+    "p50_us": 78.25,
+    "p95_us": 206.083,
+    "p99_us": 532.0
+  },
+  {
+    "backend": "python",
+    "candidates": 128,
+    "policy": "round-robin",
+    "p50_us": 5.041,
+    "p95_us": 6.125,
+    "p99_us": 34.917
+  },
+  {
+    "backend": "rust",
+    "candidates": 128,
+    "policy": "round-robin",
+    "p50_us": 78.75,
+    "p95_us": 382.042,
+    "p99_us": 1222.833
+  },
+  {
+    "backend": "python",
+    "candidates": 128,
+    "policy": "weighted-capacity",
+    "p50_us": 31.041,
+    "p95_us": 77.417,
+    "p99_us": 275.791
+  },
+  {
+    "backend": "rust",
+    "candidates": 128,
+    "policy": "weighted-capacity",
+    "p50_us": 98.333,
+    "p95_us": 304.708,
+    "p99_us": 898.625
+  }
+]
