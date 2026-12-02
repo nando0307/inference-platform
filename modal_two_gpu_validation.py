@@ -29,7 +29,7 @@ PYTHON_ALIAS_SETUP = 'RUN ln -s "$(command -v python3)" "$(dirname "$(command -v
 APP_BUDGET_SECONDS = 900
 PROVIDER_TIMEOUT_SECONDS = 958
 STARTUP_LIMIT_SECONDS = 360
-COMPLETION_RECONCILE_RESERVE_SECONDS = 5
+FINAL_SUMMARY_RESERVE_SECONDS = 5
 LOG_TAIL_BYTES = 16_384
 UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
 RESULT_VOLUME = "inference-two-gpu-validation-evidence"
@@ -928,67 +928,22 @@ def _volume_write(payload, path, deadline):
         raise TimeoutError("Provider finalization deadline expired during volume write.")
 
 
-def _read_volume_file(path, deadline):
-    async def read():
-        chunks = []
-        async for chunk in result_volume.read_file.aio(path):
-            chunks.append(chunk)
-        return b"".join(chunks)
-
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("Provider finalization deadline expired before volume read.")
-    payload = asyncio.run(asyncio.wait_for(read(), timeout=remaining))
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired during volume read.")
-    return payload
-
-
-def _publish_completion_marker(summary, deadline):
-    if deadline <= time.monotonic():
-        raise TimeoutError("Provider finalization deadline expired before completion marker.")
-    payload = json.dumps({"run_id": summary["run_id"], "status": "completed",
-                          "provider_termination": summary["provider_termination"]},
-                         indent=2, allow_nan=False).encode() + b"\n"
-    _volume_write(payload, f"/{summary['run_id']}/completion-v1.json", deadline)
-
-
-def _reconcile_completion_marker(summary, deadline):
-    path = f"/{summary['run_id']}/completion-v1.json"
-    try:
-        current = json.loads(_read_volume_file(path, deadline))
-    except FileNotFoundError:
-        current = None
-    if not current or current.get("status") != "pending":
-        pending = json.dumps({"run_id": summary["run_id"], "status": "pending",
-                              "provider_termination": summary["provider_termination"]},
-                             indent=2, allow_nan=False).encode() + b"\n"
-        _volume_write(pending, path, deadline)
-    verified = json.loads(_read_volume_file(path, deadline))
-    if verified.get("status") != "pending":
-        raise RuntimeError("Completion marker could not be reconciled to pending.")
-
-
 def _finalize_provider_run(summary, deadline):
     evidence = _observe_provider_termination(deadline)
     summary["provider_termination"] = evidence
-    eligible = summary.get("status") == "pending" and evidence.get("status") == "confirmed"
-    if summary.get("status") == "pending" and not eligible:
+    eligible = summary.get("status") in {"pending", "completed"} and evidence.get("status") == "confirmed"
+    if summary.get("status") in {"pending", "completed"}:
         summary["status"] = "incomplete"
+    if eligible:
+        evidence["completion_persistence"] = "unsupported_without_volume_compare_and_swap"
     try:
-        _publish_final_summary(summary, deadline)
-        if eligible:
-            _publish_completion_marker(
-                summary, deadline - COMPLETION_RECONCILE_RESERVE_SECONDS)
-            summary["status"] = "completed"
+        _publish_final_summary(summary, deadline - FINAL_SUMMARY_RESERVE_SECONDS)
     except Exception as error:
-        if eligible:
-            summary["status"] = "incomplete"
-            try:
-                _reconcile_completion_marker(summary, deadline)
-            except Exception as reconcile_error:
-                summary["provider_termination"]["completion_reconcile_error"] = type(reconcile_error).__name__
         summary["provider_termination"]["summary_persist_error"] = type(error).__name__
+        try:
+            _publish_final_summary(summary, deadline)
+        except Exception as evidence_error:
+            summary["provider_termination"]["summary_error_persist_error"] = type(evidence_error).__name__
     return summary
 
 

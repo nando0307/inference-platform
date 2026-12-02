@@ -471,32 +471,35 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(persisted["status"], "pending")
 
     def test_hanging_final_summary_upload_respects_deadline(self):
+        uploads = []
         async def hang_upload():
+            uploads.append(True)
             await asyncio.Event().wait()
         summary = {"status": "pending", "run_id": "run-summary-hangs",
                    "provider_termination": {"status": "confirmed"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         started = time.monotonic()
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+             patch.object(runner, "FINAL_SUMMARY_RESERVE_SECONDS", 0.03), \
              patch.object(runner, "result_volume", fake_volume({}, on_enter=hang_upload)):
-            result = runner._finalize_provider_run(summary, deadline=started + 0.05)
+            result = runner._finalize_provider_run(summary, deadline=started + 0.12)
         self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(len(uploads), 2)
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("summary_persist_error", result["provider_termination"])
 
-    def test_provider_finalizer_completes_only_after_confirmed_stop_and_persistence(self):
-        summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
+    def test_provider_finalizer_fails_closed_without_conditional_volume_writes(self):
+        summary = {"status": "completed", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
-             patch.object(runner, "_publish_final_summary") as publish, \
-             patch.object(runner, "_publish_completion_marker") as marker:
+             patch.object(runner, "_publish_final_summary") as publish:
             result = runner._finalize_provider_run(summary, runner.time.monotonic() + 2)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["provider_termination"], evidence)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["provider_termination"]["completion_persistence"],
+                         "unsupported_without_volume_compare_and_swap")
         publish.assert_called_once()
-        marker.assert_called_once_with(result, unittest.mock.ANY)
 
-    def test_late_persisted_pending_write_never_leaves_completed_evidence(self):
+    def test_late_summary_upload_remains_incomplete_without_completion_write(self):
         artifacts = {}
         clock = [0]
         def on_write(path, payload):
@@ -507,15 +510,14 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
              patch.object(runner, "result_volume", fake_volume(artifacts, on_write)), \
-             patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]), \
-             patch.object(runner, "_publish_completion_marker") as marker:
+             patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]):
             result = runner._finalize_provider_run(summary, deadline=1)
         persisted = json.loads(artifacts["/run-late/summary-v1.json"])
-        self.assertEqual(persisted["status"], "pending")
+        self.assertEqual(persisted["status"], "incomplete")
         self.assertEqual(result["status"], "incomplete")
-        marker.assert_not_called()
+        self.assertNotIn("/run-late/completion-v1.json", artifacts)
 
-    def test_confirmed_completion_is_durably_published(self):
+    def test_confirmed_completion_is_not_published_without_conditional_writes(self):
         artifacts = {}
         summary = {"status": "pending", "run_id": "run-complete",
                    "provider_termination": {"status": "unknown"}}
@@ -523,26 +525,24 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
              patch.object(runner, "result_volume", fake_volume(artifacts)):
             result = runner._finalize_provider_run(summary, runner.time.monotonic() + 10)
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "pending")
-        self.assertEqual(json.loads(artifacts["/run-complete/completion-v1.json"])["status"], "completed")
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "incomplete")
+        self.assertNotIn("/run-complete/completion-v1.json", artifacts)
 
-    def test_late_completion_marker_is_reconciled_to_pending(self):
+    def test_finalizer_never_starts_an_uncertain_completion_write(self):
         artifacts = {}
-        clock = [0]
-        def on_write(path, payload):
-            if path.endswith("completion-v1.json") and json.loads(payload)["status"] == "completed":
-                clock[0] = 9
+        writes = []
         summary = {"status": "pending", "run_id": "run-marker-late",
                    "provider_termination": {"status": "unknown"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
-             patch.object(runner, "result_volume", fake_volume(artifacts, on_write)), \
-             patch.object(runner.time, "monotonic", side_effect=lambda: clock[0]):
-            result = runner._finalize_provider_run(summary, deadline=10)
-        marker = json.loads(artifacts["/run-marker-late/completion-v1.json"])
+             patch.object(runner, "result_volume", fake_volume(
+                 artifacts, lambda path, payload: writes.append((path, json.loads(payload))))):
+            result = runner._finalize_provider_run(summary, deadline=runner.time.monotonic() + 10)
         self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(marker["status"], "pending")
+        self.assertEqual([path for path, _ in writes], ["/run-marker-late/summary-v1.json"])
+        self.assertEqual(writes[0][1]["status"], "incomplete")
+        self.assertNotIn("/run-marker-late/completion-v1.json", artifacts)
 
     def test_provider_finalizer_keeps_pending_run_incomplete_without_stop_evidence(self):
         summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
