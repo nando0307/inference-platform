@@ -1,8 +1,8 @@
 # Rust control plane (schema v1)
 
-Independent library for configuration, typed worker identity/registry, deterministic routing, atomic admission and reservation ownership. It has no Python binding or production integration protocol: Python still owns the gateway, worker execution/lifecycle/health, stream cleanup, and inference. It does not depend on the unfinished placement executor and starts no processes or GPUs. Capacity weights accept positive arbitrary-precision integers, matching Python's schema-v1 behavior. `unicode-ident` supplies the XID character properties used by Python's `str.isidentifier()`; `unicode-normalization` enforces Python's NFKC hostname delimiter check. Rust's standard library has neither.
+Independent library for configuration, typed worker identity/registry, deterministic routing, atomic admission and reservation ownership. The separate [optional Python binding](../docs/native-routing.md) exposes only its stateless selector; Python still owns the gateway, worker execution/lifecycle/health, stream cleanup, and inference. The core has no Python dependency. It does not depend on the unfinished placement executor and starts no processes or GPUs. Capacity weights accept positive arbitrary-precision integers, matching Python's schema-v1 behavior. `unicode-ident` supplies the XID character properties used by Python's `str.isidentifier()`; `unicode-normalization` enforces Python's NFKC hostname delimiter check. Rust's standard library has neither.
 
-`ServingConfig::load` validates the existing A–D JSON topology before constructing identities. `Admission::reserve` holds one mutex across eligibility, policy selection, slot assignment, credit/cursor commit and counters; it returns a non-cloneable `Reservation`. Call `dispatchable` just before handing work off, then `release` once. Dropping the owner (including an aborted future) cancels it. `advance_generation` retires active/queued reservations as failed and fences old owners and stale health updates; a failed worker cannot become ready in the same generation. External/async work must occur **outside** the mutex. No lifecycle work belongs in this crate.
+`ServingConfig::load` validates the existing A–D JSON topology before constructing identities. `Admission::reserve` holds one mutex across eligibility, policy selection, slot assignment, credit/cursor commit and counters; it returns a non-cloneable `Reservation`. Call `wait_ready()` to await FIFO promotion without a runtime dependency: each concurrent waiting future has its own waker, and dropping a future removes only that waiter, **not** its reservation. Call `dispatchable` just before handing work off; it checks current generation and membership, not external lifecycle authority. Dropping the reservation owner cancels and releases it unless `mark_possible_dispatch` recorded that work may have reached upstream. In that case, ordinary `release` and owner drop retain capacity until `release_verified` records authoritative completion or `advance_generation` retires the old generation. `advance_generation` fences old owners and stale health updates; a failed worker cannot become ready in the same generation. External/async work must occur **outside** the mutex. No lifecycle work belongs in this crate.
 
 ## Checks
 
@@ -34,5 +34,20 @@ Committed measurements: [`benchmarks/raw.jsonl`](benchmarks/raw.jsonl) and [`ben
 | reservation | Rust | 0.333 / 0.375 / 0.458 | 2,303,410 | 2.3 | — |
 | synthetic | Python | 116.916 / 180.500 / 238.916 | 71,274 | 336.8 | 8 / 2,500 |
 | synthetic | Rust | 3.708 / 4.292 / 14.000 | 2,239,410 | 2.2 | 8 / 2,500 |
+
+## Fresh reproduction (2026-12-01)
+
+The benchmark harness was rerun after gateway lifecycle ownership was added. Its Python admission baseline now explicitly uses `MultiWorkerManager(mode="remote")` with a no-op engine, isolating routing and reservation behavior without starting local worker lifecycle or processes. The 2026-11-27 figures were not numerically reproduced. This run used the same Apple M1 Pro, macOS 26.6.2, and Rust 1.95.0, but Python 3.13.7 instead of 3.12.13; keep the runs separate and do not interpret their differences as a code regression or a production speedup.
+
+Raw samples and metadata: [`benchmarks/2026-12-01/raw.jsonl`](benchmarks/2026-12-01/raw.jsonl) and [`benchmarks/2026-12-01/summary.json`](benchmarks/2026-12-01/summary.json). Each workload used one warmup and five measured repeats with the same iteration counts described above.
+
+| Workload | Language | P50/P95/P99 (µs) | Attempt throughput (/s) | Peak RSS (MiB) | Capacity / rejected |
+|---|---|---:|---:|---:|---:|
+| selector | Python | 0.667 / 0.792 / 1.042 | 715,976 | 419.4 | - |
+| selector | Rust | 0.167 / 0.250 / 0.292 | 2,801,284 | 3.1 | - |
+| reservation | Python | 5.834 / 7.917 / 19.125 | 83,587 | 436.9 | - |
+| reservation | Rust | 0.417 / 0.500 / 0.583 | 1,721,195 | 2.3 | - |
+| synthetic | Python | 149.750 / 233.500 / 456.750 | 54,154 | 447.3 | 8 / 2,500 |
+| synthetic | Rust | 5.083 / 5.417 / 5.542 | 1,746,205 | 2.1 | 8 / 2,500 |
 
 These are CPU microbenchmarks, **not** equivalent gateway/worker/inference implementations or production-capacity/speedup claims. Python submission creates/cancels asyncio preparation tasks and imports production dependencies; Rust deliberately does neither. Synthetic work substitutes a no-op engine and excludes HTTP, model execution, stream cleanup and GPU time. Real integration would require a separately reviewed bridge and new end-to-end measurements.

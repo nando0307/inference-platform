@@ -24,3 +24,40 @@ jobs:
           .venv/bin/python -m pip install -r requirements.txt
       - name: Run tests
         run: .venv/bin/python -m unittest discover -s tests -v
+
+  native-routing:
+    runs-on: ubuntu-latest
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check Rust core and binding
+        run: |
+          cargo test --locked --manifest-path rust-control-plane/Cargo.toml
+          cargo fmt --check --manifest-path rust-control-plane/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path rust-control-plane/Cargo.toml -- -D warnings
+          cargo test --locked --manifest-path rust-python-selector/Cargo.toml
+          cargo fmt --check --manifest-path rust-python-selector/Cargo.toml
+          cargo clippy --locked --all-targets --manifest-path rust-python-selector/Cargo.toml -- -D warnings
+      - name: Build release wheel in clean environment
+        run: |
+          python -m venv build-env
+          build-env/bin/pip install maturin==1.12.6 ruff==0.15.5
+          build-env/bin/ruff check src/model_router.py src/worker_manager.py src/routing_backend.py tests/test_routing_backend.py tests/test_native_gateway.py tests/test_routing_socket.py benchmarks/native_selector.py rust-python-selector/python
+          build-env/bin/maturin build --release --locked --manifest-path rust-python-selector/Cargo.toml --out dist
+      - name: Install wheel and test both gateway backends
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -r requirements.txt dist/*.whl
+          ROUTING_BACKEND=python .venv/bin/python -m unittest discover -s tests -v
+          ROUTING_BACKEND=rust .venv/bin/python -m unittest discover -s tests -p 'test_multi_worker_gateway.py' -v
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-routing-wheel-linux-x86_64-py312
+          path: dist/*.whl

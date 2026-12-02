@@ -1,0 +1,88 @@
+{
+  "metadata": {
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "cpu": "Apple M1 Pro",
+    "cpu_count": "8",
+    "memory_bytes": "17179869184",
+    "python": "Python 3.13.7",
+    "rustc": "rustc 1.95.0 (59807616e 2026-04-14) (built from a source tarball)",
+    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
+    "repeats": 5,
+    "workloads": {
+      "selector": [
+        1000,
+        10000
+      ],
+      "reservation": [
+        300,
+        3000
+      ],
+      "synthetic": [
+        50,
+        500
+      ]
+    }
+  },
+  "results": {
+    "selector/python": {
+      "p50_ns": 667,
+      "p95_ns": 792,
+      "p99_ns": 1042,
+      "requests_per_second": 715976.4,
+      "peak_rss_bytes": 439730176,
+      "max_synthetic_capacity": 0,
+      "rejected": 0,
+      "total_elapsed_ns": 69834708
+    },
+    "selector/rust": {
+      "p50_ns": 167,
+      "p95_ns": 250,
+      "p99_ns": 292,
+      "requests_per_second": 2801283.8,
+      "peak_rss_bytes": 3260416,
+      "max_synthetic_capacity": 0,
+      "rejected": 0,
+      "total_elapsed_ns": 17848959
+    },
+    "reservation/python": {
+      "p50_ns": 5834,
+      "p95_ns": 7917,
+      "p99_ns": 19125,
+      "requests_per_second": 83587.1,
+      "peak_rss_bytes": 458113024,
+      "max_synthetic_capacity": 0,
+      "rejected": 0,
+      "total_elapsed_ns": 179453540
+    },
+    "reservation/rust": {
+      "p50_ns": 417,
+      "p95_ns": 500,
+      "p99_ns": 583,
+      "requests_per_second": 1721194.9,
+      "peak_rss_bytes": 2424832,
+      "max_synthetic_capacity": 0,
+      "rejected": 0,
+      "total_elapsed_ns": 8714876
+    },
+    "synthetic/python": {
+      "p50_ns": 149750,
+      "p95_ns": 233500,
+      "p99_ns": 456750,
+      "requests_per_second": 54154.4,
+      "peak_rss_bytes": 469024768,
+      "max_synthetic_capacity": 8,
+      "rejected": 2500,
+      "total_elapsed_ns": 415478999
+    },
+    "synthetic/rust": {
+      "p50_ns": 5083,
+      "p95_ns": 5417,
+      "p99_ns": 5542,
+      "requests_per_second": 1746205.3,
+      "peak_rss_bytes": 2211840,
+      "max_synthetic_capacity": 8,
+      "rejected": 2500,
+      "total_elapsed_ns": 12885083
+    }
+  }
+}

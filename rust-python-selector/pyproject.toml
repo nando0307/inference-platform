@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin==1.12.6"]
+build-backend = "maturin"
+
+[project]
+name = "inference-routing"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Optional stateless Rust selector for the inference gateway"
+
+[tool.maturin]
+python-source = "python"
+module-name = "inference_routing._native"
+locked = true

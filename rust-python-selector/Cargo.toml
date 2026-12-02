@@ -1,0 +1,14 @@
+[package]
+name = "inference-routing-python"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-control-plane = { path = "../rust-control-plane" }
+pyo3 = { version = "=0.29.0", features = ["num-bigint"] }
+num-bigint = "=0.4.8"
