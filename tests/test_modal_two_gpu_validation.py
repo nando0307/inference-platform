@@ -1,3 +1,4 @@
+import hashlib
 import importlib.util
 import io
 import json
@@ -109,27 +110,45 @@ class DeviceEvidenceTests(unittest.TestCase):
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
-    def test_source_bundle_hash_tracks_copied_files_and_edits(self):
+    def test_source_bundle_hash_tracks_runner_and_repository_edits(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for relative in runner.SOURCE_BUNDLE_PATHS:
-                path = root / relative
-                if relative.endswith(".py"):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(b"original")
-                else:
-                    path.mkdir(parents=True, exist_ok=True)
-                    (path / "module.py").write_bytes(b"original")
+            (root / "src").mkdir()
+            (root / "src/module.py").write_bytes(b"source")
+            (root / "modal_two_gpu_validation.py").write_bytes(b"runner")
+            (root / "README.md").write_bytes(b"repository")
+            (root / ".git").mkdir()
+            (root / ".git/metadata").write_bytes(b"excluded")
+            (root / ".venv").mkdir()
+            (root / ".venv/cache").write_bytes(b"excluded")
             first = runner.source_bundle_hash(root)
-            (root / "src/module.py").write_bytes(b"changed")
+            expected = hashlib.sha256()
+            for name, payload in (("README.md", b"repository"),
+                                  ("modal_two_gpu_validation.py", b"runner"),
+                                  ("src/module.py", b"source")):
+                encoded = name.encode()
+                expected.update(len(encoded).to_bytes(8, "big"))
+                expected.update(encoded)
+                expected.update(len(payload).to_bytes(8, "big"))
+                expected.update(payload)
+            self.assertEqual(first, expected.hexdigest())
+            (root / "modal_two_gpu_validation.py").write_bytes(b"runner edited")
             second = runner.source_bundle_hash(root)
-            self.assertEqual(len(first), 64)
+            (root / "README.md").write_bytes(b"repository edited")
+            third = runner.source_bundle_hash(root)
             self.assertNotEqual(first, second)
+            self.assertNotEqual(second, third)
+            self.assertTrue(runner._ignore_source_path(root / ".git/metadata", root))
+            self.assertTrue(runner._ignore_source_path(root / ".venv/cache", root))
 
-    def test_traffic_activity_requires_same_request_across_probe(self):
-        before = {"workers": {"small-0": {"active_lease_ids": [101]}}}
-        replacement_after_cancel = {"workers": {"small-0": {"active_lease_ids": [202]}}}
-        still_active = {"workers": {"small-0": {"active_lease_ids": [101]}}}
+    def test_traffic_activity_requires_monotonic_lease_identity(self):
+        from src.model_router import Lease
+        canceled = Lease("reused-request-id", None, None)
+        replacement = Lease("reused-request-id", None, None)
+        before = {"workers": {"small-0": {"active_lease_ids": [canceled.generation]}}}
+        replacement_after_cancel = {"workers": {"small-0": {"active_lease_ids": [replacement.generation]}}}
+        still_active = {"workers": {"small-0": {"active_lease_ids": [canceled.generation]}}}
+        self.assertGreater(replacement.generation, canceled.generation)
         self.assertEqual(runner._confirmed_active_workers(before, still_active), ["small-0"])
         self.assertEqual(runner._confirmed_active_workers(before, replacement_after_cancel), [])
 
@@ -162,7 +181,6 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertFalse(runner._telemetry_complete(complete[:-2]))
         complete[-1] = {"phase": "after_cleanup", "status": "unknown", "nvidia_smi": sample}
         complete[2].pop("traffic_evidence")
-        self.assertFalse(runner._telemetry_complete(complete))
         self.assertFalse(runner._telemetry_complete(complete))
 
     def test_main_skips_placement_for_probe_but_rejects_hardware_before_remote(self):
@@ -197,12 +215,17 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_run_placement_captures_startup_failure_before_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
+            def cleanup(*args, **kwargs):
+                saved = json.loads(next(Path(directory).glob("*/summary-v1.json")).read_text())
+                self.assertEqual(saved["status"], "incomplete")
+                self.assertEqual(saved["error"]["message"], "cache missing")
+                return {"protocol": None, "gateway": None, "worker_process_groups": {},
+                        "elapsed_seconds": 0.0}
+
             with patch.object(runner, "RUN_ROOT", Path(directory)), \
                  patch.object(runner.modal, "interact"), \
                  patch.object(runner, "_prepare_cache", side_effect=RuntimeError("cache missing")), \
-                 patch.object(runner, "_cleanup_owned_groups", return_value={
-                     "protocol": None, "gateway": None, "worker_process_groups": {},
-                     "elapsed_seconds": 0.0}), \
+                 patch.object(runner, "_cleanup_owned_groups", side_effect=cleanup), \
                  patch.object(runner, "_process_groups", return_value={}), \
                  patch.object(runner, "_gpu_processes", return_value=[]), \
                  patch.object(runner, "_gpu_snapshot", side_effect=RuntimeError("GPU unavailable")), \
@@ -314,17 +337,68 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             commit.aio = AsyncMock()
             return runner.run_placement("A", "mock-sha", "mock-source-sha")
 
-    def test_run_placement_stays_incomplete_without_provider_termination_evidence(self):
+    def test_run_placement_stays_pending_until_provider_finalizer(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self._run_mocked_protocol(directory)
             saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
-            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["status"], "pending")
             self.assertEqual(result["provider_termination"]["status"], "unknown")
             self.assertEqual(result["source_bundle_sha256"], "mock-source-sha")
             self.assertTrue(result["checks"]["two_model_integration"])
             self.assertTrue(result["checks"]["eight_case_protocol"])
             self.assertEqual(saved["repository_sha"], "mock-sha")
             self.assertEqual(len(saved["worker_processes"]), 2)
+
+    def test_provider_observer_stops_then_confirms_stopped_state(self):
+        calls = []
+        class ProviderApp:
+            app_id = "ap-test"
+            def __init__(self):
+                async def stop(): calls.append("stop")
+                async def info(*, refresh):
+                    calls.append(("info", refresh))
+                    return types.SimpleNamespace(app_id=self.app_id,
+                        lifecycle=types.SimpleNamespace(state=types.SimpleNamespace(name="STOPPED", value="stopped")))
+                self.stop = types.SimpleNamespace(aio=stop)
+                self.info = types.SimpleNamespace(aio=info)
+        with patch.object(runner, "app", ProviderApp()):
+            evidence = runner._observe_provider_termination(runner.time.monotonic() + 2)
+        self.assertEqual(evidence["status"], "confirmed")
+        self.assertEqual(evidence["state"], "STOPPED")
+        self.assertEqual(calls[0], "stop")
+        self.assertEqual(calls[1], ("info", True))
+
+    def test_final_summary_upload_contains_confirmed_provider_evidence(self):
+        uploaded = {}
+        class Batch:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def put_file(self, data, path): uploaded[path] = data.read()
+        summary = {"run_id": "run-1", "status": "completed",
+                   "provider_termination": {"status": "confirmed", "state": "STOPPED"}}
+        with patch.object(runner, "result_volume", types.SimpleNamespace(batch_upload=lambda **kwargs: Batch())):
+            runner._publish_final_summary(summary, runner.time.monotonic() + 2)
+        persisted = json.loads(uploaded["/run-1/summary-v1.json"])
+        self.assertEqual(persisted["provider_termination"]["state"], "STOPPED")
+        self.assertEqual(persisted["status"], "completed")
+
+    def test_provider_finalizer_completes_only_after_confirmed_stop_and_persistence(self):
+        summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
+        evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
+        with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+             patch.object(runner, "_publish_final_summary") as publish:
+            result = runner._finalize_provider_run(summary, runner.time.monotonic() + 2)
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["provider_termination"], evidence)
+        publish.assert_called_once()
+
+    def test_provider_finalizer_keeps_pending_run_incomplete_without_stop_evidence(self):
+        summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
+        with patch.object(runner, "_observe_provider_termination", return_value={"status": "unknown"}), \
+             patch.object(runner, "_publish_final_summary") as publish:
+            result = runner._finalize_provider_run(summary, runner.time.monotonic() + 2)
+        self.assertEqual(result["status"], "incomplete")
+        publish.assert_called_once()
 
     def test_post_cleanup_gpu_probe_failure_prevents_completed_status(self):
         with tempfile.TemporaryDirectory() as directory:

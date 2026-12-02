@@ -182,7 +182,7 @@ class MultiWorkerManager:
                 "revision": self._revision(w.definition.model), "host": w.definition.host,
                 "physical_gpu_uuid": w.definition.gpu_uuid, "cuda_device": w.definition.cuda_device,
                 "in_flight": len(w.active),
-                "active_lease_ids": sorted(id(lease) for lease in w.active),
+                "active_lease_ids": sorted(lease.generation for lease in w.active),
                 "queued": len(w.queue),
                 "queue_capacity": self.config.queue_capacity_per_worker, "error": w.last_error,
                 "startup_ms": getattr(w.engine, "metadata", {}).get("startup_ms"),

@@ -2,6 +2,7 @@
 
 from collections import deque
 import asyncio
+import io
 import hashlib
 import json
 import os
@@ -36,21 +37,32 @@ app = modal.App("inference-two-gpu-validation")
 cache_volume = modal.Volume.from_name("inference-huggingface-cache", version=2, create_if_missing=True)
 result_volume = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)
 
-SOURCE_BUNDLE_PATHS = ("src", "benchmarks", "configs", "modal_hf_cache.py",
-                       "tests/test_multi_gpu_integration.py")
+SOURCE_EXCLUDES = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+                   ".ruff_cache", "build", "build-env", "dist", "target", "node_modules",
+                   ".ua", "benchmark-results", "models"}
+
+
+def _ignore_source_path(path, root=ROOT):
+    root = Path(root)
+    path = Path(path)
+    if not path.is_absolute():
+        path = root / path
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        return True
+    return (bool(SOURCE_EXCLUDES.intersection(relative.parts))
+            or any(part.startswith(".env") and part != ".env.example" for part in relative.parts)
+            or relative.name == ".DS_Store"
+            or ("logs" in relative.parts and relative.suffix != ".md")
+            or relative.suffix in {".pyc", ".bin", ".safetensors", ".gguf"})
 
 
 def source_bundle_hash(root=ROOT):
+    root = Path(root)
     digest = hashlib.sha256()
-    files = []
-    for relative in SOURCE_BUNDLE_PATHS:
-        path = Path(root) / relative
-        if path.is_file():
-            files.append(path)
-        else:
-            files.extend(candidate for candidate in path.rglob("*")
-                         if candidate.is_file() and "__pycache__" not in candidate.parts
-                         and candidate.suffix != ".pyc")
+    files = (path for path in root.rglob("*")
+             if path.is_file() and not _ignore_source_path(path, root))
     for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
         name = path.relative_to(root).as_posix().encode()
         payload = path.read_bytes()
@@ -73,12 +85,8 @@ image = (
         "ROUTING_BACKEND": "python",
     })
     .env({"PYTHONPATH": "/root/inference-platform"})
-    .add_local_dir(ROOT / "src", "/root/inference-platform/src", copy=True)
-    .add_local_dir(ROOT / "benchmarks", "/root/inference-platform/benchmarks", copy=True)
-    .add_local_dir(ROOT / "configs", "/root/inference-platform/configs", copy=True)
-    .add_local_file(ROOT / "modal_hf_cache.py", "/root/inference-platform/modal_hf_cache.py")
-    .add_local_file(ROOT / "tests/test_multi_gpu_integration.py",
-                    "/root/inference-platform/tests/test_multi_gpu_integration.py")
+    .add_local_dir(ROOT, "/root/inference-platform", copy=True,
+                   ignore=lambda path: _ignore_source_path(path, ROOT))
 )
 
 
@@ -512,6 +520,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                "checks": {}, "cases": [], "gpu_samples": [],
                "cleanup": {"status": "not_started"}}
     gateway = protocol = None
+    cleanup_deadline = None
     deadline = time.monotonic() + APP_BUDGET_SECONDS
     _checkpoint(run_dir, summary, deadline)
     try:
@@ -716,8 +725,13 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         summary["status"] = "running"
     except BaseException as error:
         _record_failure(summary, error)
-    finally:
         cleanup_deadline = time.monotonic() + 58
+        try:
+            _checkpoint(run_dir, summary, min(cleanup_deadline, time.monotonic() + 2))
+        except Exception as checkpoint_error:
+            summary["failure_checkpoint_error"] = type(checkpoint_error).__name__
+    finally:
+        cleanup_deadline = cleanup_deadline or time.monotonic() + 58
         summary["cleanup"]["status"] = "running"
         try:
             coordinated = _cleanup_owned_groups(
@@ -784,7 +798,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             summary.setdefault("error", {"type": "TelemetryIncomplete",
                                           "message": "Required per-device GPU telemetry is incomplete."})
         if summary["status"] == "completed" and summary["provider_termination"]["status"] != "confirmed":
-            summary["status"] = "incomplete"
+            summary["status"] = "pending"
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         summary["logs"] = {name: _tail(run_dir / f"{name}.log") for name in ("gateway", "protocol", "integration")}
         _checkpoint(run_dir, summary, cleanup_deadline)
@@ -809,6 +823,64 @@ def validate(placement: str, repository_sha: str, source_sha256: str):
     return run_placement(placement, repository_sha, source_sha256)
 
 
+def _observe_provider_termination(deadline):
+    if not app.app_id:
+        return {"status": "unknown", "reason": "app_id_unavailable"}
+    stop_async = getattr(app.stop, "aio", None)
+    info_async = getattr(app.info, "aio", None)
+    if stop_async is None or info_async is None:
+        return {"status": "unknown", "reason": "bounded_provider_api_unavailable"}
+
+    async def observe():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        await asyncio.wait_for(stop_async(), timeout=remaining)
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            info = await asyncio.wait_for(info_async(refresh=True), timeout=remaining)
+            raw_state = info.lifecycle.state
+            state = getattr(raw_state, "name", None) or str(raw_state).rsplit(".", 1)[-1]
+            if state.upper() == "STOPPED":
+                return {"status": "confirmed", "app_id": info.app_id,
+                        "state": "STOPPED", "observed_at": datetime.now(timezone.utc).isoformat()}
+            await asyncio.sleep(min(0.5, max(0, deadline - time.monotonic())))
+        return None
+
+    try:
+        result = asyncio.run(observe())
+        return result or {"status": "unknown", "reason": "termination_not_observed"}
+    except Exception as error:
+        return {"status": "unknown", "reason": type(error).__name__}
+
+
+def _publish_final_summary(summary, deadline):
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired before evidence upload.")
+    payload = json.dumps(summary, indent=2, allow_nan=False).encode() + b"\n"
+    with result_volume.batch_upload(force=True) as batch:
+        batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/summary-v1.json")
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired during evidence upload.")
+
+
+def _finalize_provider_run(summary, deadline):
+    evidence = _observe_provider_termination(deadline)
+    summary["provider_termination"] = evidence
+    eligible = summary.get("status") == "pending" and evidence.get("status") == "confirmed"
+    if summary.get("status") == "pending" and not eligible:
+        summary["status"] = "incomplete"
+    if eligible:
+        summary["status"] = "completed"
+    try:
+        _publish_final_summary(summary, deadline)
+    except Exception as error:
+        if eligible:
+            summary["status"] = "incomplete"
+        summary["provider_termination"]["summary_persist_error"] = type(error).__name__
+    return summary
+
+
 @app.local_entrypoint()
 def main(placement: str = None, probe_interactive_stdin: bool = False):
     if probe_interactive_stdin:
@@ -821,9 +893,11 @@ def main(placement: str = None, probe_interactive_stdin: bool = False):
     except (subprocess.SubprocessError, OSError):
         repository_sha = "unknown"
     result = validate.remote(placement, repository_sha, source_bundle_hash())
+    result = _finalize_provider_run(result, time.monotonic() + 58)
     print(json.dumps({"run_id": result["run_id"], "status": result["status"],
                       "placement": result["placement"], "checks": result["checks"],
-                      "cleanup": result["cleanup"]}, indent=2))
+                      "cleanup": result["cleanup"],
+                      "provider_termination": result["provider_termination"]}, indent=2))
     if result["status"] != "completed":
         raise SystemExit(1)
 
