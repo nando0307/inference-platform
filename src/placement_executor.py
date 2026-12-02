@@ -327,9 +327,13 @@ class PlacementExecutor:
             group = self.resources
             record = self.journal.get(key)
             retry_limit = None
-            if record and record.intent and record.mutated is not None:
+            recovering = False
+            if record and record.intent:
                 direction, index, phase, _ = record.intent
                 retry_limit = record.deadlines.get((direction, index, phase))
+                recovering = record.mutated is None or (retry_limit is not None and self.clock() > retry_limit)
+                if recovering:
+                    retry_limit = self.clock() + min(self.ttl_s, self.shutdown_timeout_s)
             if self.active.get(group) not in (None, key):
                 return reject("unfinished resource-group operation")
             try:
@@ -341,6 +345,21 @@ class PlacementExecutor:
                     self._emit("placement_degraded", key, name, reason=str(error), failed_compensation=["observation"])
                     return Result("degraded", None, None, str(error), ("observation",), record.last_verified)
                 return reject(str(error))
+            if recovering and record.intent:
+                direction, index, phase, action = record.intent
+                if record.deadlines.get((direction, index, phase), float("inf")) < self.clock():
+                    if record.direction == "forward":
+                        record.reason = "phase deadline exceeded"
+                        record.direction = "rollback"
+                        record.rollback_index = min(record.index, len(recommendation.transition) - 1)
+                        self._emit("placement_timeout", key, name, phase=phase, reason=record.reason)
+                        self._emit("placement_rollback", key, name, reason=record.reason)
+                    else:
+                        for phase_key in tuple(record.deadlines):
+                            if phase_key[0] == "rollback" and record.deadlines[phase_key] < self.clock():
+                                del record.deadlines[phase_key]
+                    if record.mutated is False and action != "wait":
+                        record.mutated = None
             if record and record.result:
                 try:
                     self._safe(state, state.workers, recommendation.profile["memory_reserve"])

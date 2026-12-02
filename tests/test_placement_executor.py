@@ -300,11 +300,112 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             await blocked.wait()
 
         self.runtime.read = block_retry_observation
+        self.executor.shutdown_timeout_s = .02
         result = await self.executor.execute(self.rec, self.runtime)
         self.assertEqual(result.status, "degraded")
         self.assertIsNone(result.placement)
         self.assertIsNone(result.workers)
         blocked.set()
+
+    async def test_expired_interrupted_forward_phases_compensate(self):
+        for action, boundary, expected in (("start", "before", "failed"),
+                                           ("start", "after", "rolled_back"),
+                                           ("stop", "after", "rolled_back"),
+                                           ("activate", "before", "rolled_back"),
+                                           ("activate", "after", "rolled_back")):
+            with self.subTest(action=action, boundary=boundary):
+                await self.asyncSetUp()
+                self.executor.startup_timeout_s = .02
+                self.executor.drain_timeout_s = .02
+                self.executor.shutdown_timeout_s = .02
+                interrupted = False
+
+                async def interrupt(current, worker):
+                    nonlocal interrupted
+                    if current == action and not interrupted:
+                        interrupted = True
+                        raise asyncio.CancelledError()
+
+                setattr(self.runtime, boundary, interrupt)
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.executor.execute(self.rec, self.runtime)
+                setattr(self.runtime, boundary, None)
+                await asyncio.sleep(.03)
+                result = await self.executor.execute(self.rec, self.runtime)
+                state = await self.runtime.snapshot()
+                self.assertEqual((result.status, result.placement, result.workers),
+                                 (expected, "A", frozenset(self.old)))
+                self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+                self.assertEqual(self.runtime.actions.count((action, "B" if action == "activate" else
+                                                             "large-0" if action == "start" else "large-1")),
+                                 0 if boundary == "before" else 1)
+
+    async def test_expired_wait_and_compensation_resume_only_rollback(self):
+        self.executor.startup_timeout_s = .05
+        self.executor.shutdown_timeout_s = .02
+        self.runtime.provide_readiness = False
+        task = asyncio.create_task(self.executor.execute(self.rec, self.runtime))
+        while not self.executor.journal or next(iter(self.executor.journal.values())).intent != ("forward", 0, "startup", "wait"):
+            await asyncio.sleep(.001)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(.06)
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((result.status, result.workers), ("rolled_back", frozenset(self.old)))
+        self.assertEqual((await self.runtime.snapshot()).workers, result.workers)
+
+        await self.asyncSetUp()
+        self.executor.startup_timeout_s = .02
+        self.executor.shutdown_timeout_s = .02
+        interrupted = False
+
+        async def after(action, worker):
+            nonlocal interrupted
+            if action == "activate" and worker == "B":
+                raise ValueError("activation acknowledgement lost")
+            if action == "start" and worker == "large-1" and not interrupted:
+                interrupted = True
+                raise asyncio.CancelledError()
+
+        self.runtime.after = after
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        self.runtime.after = None
+        await asyncio.sleep(.03)
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((await self.runtime.snapshot()).workers, result.workers)
+        self.assertEqual(self.runtime.actions.count(("start", "large-1")), 1)
+
+    async def test_expired_recovery_read_failure_preserves_unknown_intent(self):
+        self.executor.startup_timeout_s = .02
+        self.executor.shutdown_timeout_s = .02
+
+        async def interrupt(action, worker):
+            if action == "start":
+                raise asyncio.CancelledError()
+
+        self.runtime.after = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        self.runtime.after = None
+        committed = list(self.runtime.actions)
+        await asyncio.sleep(.03)
+
+        async def blocked():
+            await asyncio.Event().wait()
+
+        self.runtime.read = blocked
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((result.status, result.placement, result.workers), ("degraded", None, None))
+        self.assertEqual(self.runtime.actions, committed)
+        self.runtime.read = None
+        restored = await self.executor.execute(self.rec, self.runtime)
+        self.assertEqual((restored.status, restored.placement, restored.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((await self.runtime.snapshot()).workers, restored.workers)
 
     async def test_blocked_command_is_cancelled_before_mutation(self):
         gate = asyncio.Event()
