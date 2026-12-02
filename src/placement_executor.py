@@ -333,11 +333,24 @@ class PlacementExecutor:
             retry_limit = None
             recovering = False
             renew_compensation = False
-            if record and record.intent:
-                direction, index, phase, _ = record.intent
+            phase_context = record.intent if record and not record.result else None
+            if record and not record.result and phase_context is None:
+                direction = record.direction
+                index = record.index if direction == "forward" else record.rollback_index
+                if index == len(recommendation.transition) or index < 0:
+                    phase = "activation" if direction == "forward" else "compensation"
+                    index = len(recommendation.transition)
+                elif (recommendation.transition[index].action == "add") == (direction == "forward"):
+                    phase = "startup"
+                else:
+                    phase = ("shutdown" if phase_key(direction, index, "shutdown") in record.deadlines
+                             else "drain")
+                phase_context = (direction, index, phase, None)
+            if phase_context:
+                direction, index, phase, _ = phase_context
                 retry_limit = record.deadlines.get(phase_key(direction, index, phase))
                 recovering = record.mutated is None or (retry_limit is not None and self.clock() > retry_limit)
-                if recovering:
+                if recovering or retry_limit is None:
                     retry_limit = self.clock() + min(self.ttl_s, self.shutdown_timeout_s)
             if self.active.get(group) not in (None, key):
                 return reject("unfinished resource-group operation")
@@ -350,8 +363,8 @@ class PlacementExecutor:
                     self._emit("placement_degraded", key, name, reason=str(error), failed_compensation=["observation"])
                     return Result("degraded", None, None, str(error), ("observation",), record.last_verified)
                 return reject(str(error))
-            if recovering and record.intent:
-                direction, index, phase, action = record.intent
+            if recovering and phase_context:
+                direction, index, phase, action = phase_context
                 if record.deadlines.get(phase_key(direction, index, phase), float("inf")) < self.clock():
                     if record.direction == "forward":
                         record.reason = "phase deadline exceeded"
@@ -361,7 +374,7 @@ class PlacementExecutor:
                         self._emit("placement_rollback", key, name, reason=record.reason)
                     else:
                         renew_compensation = True
-                    if record.mutated is False and action != "wait":
+                    if record.mutated is False and action not in (None, "wait"):
                         record.mutated = None
             if record and record.result:
                 try:
@@ -582,7 +595,7 @@ class PlacementExecutor:
                                steps[index].worker if index < len(steps) else None,
                                phase=record.intent[2] if record.intent else "observation", reason=str(error))
                 recovered = None
-                if record.intent and (record.intent[3] != "wait" or renew_compensation):
+                if (record.intent and record.intent[3] != "wait") or renew_compensation:
                     try:
                         recovered = await observe()
                     except (ValueError, TimeoutError):
@@ -616,7 +629,7 @@ class PlacementExecutor:
                         record.rollback_index = index - 1
                         record.intent = None
                         self._emit("placement_rollback_step", key, name, step.worker)
-                    snapshot = await observe()
+                    snapshot = await observe(deadline(len(steps), "compensation") if record.activation_pending else None)
                     if snapshot.placement != name:
                         if not record.activation_pending or snapshot.placement != recommendation.candidate:
                             raise ValueError("runtime placement mismatch")

@@ -307,6 +307,51 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result.workers)
         blocked.set()
 
+    async def test_expired_no_intent_reads_reconcile_without_resuming_forward(self):
+        for stage in ("first_step", "pre_activation", "terminal"):
+            with self.subTest(stage=stage):
+                await self.asyncSetUp()
+                interrupted = False
+
+                async def interrupt_read():
+                    nonlocal interrupted
+                    record = next(iter(self.executor.journal.values()), None)
+                    if not interrupted and record and record.intent is None:
+                        first = record.index == 0 and ("forward", 0, "startup") in record.deadlines
+                        activation = record.index == len(self.rec.transition) and (
+                            "forward", len(self.rec.transition), "activation") in record.deadlines
+                        if (stage == "first_step" and first or
+                                stage == "pre_activation" and activation and self.runtime.placement == "A" or
+                                stage == "terminal" and activation and self.runtime.placement == "B"):
+                            interrupted = True
+                            raise asyncio.CancelledError()
+
+                self.runtime.read = interrupt_read
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.executor.execute(self.rec, self.runtime)
+                record = next(iter(self.executor.journal.values()))
+                self.assertIsNone(record.intent)
+                phase = "startup" if stage == "first_step" else "activation"
+                index = 0 if stage == "first_step" else len(self.rec.transition)
+                record.deadlines[("forward", index, phase)] = asyncio.get_running_loop().time() - 1
+                actions = list(self.runtime.actions)
+                self.executor.shutdown_timeout_s = .02
+                self.runtime.read = lambda: asyncio.Event().wait()
+                unknown = await self.executor.execute(self.rec, self.runtime)
+                self.assertEqual((unknown.status, unknown.placement, unknown.workers),
+                                 ("degraded", None, None))
+                self.assertEqual(self.runtime.actions, actions)
+                self.runtime.read = None
+                result = await self.executor.execute(self.rec, self.runtime)
+                state = await self.runtime.snapshot()
+                expected = "failed" if stage == "first_step" else "rolled_back"
+                self.assertEqual((result.status, result.placement, result.workers),
+                                 (expected, "A", frozenset(self.old)))
+                self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+                commands = list(self.runtime.actions)
+                self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, expected)
+                self.assertEqual(self.runtime.actions, commands)
+
     async def test_expired_interrupted_forward_phases_compensate(self):
         for action, boundary, expected in (("start", "before", "failed"),
                                            ("start", "after", "rolled_back"),
