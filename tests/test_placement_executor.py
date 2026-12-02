@@ -105,6 +105,31 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.members, set(self.old))
         self.assertNotEqual(result.status, "succeeded")
 
+    async def test_retry_rejects_intervening_same_membership_restart(self):
+        self.executor.startup_timeout_s = 2
+
+        async def interrupt(action, worker):
+            if action == "start" and worker == "large-0":
+                raise asyncio.CancelledError()
+
+        self.runtime.before = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        self.runtime.before = None
+        loop = asyncio.get_running_loop()
+        policy = {"reserve": self.rec.profile["memory_reserve"],
+                  "models": self.executor.models, "deadline": loop.time() + 2}
+        await self.runtime.command("start", "large-0", await self.runtime.snapshot(), **policy)
+        await self.runtime.command("stop", "large-0", await self.runtime.snapshot(), **policy)
+        before = list(self.runtime.actions)
+        original = await self.runtime.snapshot()
+        self.assertEqual((original.placement, original.workers), ("A", frozenset(self.old)))
+        self.assertEqual(original.evidence["large-0"].generation, 1)
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertIn(result.status, {"rejected", "degraded"})
+        self.assertEqual(self.runtime.actions, before)
+        self.assertEqual((await self.runtime.snapshot()).workers, original.workers)
+
     async def test_restart_increments_worker_generation(self):
         configs = {name.upper(): load_config(f"configs/serving-{name}.json") for name in "abc"}
         memory = dict.fromkeys({w.id for cfg in configs.values() for w in cfg.workers}, .1)

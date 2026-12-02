@@ -327,6 +327,7 @@ class PlacementExecutor:
                 acquired.append(lock)
             group = self.resources
             record = self.journal.get(key)
+            retrying = record is not None
             def phase_key(direction, index, phase):
                 return ((direction, index, phase, record.rollback_attempt) if direction == "rollback" else
                         (direction, index, phase))
@@ -454,7 +455,7 @@ class PlacementExecutor:
                             and evidence.generation == record.generations[worker] + 1):
                         record.generations[worker] = evidence.generation
                 if (any(snapshot.evidence[id].generation != gen for id, gen in record.generations.items())
-                        and not (record.mutated is False and record.intent and
+                        and not (not retrying and record.mutated is False and record.intent and
                                  snapshot.placement == name and snapshot.workers == original)):
                     raise ValueError("worker generation changed")
                 self._safe(snapshot, snapshot.workers, reserve)
