@@ -36,6 +36,31 @@ app = modal.App("inference-two-gpu-validation")
 cache_volume = modal.Volume.from_name("inference-huggingface-cache", version=2, create_if_missing=True)
 result_volume = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)
 
+SOURCE_BUNDLE_PATHS = ("src", "benchmarks", "configs", "modal_hf_cache.py",
+                       "tests/test_multi_gpu_integration.py")
+
+
+def source_bundle_hash(root=ROOT):
+    digest = hashlib.sha256()
+    files = []
+    for relative in SOURCE_BUNDLE_PATHS:
+        path = Path(root) / relative
+        if path.is_file():
+            files.append(path)
+        else:
+            files.extend(candidate for candidate in path.rglob("*")
+                         if candidate.is_file() and "__pycache__" not in candidate.parts
+                         and candidate.suffix != ".pyc")
+    for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+        name = path.relative_to(root).as_posix().encode()
+        payload = path.read_bytes()
+        digest.update(len(name).to_bytes(8, "big"))
+        digest.update(name)
+        digest.update(len(payload).to_bytes(8, "big"))
+        digest.update(payload)
+    return digest.hexdigest()
+
+
 image = (
     modal.Image.from_registry(IMAGE_DIGEST, setup_dockerfile_commands=[PYTHON_ALIAS_SETUP])
     .entrypoint([])
@@ -449,16 +474,9 @@ def _has_device_telemetry(sample):
 
 
 def _confirmed_active_workers(before, after):
-    active_before = {worker_id for worker_id, row in before.get("workers", {}).items()
-                     if type(row.get("in_flight")) is int and row["in_flight"] > 0}
-    active_after = {worker_id for worker_id, row in after.get("workers", {}).items()
-                    if type(row.get("in_flight")) is int and row["in_flight"] > 0}
-    requests_before = before.get("worker_requests", {})
-    requests_after = after.get("worker_requests", {})
-    return sorted(worker_id for worker_id in active_before & active_after
-                  if type(requests_before.get(worker_id, {}).get("completed")) is int
-                  and requests_before[worker_id]["completed"]
-                  == requests_after.get(worker_id, {}).get("completed"))
+    return sorted(worker_id for worker_id, row in before.get("workers", {}).items()
+                  if set(row.get("active_lease_ids", ()))
+                  & set(after.get("workers", {}).get(worker_id, {}).get("active_lease_ids", ())))
 
 
 def _telemetry_complete(samples):
@@ -479,7 +497,7 @@ def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes,
     return group_apps
 
 
-def run_placement(placement, repository_sha="unknown"):
+def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
     """Run a single interactive A-D protocol and persist partial evidence on errors."""
     modal.interact()
     if placement not in {"A", "B", "C", "D"}:
@@ -489,7 +507,8 @@ def run_placement(placement, repository_sha="unknown"):
     run_dir.mkdir(parents=True, exist_ok=False)
     summary = {"schema_version": 1, "run_id": run_id, "status": "running",
                "placement": placement, "started_at": datetime.now(timezone.utc).isoformat(),
-               "repository_sha": repository_sha,
+               "repository_sha": repository_sha, "source_bundle_sha256": source_sha256,
+               "provider_termination": {"status": "unknown", "evidence": None},
                "checks": {}, "cases": [], "gpu_samples": [],
                "cleanup": {"status": "not_started"}}
     gateway = protocol = None
@@ -764,6 +783,8 @@ def run_placement(placement, repository_sha="unknown"):
             summary["status"] = "failed"
             summary.setdefault("error", {"type": "TelemetryIncomplete",
                                           "message": "Required per-device GPU telemetry is incomplete."})
+        if summary["status"] == "completed" and summary["provider_termination"]["status"] != "confirmed":
+            summary["status"] = "incomplete"
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         summary["logs"] = {name: _tail(run_dir / f"{name}.log") for name in ("gateway", "protocol", "integration")}
         _checkpoint(run_dir, summary, cleanup_deadline)
@@ -784,8 +805,8 @@ def interactive_stdin_probe():
               min_containers=0, scaledown_window=2, timeout=PROVIDER_TIMEOUT_SECONDS,
               retries=0, volumes={"/opt/huggingface": cache_volume,
                                   "/opt/validation-runs": result_volume})
-def validate(placement: str, repository_sha: str):
-    return run_placement(placement, repository_sha)
+def validate(placement: str, repository_sha: str, source_sha256: str):
+    return run_placement(placement, repository_sha, source_sha256)
 
 
 @app.local_entrypoint()
@@ -799,7 +820,7 @@ def main(placement: str = None, probe_interactive_stdin: bool = False):
         repository_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=5).strip()
     except (subprocess.SubprocessError, OSError):
         repository_sha = "unknown"
-    result = validate.remote(placement, repository_sha)
+    result = validate.remote(placement, repository_sha, source_bundle_hash())
     print(json.dumps({"run_id": result["run_id"], "status": result["status"],
                       "placement": result["placement"], "checks": result["checks"],
                       "cleanup": result["cleanup"]}, indent=2))

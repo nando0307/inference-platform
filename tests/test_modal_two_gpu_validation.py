@@ -109,13 +109,29 @@ class DeviceEvidenceTests(unittest.TestCase):
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
-    def test_traffic_activity_must_bracket_gpu_probe(self):
-        before = {"workers": {"small-0": {"in_flight": 1}},
-                  "worker_requests": {"small-0": {"completed": 4}}}
-        completed_during_probe = {"workers": {"small-0": {"in_flight": 0}},
-                                 "worker_requests": {"small-0": {"completed": 5}}}
-        self.assertEqual(runner._confirmed_active_workers(before, before), ["small-0"])
-        self.assertEqual(runner._confirmed_active_workers(before, completed_during_probe), [])
+    def test_source_bundle_hash_tracks_copied_files_and_edits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative in runner.SOURCE_BUNDLE_PATHS:
+                path = root / relative
+                if relative.endswith(".py"):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b"original")
+                else:
+                    path.mkdir(parents=True, exist_ok=True)
+                    (path / "module.py").write_bytes(b"original")
+            first = runner.source_bundle_hash(root)
+            (root / "src/module.py").write_bytes(b"changed")
+            second = runner.source_bundle_hash(root)
+            self.assertEqual(len(first), 64)
+            self.assertNotEqual(first, second)
+
+    def test_traffic_activity_requires_same_request_across_probe(self):
+        before = {"workers": {"small-0": {"active_lease_ids": [101]}}}
+        replacement_after_cancel = {"workers": {"small-0": {"active_lease_ids": [202]}}}
+        still_active = {"workers": {"small-0": {"active_lease_ids": [101]}}}
+        self.assertEqual(runner._confirmed_active_workers(before, still_active), ["small-0"])
+        self.assertEqual(runner._confirmed_active_workers(before, replacement_after_cancel), [])
 
     def test_telemetry_requires_sample_with_live_worker_activity(self):
         sample = {"phase": "during_protocol", "traffic_evidence": {
@@ -226,8 +242,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                   for worker, row in zip(config.workers, apps)}
         metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
             "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True},
-            "in_flight": 1}
-            for worker in config.workers}, "uptime_seconds": 2,
+            "in_flight": 1, "active_lease_ids": [10000 + index]}
+            for index, worker in enumerate(config.workers)}, "uptime_seconds": 2,
             "worker_requests": {worker.id: {"completed": 0} for worker in config.workers}}
 
         class Response:
@@ -296,13 +312,15 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
              patch.object(runner.result_volume, "commit") as commit:
             commit.aio = AsyncMock()
-            return runner.run_placement("A", "mock-sha")
+            return runner.run_placement("A", "mock-sha", "mock-source-sha")
 
-    def test_run_placement_saves_success_only_after_protocol_and_cleanup(self):
+    def test_run_placement_stays_incomplete_without_provider_termination_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self._run_mocked_protocol(directory)
             saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
-            self.assertEqual(result["status"], "completed", (result.get("error"), result["gpu_samples"]))
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(result["provider_termination"]["status"], "unknown")
+            self.assertEqual(result["source_bundle_sha256"], "mock-source-sha")
             self.assertTrue(result["checks"]["two_model_integration"])
             self.assertTrue(result["checks"]["eight_case_protocol"])
             self.assertEqual(saved["repository_sha"], "mock-sha")
@@ -313,6 +331,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             result = self._run_mocked_protocol(directory, post_cleanup_probe_failure=True)
             self.assertEqual(result["gpu_samples"][-1]["status"], "unknown")
             self.assertNotEqual(result["status"], "completed")
+            self.assertEqual(result["provider_termination"]["status"], "unknown")
 
     def test_run_placement_protocol_failure_stays_failed_after_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
