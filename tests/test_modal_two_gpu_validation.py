@@ -6,10 +6,11 @@ import pty
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 
 def load_runner():
@@ -108,8 +109,17 @@ class DeviceEvidenceTests(unittest.TestCase):
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
+    def test_traffic_activity_must_bracket_gpu_probe(self):
+        before = {"workers": {"small-0": {"in_flight": 1}},
+                  "worker_requests": {"small-0": {"completed": 4}}}
+        completed_during_probe = {"workers": {"small-0": {"in_flight": 0}},
+                                 "worker_requests": {"small-0": {"completed": 5}}}
+        self.assertEqual(runner._confirmed_active_workers(before, before), ["small-0"])
+        self.assertEqual(runner._confirmed_active_workers(before, completed_during_probe), [])
+
     def test_telemetry_requires_sample_with_live_worker_activity(self):
-        sample = {"phase": "during_protocol", "traffic_evidence": {"active_workers": {"small-0": 1}},
+        sample = {"phase": "during_protocol", "traffic_evidence": {
+                      "active_workers": {"small-0": 1}, "confirmed": True},
                   "nvidia_smi": "GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver\\n"
                                "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"}
         self.assertFalse(runner._telemetry_complete([sample]))
@@ -131,7 +141,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                               "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"))
         phases = ["before_load", "after_load_before_traffic", "during_protocol", "after_cleanup"]
         complete = [{"phase": phase, "nvidia_smi": sample} for phase in phases]
-        complete[2]["traffic_evidence"] = {"active_workers": {"small-0": 1}}
+        complete[2]["traffic_evidence"] = {"active_workers": ["small-0"], "confirmed": True}
         self.assertTrue(runner._telemetry_complete(complete))
         self.assertFalse(runner._telemetry_complete(complete[:-2]))
         complete[-1] = {"phase": "after_cleanup", "status": "unknown", "nvidia_smi": sample}
@@ -188,6 +198,23 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertEqual(saved["repository_sha"], "test-sha")
             self.assertEqual(saved["cleanup"]["status"], "complete")
 
+    def test_expired_cache_preflight_never_launches_gateway(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(runner, "RUN_ROOT", Path(directory)), \
+             patch.object(runner, "APP_BUDGET_SECONDS", 0.01), \
+             patch.object(runner.modal, "interact"), \
+             patch.object(runner, "_prepare_cache", side_effect=lambda: time.sleep(0.02)), \
+             patch.object(runner, "_cleanup_owned_groups", return_value={
+                 "protocol": None, "gateway": None, "worker_process_groups": {}, "elapsed_seconds": 0}), \
+             patch.object(runner, "_process_groups", return_value={}), \
+             patch.object(runner, "_gpu_processes", return_value=[]), \
+             patch.object(runner, "_gpu_snapshot", side_effect=RuntimeError("expired")), \
+             patch.object(runner.subprocess, "Popen") as popen, \
+             patch.object(runner.result_volume, "commit"):
+            result = runner.run_placement("A", "test-sha")
+        popen.assert_not_called()
+        self.assertNotEqual(result["status"], "completed")
+
     def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0,
                              post_cleanup_probe_failure=False):
         from src.serving_config import load_config
@@ -200,7 +227,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
             "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True},
             "in_flight": 1}
-            for worker in config.workers}, "uptime_seconds": 2}
+            for worker in config.workers}, "uptime_seconds": 2,
+            "worker_requests": {worker.id: {"completed": 0} for worker in config.workers}}
 
         class Response:
             status = 200
@@ -266,7 +294,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner.subprocess, "Popen", side_effect=Process), \
              patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
              patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
-             patch.object(runner.result_volume, "commit"):
+             patch.object(runner.result_volume, "commit") as commit:
+            commit.aio = AsyncMock()
             return runner.run_placement("A", "mock-sha")
 
     def test_run_placement_saves_success_only_after_protocol_and_cleanup(self):
@@ -312,10 +341,11 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def test_checkpoint_persists_partial_evidence_before_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(runner.result_volume, "commit", create=True) as commit:
+            commit.aio = AsyncMock()
             summary = {"status": "running", "cases": [], "cleanup": {"status": "running"}}
             path = runner._checkpoint(directory, summary)
             self.assertEqual(json.loads(path.read_text()), summary)
-            commit.assert_called_once()
+            commit.aio.assert_awaited_once()
 
     def test_cleanup_requires_gateway_protocol_and_worker_groups_gone(self):
         complete = {"status": "complete", "protocol": {"gone": True}, "gateway": {"gone": True},

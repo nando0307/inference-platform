@@ -1,6 +1,7 @@
 """Approval-gated, one-placement validation on two T4 GPUs in one Modal container."""
 
 from collections import deque
+import asyncio
 import hashlib
 import json
 import os
@@ -99,7 +100,7 @@ def validate_devices(rows):
     return devices
 
 
-def _gpu_snapshot():
+def _gpu_snapshot(timeout=10):
     import torch
     from importlib.metadata import version
 
@@ -115,7 +116,7 @@ def _gpu_snapshot():
     devices = validate_devices(rows)
     nvidia = subprocess.run(
         ["nvidia-smi", "--query-gpu=uuid,name,memory.used,memory.total,utilization.gpu,driver_version",
-         "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True, timeout=10,
+         "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True, timeout=timeout,
     )
     return devices, {"python": sys.version, "torch": version("torch"), "vllm": version("vllm"),
                      "cuda_runtime": torch.version.cuda, "nvidia_smi": nvidia.stdout.strip(),
@@ -165,10 +166,30 @@ def _tail(path):
         return ""
 
 
-def _checkpoint(run_dir, summary):
+def _checkpoint(run_dir, summary, deadline=None):
     path = Path(run_dir) / "summary-v1.json"
     path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    result_volume.commit()
+    remaining = float("inf") if deadline is None else deadline - time.monotonic()
+    commit_async = getattr(result_volume.commit, "aio", None)
+    if remaining <= 0 or commit_async is None:
+        summary["evidence_commit"] = "unknown"
+        if summary.get("status") == "completed":
+            summary["status"] = "failed"
+        path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        return path
+    summary["evidence_commit"] = "attempted"
+    path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    try:
+        async def commit():
+            await asyncio.wait_for(commit_async(), timeout=remaining)
+        asyncio.run(commit())
+        summary["evidence_commit"] = "committed"
+    except Exception as error:
+        summary["evidence_commit"] = "unknown"
+        summary["evidence_commit_error"] = type(error).__name__
+    if summary.get("status") == "completed" and summary.get("evidence_commit") != "committed":
+        summary["status"] = "failed"
+    path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return path
 
 
@@ -189,6 +210,11 @@ def _cleanup_complete(cleanup):
                     for row in cleanup.get("worker_process_groups", {}).values())
             and isinstance(members, dict)
             and all(not pids for pids in members.values()))
+
+
+def _ensure_before_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError("The 900-second application deadline expired.")
 
 
 def _deadline_sleep(seconds, deadline):
@@ -242,7 +268,7 @@ def _stop_group(process):
     return evidence
 
 
-def _cleanup_owned_groups(protocol, gateway, worker_processes, *, budget_seconds=58):
+def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
     """Use one bounded reserve for client, gateway, and all engine process groups."""
     targets = {}
     if protocol is not None:
@@ -275,7 +301,7 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, budget_seconds
             records[name]["error"] = type(error).__name__
 
     def wait(names, seconds):
-        until = min(started + budget_seconds - 3, time.monotonic() + seconds)
+        until = min(deadline - 3, time.monotonic() + seconds)
         while time.monotonic() < until:
             pending = []
             for name in names:
@@ -347,10 +373,10 @@ def _check_gateway_imports():
             "vllm": version("vllm"), "modal": version("modal")}
 
 
-def _gpu_processes():
+def _gpu_processes(timeout=10):
     result = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,process_name", "--format=csv,noheader"],
-        check=True, capture_output=True, text=True, timeout=10,
+        check=True, capture_output=True, text=True, timeout=timeout,
     )
     rows = []
     for line in result.stdout.splitlines():
@@ -360,9 +386,9 @@ def _gpu_processes():
     return rows
 
 
-def _process_table():
+def _process_table(timeout=10):
     output = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], check=True,
-                            capture_output=True, text=True, timeout=10).stdout
+                            capture_output=True, text=True, timeout=timeout).stdout
     rows = []
     for line in output.splitlines():
         try:
@@ -373,8 +399,8 @@ def _process_table():
     return rows
 
 
-def _process_groups():
-    return {row["pid"]: row["pgid"] for row in _process_table()}
+def _process_groups(timeout=10):
+    return {row["pid"]: row["pgid"] for row in _process_table(timeout)}
 
 
 def _worker_process_evidence(worker_id, pgid, expected_uuid, process_rows, gpu_processes):
@@ -401,10 +427,10 @@ def _worker_process_evidence(worker_id, pgid, expected_uuid, process_rows, gpu_p
              "gpu_compute_process": row["pid"] in gpu_by_pid} for row in sorted(members, key=lambda item: item["pid"])]
 
 
-def _gateway_metrics(token):
+def _gateway_metrics(token, timeout=5):
     request = urllib.request.Request(
         "http://127.0.0.1:8000/metrics", headers={"Authorization": f"Bearer {token}"})
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
 
 
@@ -422,11 +448,25 @@ def _has_device_telemetry(sample):
         return False
 
 
+def _confirmed_active_workers(before, after):
+    active_before = {worker_id for worker_id, row in before.get("workers", {}).items()
+                     if type(row.get("in_flight")) is int and row["in_flight"] > 0}
+    active_after = {worker_id for worker_id, row in after.get("workers", {}).items()
+                    if type(row.get("in_flight")) is int and row["in_flight"] > 0}
+    requests_before = before.get("worker_requests", {})
+    requests_after = after.get("worker_requests", {})
+    return sorted(worker_id for worker_id in active_before & active_after
+                  if type(requests_before.get(worker_id, {}).get("completed")) is int
+                  and requests_before[worker_id]["completed"]
+                  == requests_after.get(worker_id, {}).get("completed"))
+
+
 def _telemetry_complete(samples):
     phases = {sample.get("phase") for sample in samples if _has_device_telemetry(sample)}
     active_traffic = any(sample.get("phase") == "during_protocol"
                          and isinstance(sample.get("traffic_evidence"), dict)
                          and sample["traffic_evidence"].get("active_workers")
+                         and sample["traffic_evidence"].get("confirmed") is True
                          and _has_device_telemetry(sample) for sample in samples)
     return ({"before_load", "after_load_before_traffic", "after_cleanup"} <= phases
             and active_traffic)
@@ -454,11 +494,15 @@ def run_placement(placement, repository_sha="unknown"):
                "cleanup": {"status": "not_started"}}
     gateway = protocol = None
     deadline = time.monotonic() + APP_BUDGET_SECONDS
-    _checkpoint(run_dir, summary)
+    _checkpoint(run_dir, summary, deadline)
     try:
+        _ensure_before_deadline(deadline)
         summary["cache"] = _prepare_cache()
+        _ensure_before_deadline(deadline)
         summary["gateway_dependencies"] = _check_gateway_imports()
-        devices, environment = _gpu_snapshot()
+        _ensure_before_deadline(deadline)
+        devices, environment = _gpu_snapshot(timeout=max(0.1, min(10, deadline - time.monotonic())))
+        _ensure_before_deadline(deadline)
         summary["environment"] = environment
         summary["devices"] = devices
         summary["gpu_samples"].append({"phase": "before_load",
@@ -471,7 +515,8 @@ def run_placement(placement, repository_sha="unknown"):
         summary["workers"] = [{"worker": row.id, "model": row.model,
                                 "gpu_uuid": row.gpu_uuid, "cuda_device": row.cuda_device,
                                 "endpoint": row.endpoint} for row in config.workers]
-        _checkpoint(run_dir, summary)
+        _checkpoint(run_dir, summary, deadline)
+        _ensure_before_deadline(deadline)
         if not sys.stdin.isatty():
             raise RuntimeError("The eight-case protocol requires an interactive terminal; no gateway started.")
 
@@ -479,6 +524,7 @@ def run_placement(placement, repository_sha="unknown"):
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python"}
         gateway_log = run_dir / "gateway.log"
+        _ensure_before_deadline(deadline)
         gateway = subprocess.Popen(
             [sys.executable, "-m", "uvicorn", "src.model_router:create_app", "--factory",
              "--host", "127.0.0.1", "--port", "8000", "--workers", "1", "--no-access-log"],
@@ -494,9 +540,12 @@ def run_placement(placement, repository_sha="unknown"):
             if gateway.poll() is not None:
                 raise RuntimeError(f"Gateway exited during startup ({gateway.returncode}).")
             try:
-                with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2) as response:
+                _ensure_before_deadline(deadline)
+                with urllib.request.urlopen("http://127.0.0.1:8000/ready",
+                                            timeout=max(0.1, min(2, deadline - time.monotonic()))) as response:
                     if response.status == 200:
-                        candidate_metrics = _gateway_metrics(token)
+                        candidate_metrics = _gateway_metrics(token,
+                            timeout=max(0.1, min(5, deadline - time.monotonic())))
                         states = candidate_metrics.get("workers", {})
                         if (set(states) == {row.id for row in config.workers}
                                 and all(states[row.id].get("state") == "ready"
@@ -510,8 +559,9 @@ def run_placement(placement, repository_sha="unknown"):
             raise TimeoutError("Every configured worker did not become ready within 360 seconds.")
         summary["checks"]["gateway_ready"] = True
         summary["startup_metrics"] = candidate_metrics
-        summary["gpu_processes_before_protocol"] = _gpu_processes()
-        process_rows = _process_table()
+        _ensure_before_deadline(deadline)
+        summary["gpu_processes_before_protocol"] = _gpu_processes(timeout=max(0.1, min(10, deadline - time.monotonic())))
+        process_rows = _process_table(timeout=max(0.1, min(10, deadline - time.monotonic())))
         process_groups = {row["pid"]: row["pgid"] for row in process_rows}
         worker_processes = {}
         for worker in config.workers:
@@ -532,46 +582,54 @@ def run_placement(placement, repository_sha="unknown"):
         summary["owned_compute_pids"] = sorted({row["pid"] for worker in worker_processes.values()
                                                 for row in worker["gpu_compute_processes"]})
         summary["ready_at"] = datetime.now(timezone.utc).isoformat()
+        _ensure_before_deadline(deadline)
         summary["gpu_samples"].append({"phase": "after_load_before_traffic",
             "recorded_at": datetime.now(timezone.utc).isoformat(),
-            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
-        _checkpoint(run_dir, summary)
+            "nvidia_smi": _gpu_snapshot(timeout=max(0.1, min(10, deadline - time.monotonic())))[1]["nvidia_smi"]})
+        _checkpoint(run_dir, summary, deadline)
+        _ensure_before_deadline(deadline)
 
         from benchmarks.workloads import build_workload
         workloads = {}
         for name, model in (("small", "Qwen/Qwen2.5-0.5B-Instruct"),
                             ("large", "Qwen/Qwen3-1.7B")):
             workload_path = run_dir / f"{name}-workload.json"
+            _ensure_before_deadline(deadline)
             workload_payload = json.dumps(build_workload(model), indent=2) + "\n"
+            _ensure_before_deadline(deadline)
             workload_path.write_text(workload_payload, encoding="utf-8")
             workloads[name] = workload_path
         summary["workloads"] = {
             name: {"sha256": _sha256(path.read_bytes()), "path": str(path)}
             for name, path in workloads.items()
         }
-        _checkpoint(run_dir, summary)
+        _checkpoint(run_dir, summary, deadline)
+        _ensure_before_deadline(deadline)
         integration_env = {**child_env, "RUN_MULTI_GPU_TESTS": "1",
                            "MULTI_GPU_INTEGRATION_URL": "http://127.0.0.1:8000"}
         integration = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests",
              "-p", "test_multi_gpu_integration.py", "-v"],
             cwd=PROJECT_ROOT, env=integration_env, capture_output=True, text=True,
-            timeout=min(240, max(1, deadline - time.monotonic())), check=False,
+            timeout=min(240, deadline - time.monotonic()), check=False,
         )
         integration_output = (integration.stdout + integration.stderr).encode()
         (run_dir / "integration.log").write_bytes(_sanitize_log(integration_output))
         summary["integration"] = {"exit_code": integration.returncode,
                                   "log_tail": _tail(run_dir / "integration.log")}
+        _ensure_before_deadline(deadline)
         if integration.returncode != 0:
             raise RuntimeError("Two-model integration checks failed.")
         summary["checks"]["two_model_integration"] = True
-        _checkpoint(run_dir, summary)
+        _checkpoint(run_dir, summary, deadline)
+        _ensure_before_deadline(deadline)
         failure_worker = {"A": "large-1", "B": "small-1", "C": "large-1", "D": "small-0"}[placement]
         protocol_path = run_dir / "protocol.json"
         protocol_log = run_dir / "protocol.log"
         print("Worker process-group and GPU PID mapping:", flush=True)
         print(json.dumps(summary["worker_processes"], indent=2), flush=True)
         print("Starting the interactive eight-case protocol; its prompts will be echoed here.", flush=True)
+        _ensure_before_deadline(deadline)
         protocol = subprocess.Popen(
             [sys.executable, "-m", "benchmarks.multi_gpu_serving", "--url", "http://127.0.0.1:8000",
              "--config", str(config_path), "--small-workload", str(workloads["small"]),
@@ -590,19 +648,26 @@ def run_placement(placement, repository_sha="unknown"):
         while protocol.poll() is None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("The 900-second application deadline expired during protocol.")
-            if not any(sample.get("traffic_evidence") for sample in summary["gpu_samples"]):
+            if not any(sample.get("traffic_evidence", {}).get("confirmed")
+                       for sample in summary["gpu_samples"] if isinstance(sample.get("traffic_evidence"), dict)):
                 try:
-                    metrics = _gateway_metrics(token)
-                    active_workers = {worker_id: row["in_flight"]
-                                      for worker_id, row in metrics.get("workers", {}).items()
-                                      if type(row.get("in_flight")) is int and row["in_flight"] > 0}
+                    before = _gateway_metrics(token,
+                        timeout=max(0.1, min(5, deadline - time.monotonic())))
+                    _ensure_before_deadline(deadline)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    gpu_data = _gpu_snapshot(timeout=max(0.1, min(10, remaining)))
+                    after = _gateway_metrics(token, timeout=max(0.1, min(5, deadline - time.monotonic())))
+                    active_workers = _confirmed_active_workers(before, after)
                     if active_workers:
                         summary["gpu_samples"].append({"phase": "during_protocol",
                             "recorded_at": datetime.now(timezone.utc).isoformat(),
-                            "traffic_evidence": {"active_workers": active_workers,
-                                                 "metrics_observed_at": datetime.now(timezone.utc).isoformat()},
-                            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
-                        _checkpoint(run_dir, summary)
+                            "traffic_evidence": {"active_workers": active_workers, "confirmed": True,
+                                "metrics_before": before["worker_requests"],
+                                "metrics_after": after["worker_requests"]},
+                            "nvidia_smi": gpu_data[1]["nvidia_smi"]})
+                        _checkpoint(run_dir, summary, deadline)
                 except (OSError, ValueError, urllib.error.URLError):
                     pass
             time.sleep(0.2)
@@ -633,16 +698,20 @@ def run_placement(placement, repository_sha="unknown"):
     except BaseException as error:
         _record_failure(summary, error)
     finally:
+        cleanup_deadline = time.monotonic() + 58
         summary["cleanup"]["status"] = "running"
         try:
             coordinated = _cleanup_owned_groups(
-                protocol, gateway, summary.get("worker_processes", {}), budget_seconds=58)
+                protocol, gateway, summary.get("worker_processes", {}), deadline=cleanup_deadline)
             summary["cleanup"].update(coordinated)
         except Exception as error:
             summary["cleanup"]["status"] = "unknown"
             summary["cleanup"]["cleanup_coordinator_error_type"] = type(error).__name__
         try:
-            post_groups = _process_groups()
+            remaining = cleanup_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Cleanup deadline expired before process inspection.")
+            post_groups = _process_groups(timeout=min(10, remaining))
             summary["cleanup"]["worker_pgid_members_after"] = {
                 worker_id: sorted(pid for pid, pgid in post_groups.items() if pgid == row["pgid"])
                 for worker_id, row in summary.get("worker_processes", {}).items()
@@ -651,7 +720,10 @@ def run_placement(placement, repository_sha="unknown"):
             summary["cleanup"]["worker_pgid_members_after"] = None
             summary["cleanup"]["process_table_error"] = type(error).__name__
         try:
-            summary["cleanup"]["gpu_processes_after"] = _gpu_processes()
+            remaining = cleanup_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Cleanup deadline expired before GPU process inspection.")
+            summary["cleanup"]["gpu_processes_after"] = _gpu_processes(timeout=min(10, remaining))
             remaining_owned = sorted(set(summary.get("owned_compute_pids", [])) &
                                       {row["pid"] for row in summary["cleanup"]["gpu_processes_after"]})
             summary["cleanup"]["owned_compute_pids_remaining"] = remaining_owned
@@ -672,13 +744,16 @@ def run_placement(placement, repository_sha="unknown"):
         for thread_name in ("gateway_log_thread", "protocol_log_thread"):
             thread = locals().get(thread_name)
             if thread is not None:
-                thread.join(timeout=5)
+                thread.join(timeout=max(0, min(5, cleanup_deadline - time.monotonic())))
         if not _cleanup_complete(summary["cleanup"]) and summary["status"] == "completed":
             summary["status"] = "failed"
         if summary["status"] == "running":
             summary["status"] = "completed" if _cleanup_complete(summary["cleanup"]) else "failed"
         try:
-            post_devices, post_environment = _gpu_snapshot()
+            remaining = cleanup_deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Cleanup deadline expired before final GPU sample.")
+            post_devices, post_environment = _gpu_snapshot(timeout=min(10, remaining))
             summary["gpu_samples"].append({"phase": "after_cleanup",
                 "recorded_at": datetime.now(timezone.utc).isoformat(),
                 "nvidia_smi": post_environment["nvidia_smi"]})
@@ -691,7 +766,7 @@ def run_placement(placement, repository_sha="unknown"):
                                           "message": "Required per-device GPU telemetry is incomplete."})
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
         summary["logs"] = {name: _tail(run_dir / f"{name}.log") for name in ("gateway", "protocol", "integration")}
-        _checkpoint(run_dir, summary)
+        _checkpoint(run_dir, summary, cleanup_deadline)
     return summary
 
 
