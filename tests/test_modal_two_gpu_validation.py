@@ -108,14 +108,35 @@ class DeviceEvidenceTests(unittest.TestCase):
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
+    def test_telemetry_requires_sample_with_live_worker_activity(self):
+        sample = {"phase": "during_protocol", "traffic_evidence": {"active_workers": {"small-0": 1}},
+                  "nvidia_smi": "GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver\\n"
+                               "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"}
+        self.assertFalse(runner._telemetry_complete([sample]))
+        sample["traffic_evidence"] = None
+        self.assertFalse(runner._telemetry_complete([sample]))
+
+    def test_worker_command_evidence_includes_descendants_and_redacts_secrets(self):
+        rows = [{"pid": 10, "ppid": 1, "pgid": 10, "command": "python engine --revision pinned"},
+                {"pid": 11, "ppid": 10, "pgid": 10, "command": "python worker --api-key secret"}]
+        evidence = runner._worker_process_evidence("small-0", 10,
+            "GPU-00000000-0000-0000-0000-000000000001", rows,
+            [{"pid": 11, "gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"}])
+        self.assertEqual([row["pid"] for row in evidence], [10, 11])
+        self.assertEqual(evidence[1]["gpu_uuid"], evidence[1]["expected_gpu_uuid"])
+        self.assertNotIn("secret", evidence[1]["command"])
+
     def test_required_telemetry_rejects_missing_phase_and_unknown_after_cleanup(self):
         sample = "\n".join(("GPU-00000000-0000-0000-0000-000000000001, Tesla T4, 1, 16, 2, driver",
                               "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver"))
         phases = ["before_load", "after_load_before_traffic", "during_protocol", "after_cleanup"]
         complete = [{"phase": phase, "nvidia_smi": sample} for phase in phases]
+        complete[2]["traffic_evidence"] = {"active_workers": {"small-0": 1}}
         self.assertTrue(runner._telemetry_complete(complete))
         self.assertFalse(runner._telemetry_complete(complete[:-2]))
         complete[-1] = {"phase": "after_cleanup", "status": "unknown", "nvidia_smi": sample}
+        complete[2].pop("traffic_evidence")
+        self.assertFalse(runner._telemetry_complete(complete))
         self.assertFalse(runner._telemetry_complete(complete))
 
     def test_main_skips_placement_for_probe_but_rejects_hardware_before_remote(self):
@@ -177,7 +198,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         groups = {row["pid"]: leaders[worker.id]
                   for worker, row in zip(config.workers, apps)}
         metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
-            "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True}}
+            "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True},
+            "in_flight": 1}
             for worker in config.workers}, "uptime_seconds": 2}
 
         class Response:
@@ -193,6 +215,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 self.pid = Process.next_pid
                 Process.next_pid += 1
                 self.stdout = io.BytesIO()
+                self.poll_count = 0
                 self.returncode = None if "uvicorn" in args else protocol_exit
                 if "uvicorn" in args:
                     Process.gateway_process = self
@@ -202,6 +225,9 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                                "lifecycle": {"cleanup": {"gateway_exit_status": -15}}}
                     Path(args[args.index("--output") + 1]).write_text(json.dumps(payload))
             def poll(self):
+                self.poll_count += 1
+                if "--output" in self.args and self.poll_count == 1:
+                    return None
                 if "--output" in self.args and Process.gateway_process is not None:
                     Process.gateway_process.returncode = -15
                 return self.returncode
@@ -212,7 +238,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                    "worker_process_groups": {worker.id: {"gone": True} for worker in config.workers},
                    "elapsed_seconds": 0.01}
         gpu_rows = [apps, []]
-        group_rows = [groups, {}]
+        group_rows = [{}, {}]
         with patch.object(runner, "RUN_ROOT", Path(directory)), \
              patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
              patch.object(runner.modal, "interact"), \
@@ -228,6 +254,12 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "_gateway_metrics", return_value=metrics), \
              patch.object(runner.urllib.request, "urlopen", return_value=Response()), \
              patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
+             patch.object(runner, "_process_table", return_value=(
+                 [{"pid": leaders[worker.id], "ppid": 1, "pgid": leaders[worker.id],
+                   "command": "python engine.py --model pinned"} for worker in config.workers]
+                 + [{"pid": row["pid"], "ppid": leaders[worker.id], "pgid": leaders[worker.id],
+                     "command": "python engine-child.py --api-key hidden"}
+                    for worker, row in zip(config.workers, apps)])), \
              patch.object(runner, "_process_groups", side_effect=group_rows), \
              patch.object(runner, "_cleanup_owned_groups", return_value=cleanup), \
              patch("benchmarks.workloads.build_workload", return_value={"cases": [], "model": "test"}), \
@@ -241,7 +273,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             result = self._run_mocked_protocol(directory)
             saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
-            self.assertEqual(result["status"], "completed", result.get("error"))
+            self.assertEqual(result["status"], "completed", (result.get("error"), result["gpu_samples"]))
             self.assertTrue(result["checks"]["two_model_integration"])
             self.assertTrue(result["checks"]["eight_case_protocol"])
             self.assertEqual(saved["repository_sha"], "mock-sha")

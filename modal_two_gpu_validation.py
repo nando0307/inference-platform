@@ -360,17 +360,45 @@ def _gpu_processes():
     return rows
 
 
-def _process_groups():
-    output = subprocess.run(["ps", "-axo", "pid=,pgid="], check=True,
+def _process_table():
+    output = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], check=True,
                             capture_output=True, text=True, timeout=10).stdout
-    groups = {}
+    rows = []
     for line in output.splitlines():
         try:
-            pid, pgid = (int(value) for value in line.split())
-            groups[pid] = pgid
+            pid, ppid, pgid, command = line.strip().split(None, 3)
+            rows.append({"pid": int(pid), "ppid": int(ppid), "pgid": int(pgid), "command": command})
         except (ValueError, TypeError):
             continue
-    return groups
+    return rows
+
+
+def _process_groups():
+    return {row["pid"]: row["pgid"] for row in _process_table()}
+
+
+def _worker_process_evidence(worker_id, pgid, expected_uuid, process_rows, gpu_processes):
+    by_parent = {}
+    for row in process_rows:
+        by_parent.setdefault(row["ppid"], []).append(row)
+    members = []
+    pending = [next((row for row in process_rows if row["pid"] == pgid), None)]
+    if pending[0] is None:
+        raise RuntimeError(f"Worker {worker_id} process command is unverifiable.")
+    while pending:
+        row = pending.pop()
+        if row["pgid"] != pgid:
+            continue
+        members.append(row)
+        pending.extend(by_parent.get(row["pid"], ()))
+    gpu_by_pid = {row["pid"]: row["gpu_uuid"] for row in gpu_processes}
+    if any(gpu_by_pid.get(row["pid"], expected_uuid) != expected_uuid for row in members):
+        raise RuntimeError(f"Worker {worker_id} descendant uses an unexpected GPU UUID.")
+    return [{"pid": row["pid"], "ppid": row["ppid"], "pgid": row["pgid"],
+             "command": re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                                r"\1[REDACTED]", row["command"])[:2048],
+             "gpu_uuid": gpu_by_pid.get(row["pid"]), "expected_gpu_uuid": expected_uuid,
+             "gpu_compute_process": row["pid"] in gpu_by_pid} for row in sorted(members, key=lambda item: item["pid"])]
 
 
 def _gateway_metrics(token):
@@ -396,7 +424,12 @@ def _has_device_telemetry(sample):
 
 def _telemetry_complete(samples):
     phases = {sample.get("phase") for sample in samples if _has_device_telemetry(sample)}
-    return {"before_load", "after_load_before_traffic", "during_protocol", "after_cleanup"} <= phases
+    active_traffic = any(sample.get("phase") == "during_protocol"
+                         and isinstance(sample.get("traffic_evidence"), dict)
+                         and sample["traffic_evidence"].get("active_workers")
+                         and _has_device_telemetry(sample) for sample in samples)
+    return ({"before_load", "after_load_before_traffic", "after_cleanup"} <= phases
+            and active_traffic)
 
 
 def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
@@ -478,7 +511,8 @@ def run_placement(placement, repository_sha="unknown"):
         summary["checks"]["gateway_ready"] = True
         summary["startup_metrics"] = candidate_metrics
         summary["gpu_processes_before_protocol"] = _gpu_processes()
-        process_groups = _process_groups()
+        process_rows = _process_table()
+        process_groups = {row["pid"]: row["pgid"] for row in process_rows}
         worker_processes = {}
         for worker in config.workers:
             leader = states[worker.id]["process"]["pid"]
@@ -490,7 +524,10 @@ def run_placement(placement, repository_sha="unknown"):
                 summary["gpu_processes_before_protocol"], process_groups)
             worker_processes[worker.id] = {"pid": leader, "pgid": pgid,
                                            "gpu_compute_processes": assigned,
-                                           "gpu_uuid": worker.gpu_uuid}
+                                           "gpu_uuid": worker.gpu_uuid,
+                                           "processes": _worker_process_evidence(
+                                               worker.id, pgid, worker.gpu_uuid, process_rows,
+                                               summary["gpu_processes_before_protocol"])}
         summary["worker_processes"] = worker_processes
         summary["owned_compute_pids"] = sorted({row["pid"] for worker in worker_processes.values()
                                                 for row in worker["gpu_compute_processes"]})
@@ -550,19 +587,24 @@ def run_placement(placement, repository_sha="unknown"):
                                                args=(protocol.stdout, protocol_log),
                                                kwargs={"echo": True}, daemon=True)
         protocol_log_thread.start()
-        last_gpu_sample = time.monotonic()
-        summary["gpu_samples"].append({"phase": "during_protocol",
-            "recorded_at": datetime.now(timezone.utc).isoformat(),
-            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
         while protocol.poll() is None:
             if time.monotonic() >= deadline:
                 raise TimeoutError("The 900-second application deadline expired during protocol.")
-            if time.monotonic() - last_gpu_sample >= 5:
-                summary["gpu_samples"].append({"phase": "during_protocol",
-                    "recorded_at": datetime.now(timezone.utc).isoformat(),
-                    "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
-                last_gpu_sample = time.monotonic()
-                _checkpoint(run_dir, summary)
+            if not any(sample.get("traffic_evidence") for sample in summary["gpu_samples"]):
+                try:
+                    metrics = _gateway_metrics(token)
+                    active_workers = {worker_id: row["in_flight"]
+                                      for worker_id, row in metrics.get("workers", {}).items()
+                                      if type(row.get("in_flight")) is int and row["in_flight"] > 0}
+                    if active_workers:
+                        summary["gpu_samples"].append({"phase": "during_protocol",
+                            "recorded_at": datetime.now(timezone.utc).isoformat(),
+                            "traffic_evidence": {"active_workers": active_workers,
+                                                 "metrics_observed_at": datetime.now(timezone.utc).isoformat()},
+                            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
+                        _checkpoint(run_dir, summary)
+                except (OSError, ValueError, urllib.error.URLError):
+                    pass
             time.sleep(0.2)
         protocol_log_thread.join(timeout=5)
         if protocol_path.exists():
