@@ -55,7 +55,7 @@ class Operation:
     deadlines: dict[tuple[str, int, str], float] = field(default_factory=dict)
     reason: str = ""
     activation_pending: bool = False
-    mutated: bool = False
+    mutated: bool | None = False
     result: Result | None = None
     last_verified: RuntimeSnapshot | None = None
 
@@ -407,7 +407,7 @@ class PlacementExecutor:
                                                         models=self.models, deadline=limit), limit)
                 except (ValueError, TimeoutError):
                     try:
-                        observed = await self._observe(runtime, limit=limit)
+                        observed = await self._observe(runtime, record)
                         ev = observed.evidence.get(worker)
                         committed = (
                             action == "start" and worker in observed.workers and ev.generation == record.generations[worker] + 1
@@ -416,11 +416,13 @@ class PlacementExecutor:
                             or action == "stop" and worker not in observed.workers and ev.state == "stopped"
                             or action == "activate" and observed.placement == worker
                         )
-                        record.mutated |= committed
+                        if committed:
+                            record.mutated = True
                         if action == "start" and committed:
                             record.generations[worker] = ev.generation
                     except (ValueError, TimeoutError):
-                        pass
+                        if record.mutated is False:
+                            record.mutated = None
                     raise
                 record.mutated = True
                 await observe(limit)
@@ -544,7 +546,7 @@ class PlacementExecutor:
                     self._emit("placement_timeout", key, name,
                                steps[index].worker if index < len(steps) else None,
                                phase=record.intent[2] if record.intent else "observation", reason=str(error))
-                if not record.mutated:
+                if record.mutated is False:
                     try:
                         unchanged = await self._observe(runtime, record)
                         if (unchanged.placement == name and unchanged.workers == original and
@@ -574,7 +576,8 @@ class PlacementExecutor:
                                 not snapshot.evidence[id].routing for id in original):
                             raise ValueError("original placement not ready for activation")
                         await command("activate", name, snapshot, len(steps), "compensation")
-                    return await terminal("failed" if not record.mutated else "rolled_back", record.reason,
+                    return await terminal("degraded" if record.mutated is None else
+                                          "rolled_back" if record.mutated else "failed", record.reason,
                                           limit=deadline(len(steps), "compensation") if record.activation_pending else None)
                 except (ValueError, TimeoutError) as failure:
                     failed.append(steps[max(record.rollback_index, 0)].worker if record.rollback_index >= 0 else "verification")

@@ -447,6 +447,34 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                          ("rolled_back", "A", frozenset(self.old)))
         self.assertEqual(self.runtime.members, set(self.old))
 
+    async def test_expired_start_acknowledgement_still_reports_rollback(self):
+        loop = asyncio.get_running_loop()
+        previous = loop.time
+        now = previous()
+        loop.time = lambda: now
+        try:
+            executor = PlacementExecutor(self.configs, clock=loop.time, startup_timeout_s=2)
+            runtime = FaultRuntime(self.configs, "A", dict.fromkeys(self.runtime.workers, .1), clock=loop.time)
+            failed = False
+
+            async def expire_after_start(action, worker):
+                nonlocal now, failed
+                if action == "start" and worker == "large-0" and not failed:
+                    failed = True
+                    now += 3
+                    raise ValueError("start acknowledgement expired")
+
+            runtime.after = expire_after_start
+            result = await executor.execute(self.rec, runtime)
+            state = await runtime.snapshot()
+            self.assertEqual((result.status, result.placement, result.workers),
+                             ("rolled_back", "A", frozenset(self.old)))
+            self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+            self.assertIn(("start", "large-0"), runtime.actions)
+            self.assertIn(("stop", "large-0"), runtime.actions)
+        finally:
+            loop.time = previous
+
     async def test_committed_activation_failure_reverses_placement(self):
         once = True
         async def fail_after_commit(action, worker):
