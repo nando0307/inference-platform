@@ -447,6 +447,57 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                          ("rolled_back", "A", frozenset(self.old)))
         self.assertEqual(self.runtime.members, set(self.old))
 
+    async def test_transient_recovery_read_after_start_commit_restores_original(self):
+        fail_read = False
+
+        async def after(action, worker):
+            nonlocal fail_read
+            if action == "start" and worker == "large-0":
+                fail_read = True
+                raise ValueError("start acknowledgement lost")
+
+        async def read():
+            nonlocal fail_read
+            if fail_read:
+                fail_read = False
+                raise ValueError("transient snapshot failure")
+
+        self.runtime.after = after
+        self.runtime.read = read
+        result = await self.executor.execute(self.rec, self.runtime)
+        state = await self.runtime.snapshot()
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+        self.assertIn(("stop", "large-0"), self.runtime.actions)
+
+    async def test_transient_recovery_read_before_start_commit_fails_cleanly(self):
+        fail_read = False
+
+        async def before(action, worker):
+            nonlocal fail_read
+            if action == "start" and worker == "large-0":
+                fail_read = True
+                raise ValueError("start rejected")
+
+        async def read():
+            nonlocal fail_read
+            if fail_read:
+                fail_read = False
+                raise ValueError("transient snapshot failure")
+
+        self.runtime.before = before
+        self.runtime.read = read
+        result = await self.executor.execute(self.rec, self.runtime)
+        state = await self.runtime.snapshot()
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("failed", "A", frozenset(self.old)))
+        self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+        self.runtime.before = None
+        self.assertEqual((await self.executor.execute(self.rec, self.runtime)).status, "failed")
+        self.assertEqual((await self.executor.execute(replace(self.rec, at_s=1), self.runtime)).status,
+                         "succeeded")
+
     async def test_expired_start_acknowledgement_still_reports_rollback(self):
         loop = asyncio.get_running_loop()
         previous = loop.time

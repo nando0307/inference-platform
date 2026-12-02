@@ -327,7 +327,7 @@ class PlacementExecutor:
             group = self.resources
             record = self.journal.get(key)
             retry_limit = None
-            if record and record.intent:
+            if record and record.intent and record.mutated is not None:
                 direction, index, phase, _ = record.intent
                 retry_limit = record.deadlines.get((direction, index, phase))
             if self.active.get(group) not in (None, key):
@@ -381,13 +381,36 @@ class PlacementExecutor:
             steps = recommendation.transition
             async def observe(limit=None):
                 snapshot = await self._observe(runtime, record, limit)
-                if record.intent and record.intent[3] == "start":
-                    worker = steps[record.intent[1]].worker
-                    evidence = snapshot.evidence[worker]
-                    if (worker in snapshot.workers and evidence.state in {"starting", "running"}
+                if record.intent and record.intent[3] != "wait":
+                    direction, index, _, action = record.intent
+                    worker = (steps[index].worker if action != "activate" else
+                              recommendation.candidate if direction == "forward" else name)
+                    evidence = snapshot.evidence[worker] if action != "activate" else None
+                    if record.mutated is None:
+                        generation = record.generations.get(worker)
+                        if action == "start":
+                            committed = (worker in snapshot.workers and evidence.state in {"starting", "running"}
+                                         and evidence.generation == generation + 1)
+                            unchanged = worker not in snapshot.workers and evidence.state == "stopped"
+                        elif action == "stop":
+                            committed = worker not in snapshot.workers and evidence.state == "stopped"
+                            unchanged = worker in snapshot.workers and evidence.state in {"starting", "running"}
+                        elif action in {"route", "unroute"}:
+                            committed = worker in snapshot.workers and evidence.routing == (action == "route")
+                            unchanged = worker in snapshot.workers and evidence.routing != (action == "route")
+                        else:
+                            committed = snapshot.placement == worker
+                            unchanged = snapshot.placement == (name if direction == "forward" else recommendation.candidate)
+                        if not committed and not unchanged:
+                            raise ValueError("command outcome unconfirmed")
+                        record.mutated = committed
+                    if (action == "start" and worker in snapshot.workers
+                            and evidence.state in {"starting", "running"}
                             and evidence.generation == record.generations[worker] + 1):
                         record.generations[worker] = evidence.generation
-                if any(snapshot.evidence[id].generation != gen for id, gen in record.generations.items()):
+                if (any(snapshot.evidence[id].generation != gen for id, gen in record.generations.items())
+                        and not (record.mutated is False and record.intent and
+                                 snapshot.placement == name and snapshot.workers == original)):
                     raise ValueError("worker generation changed")
                 self._safe(snapshot, snapshot.workers, reserve)
                 return snapshot
@@ -406,23 +429,12 @@ class PlacementExecutor:
                     await self._bounded(runtime.command(action, worker, snapshot, reserve=reserve,
                                                         models=self.models, deadline=limit), limit)
                 except (ValueError, TimeoutError):
+                    if record.mutated is False:
+                        record.mutated = None
                     try:
-                        observed = await self._observe(runtime, record)
-                        ev = observed.evidence.get(worker)
-                        committed = (
-                            action == "start" and worker in observed.workers and ev.generation == record.generations[worker] + 1
-                            or action == "route" and ev.routing
-                            or action == "unroute" and not ev.routing
-                            or action == "stop" and worker not in observed.workers and ev.state == "stopped"
-                            or action == "activate" and observed.placement == worker
-                        )
-                        if committed:
-                            record.mutated = True
-                        if action == "start" and committed:
-                            record.generations[worker] = ev.generation
+                        await observe()
                     except (ValueError, TimeoutError):
-                        if record.mutated is False:
-                            record.mutated = None
+                        pass
                     raise
                 record.mutated = True
                 await observe(limit)
@@ -512,6 +524,7 @@ class PlacementExecutor:
                             status, reason = "degraded", str(error)
                 result = Result(status, snapshot.placement, snapshot.workers, reason, tuple(failed), snapshot)
                 if status != "degraded":
+                    record.intent = None
                     record.activation_pending = False
                     record.result = result
                     self.active.pop(group, None)
@@ -546,9 +559,20 @@ class PlacementExecutor:
                     self._emit("placement_timeout", key, name,
                                steps[index].worker if index < len(steps) else None,
                                phase=record.intent[2] if record.intent else "observation", reason=str(error))
+                recovered = None
+                if record.intent and record.intent[3] != "wait":
+                    try:
+                        recovered = await observe()
+                    except (ValueError, TimeoutError):
+                        if record.direction != "rollback":
+                            record.reason = str(error)
+                            record.rollback_index = min(record.index, len(steps) - 1)
+                            record.direction = "rollback"
+                            self._emit("placement_rollback", key, name, reason=record.reason)
+                        return await terminal("degraded", record.reason or str(error), ("verification",))
                 if record.mutated is False:
                     try:
-                        unchanged = await self._observe(runtime, record)
+                        unchanged = recovered or await observe()
                         if (unchanged.placement == name and unchanged.workers == original and
                                 all(unchanged.evidence[id].ready and unchanged.evidence[id].routing for id in original)):
                             return await terminal("failed", str(error))
