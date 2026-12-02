@@ -52,3 +52,21 @@ All outputs are schema-versioned JSON and explicitly labeled `simulation-suite`,
 The executor's startup (30 s), drain (10 s), and shutdown (10 s) bounds are explicit simulated policy defaults, not hardware guarantees. Unknown resource evidence is rejected; safe completion does not imply live placement is supported.
 
 Limits: no real service-time distribution, token-length dependence, GPU scheduler contention measurement, observed demand integration, noisy telemetry calibration, request retry behavior, queuing calibration, live executor, scaling, RL, tensor parallelism, GPU kernels, or performance/SLO claim. Planner recommendations are dry-run outputs; executor results are simulated only and are not safe instructions or evidence for live hardware placement.
+
+## Simulated executor contract and outcomes
+
+The adapter owns all runtime state. A snapshot must contain every configured worker's generation, lifecycle state, readiness, routing eligibility, inflight count and sample time, plus independently timestamped memory evidence. Refreshing one memory sample does not refresh any other sample. Commands compare the expected snapshot and atomically recheck resources, required-model availability and lifecycle preconditions at commit. A same-membership restart increments the generation. Starting never implies readiness; the simulation driver must supply independent readiness evidence. Stopping requires an unrouted worker with no inflight work, including during compensation.
+
+The async adapter must cooperate with cancellation: snapshot and command awaits must propagate cancellation and must never schedule detached mutations after returning or timing out. Cancellation propagates to the caller while the process-local journal retains intent and phase deadlines. Retrying the same recommendation reconciles committed effects and resumes forward work or compensation; conflicting recommendations on those GPU resources are rejected while work remains unfinished. Serialization is scoped to one executor instance, which must be reused for a runtime resource group. There is no durable recovery across process loss and no coordination between separate executor instances.
+
+| Status | Meaning |
+|---|---|
+| `rejected` | Unsupported input or unsafe preflight; this invocation made no executor mutation. A rejected retry can observe mutations from an earlier invocation. |
+| `failed` | Execution failed and the original placement was freshly confirmed without a confirmed executor mutation. |
+| `rolled_back` | Mutations occurred and the complete original placement was freshly confirmed restored. |
+| `succeeded` | Target membership, readiness, routing eligibility and placement activation were freshly confirmed. |
+| `degraded` | Restoration or authoritative verification remains incomplete. Returned placement and membership describe observed state when available. |
+
+If observation fails, current placement and membership are unknown (`None`); `last_verified` remains historical evidence. Successful cached retries perform fresh verification without repeating mutations. Cached `failed` and `rolled_back` outcomes also require the entire original placement ready and eligible. Structured events include lifecycle attempts, reconciliation, rejection, phase timeout, rollback and terminal outcomes; they are bounded process-local diagnostics rather than a durable audit log.
+
+CPU acceptance covers real planner recommendations with planner-relative sample times kept separate from runtime monotonic deadlines, all twelve directed A-D transitions with synthetic memory evidence, and interruption before and after forward and compensation commits, including activation. Run `python -m unittest tests.test_placement_executor tests.test_placement_execution -v`. These scenarios make no measured capacity or hardware safety claim. Two-T4 validation, a live placement adapter and measured adaptive benchmarks remain separate milestones.

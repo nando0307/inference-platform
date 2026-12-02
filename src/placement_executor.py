@@ -503,7 +503,13 @@ class PlacementExecutor:
                         record.intent = None
                         self._emit("placement_step_completed", key, name, step.worker, action=step.action)
                     snapshot = await observe()
-                    await command("activate", recommendation.candidate, snapshot, len(steps), "activation")
+                    if record.activation_pending and snapshot.placement == recommendation.candidate:
+                        # The adapter committed before cancellation interrupted its acknowledgement.
+                        # Verify under the original deadline without repeating the mutation.
+                        record.mutated = True
+                        record.intent = None
+                    else:
+                        await command("activate", recommendation.candidate, snapshot, len(steps), "activation")
                     outcome = await terminal("succeeded", limit=deadline(len(steps), "activation"))
                     if outcome.status == "degraded" and outcome.workers is not None:
                         raise ValueError(outcome.reason)

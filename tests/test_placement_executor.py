@@ -2,7 +2,7 @@ import asyncio
 from dataclasses import asdict, replace
 import unittest
 
-from src.placement_executor import PlacementExecutor, Result, RuntimeSnapshot, SimulatedRuntime, WorkerEvidence
+from src.placement_executor import PlacementExecutor, SimulatedRuntime
 from src.placement_planner import History, Recommendation, SHORT_EXPERIMENT, Step
 from src.serving_config import load_config
 
