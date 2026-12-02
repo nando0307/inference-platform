@@ -333,6 +333,7 @@ class PlacementExecutor:
             retry_limit = None
             recovering = False
             renew_compensation = False
+            recovery_limit = None
             phase_context = record.intent if record and not record.result else None
             if record and not record.result and phase_context is None:
                 direction = record.direction
@@ -351,7 +352,8 @@ class PlacementExecutor:
                 retry_limit = record.deadlines.get(phase_key(direction, index, phase))
                 recovering = record.mutated is None or (retry_limit is not None and self.clock() > retry_limit)
                 if recovering or retry_limit is None:
-                    retry_limit = self.clock() + min(self.ttl_s, self.shutdown_timeout_s)
+                    recovery_limit = self.clock() + min(self.ttl_s, self.drain_timeout_s)
+                    retry_limit = min(recovery_limit, self.clock() + min(self.ttl_s, self.shutdown_timeout_s))
             if self.active.get(group) not in (None, key):
                 return reject("unfinished resource-group operation")
             try:
@@ -415,7 +417,14 @@ class PlacementExecutor:
                 self._emit("placement_reconcile", key, name, phase=record.direction)
             reserve = recommendation.profile["memory_reserve"]
             steps = recommendation.transition
+            def recovery_deadline():
+                nonlocal recovery_limit
+                if recovery_limit is None:
+                    recovery_limit = self.clock() + min(self.ttl_s, self.drain_timeout_s)
+                return recovery_limit
             async def observe(limit=None):
+                if recovery_limit is not None:
+                    limit = min(limit, recovery_limit) if limit is not None else recovery_limit
                 snapshot = await self._observe(runtime, record, limit)
                 if record.intent and record.intent[3] != "wait":
                     direction, index, _, action = record.intent
@@ -466,6 +475,7 @@ class PlacementExecutor:
                 except (ValueError, TimeoutError):
                     if record.mutated is False:
                         record.mutated = None
+                    recovery_deadline()
                     try:
                         await observe()
                     except (ValueError, TimeoutError):
@@ -520,6 +530,8 @@ class PlacementExecutor:
                             self._safe(snapshot, snapshot.workers - {worker}, reserve)
                             await command("stop", worker, snapshot, index, "shutdown")
             async def terminal(status, reason="", failed=(), limit=None):
+                if recovery_limit is not None:
+                    limit = min(limit, recovery_limit) if limit is not None else recovery_limit
                 try:
                     snapshot = await self._observe(runtime, record, limit)
                 except TimeoutError as error:
@@ -589,6 +601,7 @@ class PlacementExecutor:
                     return outcome
                 raise ValueError(record.reason or "compensation pending")
             except (ValueError, TimeoutError) as error:
+                recovery_deadline()
                 if isinstance(error, TimeoutError) and record.direction == "forward":
                     index = record.intent[1] if record.intent else record.index
                     self._emit("placement_timeout", key, name,

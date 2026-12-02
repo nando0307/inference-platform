@@ -479,6 +479,36 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                          ("rolled_back", "A", frozenset(self.old)))
         self.assertEqual((await self.runtime.snapshot()).workers, restored.workers)
 
+    async def test_failed_drain_reads_share_one_recovery_budget(self):
+        self.executor.drain_timeout_s = .15
+        self.executor.shutdown_timeout_s = .15
+        reads = 0
+
+        async def slow_read():
+            nonlocal reads
+            reads += 1
+            await asyncio.sleep(.10)
+
+        async def fail_after_unroute(action, worker):
+            if action == "unroute" and worker == "large-1":
+                self.runtime.read = slow_read
+                raise ValueError("unroute acknowledgement lost")
+
+        self.runtime.after = fail_after_unroute
+        before = asyncio.get_running_loop().time()
+        result = await self.executor.execute(self.rec, self.runtime)
+        self.assertLess(asyncio.get_running_loop().time() - before, .5)
+        self.assertEqual((result.status, result.placement, result.workers), ("degraded", None, None))
+        self.assertEqual(reads, 2)
+        self.assertIn(("unroute", "large-1"), self.runtime.actions)
+        self.runtime.after = self.runtime.read = None
+        self.executor.drain_timeout_s = self.executor.shutdown_timeout_s = 1
+        restored = await self.executor.execute(self.rec, self.runtime)
+        state = await self.runtime.snapshot()
+        self.assertEqual((restored.status, restored.placement, restored.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((state.placement, state.workers), (restored.placement, restored.workers))
+
     async def test_blocked_command_is_cancelled_before_mutation(self):
         gate = asyncio.Event()
         async def hold(action, worker):
