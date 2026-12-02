@@ -857,11 +857,24 @@ def _observe_provider_termination(deadline):
 def _publish_final_summary(summary, deadline):
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired before evidence upload.")
-    payload = json.dumps(summary, indent=2, allow_nan=False).encode() + b"\n"
+    pending = {**summary, "status": "pending" if summary.get("status") == "completed" else summary.get("status")}
+    payload = json.dumps(pending, indent=2, allow_nan=False).encode() + b"\n"
     with result_volume.batch_upload(force=True) as batch:
         batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/summary-v1.json")
     if deadline <= time.monotonic():
         raise TimeoutError("Provider finalization deadline expired during evidence upload.")
+
+
+def _publish_completion_marker(summary, deadline):
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired before completion marker.")
+    payload = json.dumps({"run_id": summary["run_id"], "status": "completed",
+                          "provider_termination": summary["provider_termination"]},
+                         indent=2, allow_nan=False).encode() + b"\n"
+    with result_volume.batch_upload(force=True) as batch:
+        batch.put_file(io.BytesIO(payload), f"/{summary['run_id']}/completion-v1.json")
+    if deadline <= time.monotonic():
+        raise TimeoutError("Provider finalization deadline expired during completion marker.")
 
 
 def _finalize_provider_run(summary, deadline):
@@ -870,10 +883,11 @@ def _finalize_provider_run(summary, deadline):
     eligible = summary.get("status") == "pending" and evidence.get("status") == "confirmed"
     if summary.get("status") == "pending" and not eligible:
         summary["status"] = "incomplete"
-    if eligible:
-        summary["status"] = "completed"
     try:
         _publish_final_summary(summary, deadline)
+        if eligible:
+            _publish_completion_marker(summary, deadline)
+            summary["status"] = "completed"
     except Exception as error:
         if eligible:
             summary["status"] = "incomplete"
