@@ -61,22 +61,25 @@ class TwoGpuIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.json()["model"], model)
 
     async def test_streaming_preserves_model_identity(self):
-        async with self.client.stream("POST", "/v1/chat/completions", json={
-            "model": LOW_MODEL,
-            "messages": [{"role": "user", "content": "Say one word."}],
-            "max_tokens": 8,
-            "stream": True,
-        }) as response:
-            self.assertEqual(response.status_code, 200)
-            frames = [
-                line async for line in response.aiter_lines()
-                if line.startswith("data: ")
-            ]
-        payloads = [
-            json.loads(frame[6:]) for frame in frames if frame != "data: [DONE]"
-        ]
-        self.assertTrue(payloads)
-        self.assertTrue(all(payload["model"] == LOW_MODEL for payload in payloads))
+        for model in (LOW_MODEL, HIGH_MODEL):
+            async with self.subTest(model=model):
+                async with self.client.stream("POST", "/v1/chat/completions", json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Say one word."}],
+                    "max_tokens": 8,
+                    "stream": True,
+                }) as response:
+                    self.assertEqual(response.status_code, 200)
+                    frames = [
+                        line async for line in response.aiter_lines()
+                        if line.startswith("data: ")
+                    ]
+                payloads = [
+                    json.loads(frame[6:]) for frame in frames if frame != "data: [DONE]"
+                ]
+                self.assertTrue(payloads)
+                self.assertTrue(all(payload["model"] == model for payload in payloads))
+
 
 
 if __name__ == "__main__":

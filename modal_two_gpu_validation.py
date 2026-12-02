@@ -1,0 +1,666 @@
+"""Approval-gated, one-placement validation on two T4 GPUs in one Modal container."""
+
+from collections import deque
+import hashlib
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+import threading
+import uuid
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+import modal
+
+from modal_hf_cache import MODELS
+
+ROOT = Path(__file__).parent
+PROJECT_ROOT = Path("/root/inference-platform")
+IMAGE_DIGEST = "vllm/vllm-openai@sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3"
+PYTHON_ALIAS_SETUP = 'RUN ln -s "$(command -v python3)" "$(dirname "$(command -v python3)")/python"'
+APP_BUDGET_SECONDS = 900
+PROVIDER_TIMEOUT_SECONDS = 958
+STARTUP_LIMIT_SECONDS = 360
+LOG_TAIL_BYTES = 16_384
+UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
+RESULT_VOLUME = "inference-two-gpu-validation-evidence"
+RUN_ROOT = Path(os.environ.get("TWO_GPU_RUN_ROOT", "/opt/validation-runs"))
+
+app = modal.App("inference-two-gpu-validation")
+cache_volume = modal.Volume.from_name("inference-huggingface-cache", version=2, create_if_missing=True)
+result_volume = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)
+
+image = (
+    modal.Image.from_registry(IMAGE_DIGEST, setup_dockerfile_commands=[PYTHON_ALIAS_SETUP])
+    .entrypoint([])
+    .env({
+        "HF_HOME": "/opt/huggingface",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "VLLM_NO_USAGE_STATS": "1",
+        "ROUTING_BACKEND": "python",
+    })
+    .env({"PYTHONPATH": "/root/inference-platform"})
+    .add_local_dir(ROOT / "src", "/root/inference-platform/src", copy=True)
+    .add_local_dir(ROOT / "benchmarks", "/root/inference-platform/benchmarks", copy=True)
+    .add_local_dir(ROOT / "configs", "/root/inference-platform/configs", copy=True)
+    .add_local_file(ROOT / "modal_hf_cache.py", "/root/inference-platform/modal_hf_cache.py")
+    .add_local_file(ROOT / "tests/test_multi_gpu_integration.py",
+                    "/root/inference-platform/tests/test_multi_gpu_integration.py")
+)
+
+
+def _sha256(payload):
+    return hashlib.sha256(payload).hexdigest()
+
+
+def render_config(template_path, output_path, devices):
+    """Render one checked-in A-D template using observed UUIDs and validate it."""
+    from src.serving_config import load_config
+
+    if len(devices) != 2 or any(not UUID_RE.fullmatch(row.get("uuid", "")) for row in devices):
+        raise ValueError("Exactly two observed GPU UUIDs are required.")
+    if devices[0]["uuid"] == devices[1]["uuid"]:
+        raise ValueError("Observed GPU UUIDs must be distinct.")
+    raw = json.loads(Path(template_path).read_text(encoding="utf-8"))
+    host_id = next(iter(raw["hosts"]))
+    raw["hosts"][host_id]["gpu_uuids"] = [row["uuid"] for row in devices]
+    for worker in raw["workers"]:
+        worker["gpu_uuid"] = devices[worker["cuda_device"]]["uuid"]
+    rendered = json.dumps(raw, indent=2) + "\n"
+    Path(output_path).write_text(rendered, encoding="utf-8")
+    config = load_config(output_path)
+    if len(config.workers) not in (2, 3):
+        raise ValueError("Unexpected worker membership in rendered placement.")
+    return config, _sha256(rendered.encode())
+
+
+def validate_devices(rows):
+    """Require exactly two distinct T4s and return stable CUDA ordinal evidence."""
+    if not isinstance(rows, list) or len(rows) != 2:
+        raise ValueError("Exactly two visible GPU devices are required.")
+    devices = []
+    for ordinal, row in enumerate(rows):
+        if row.get("name") != "Tesla T4" and row.get("name") != "NVIDIA T4":
+            raise ValueError(f"CUDA device {ordinal} is not a T4.")
+        device_uuid = row.get("uuid")
+        if not isinstance(device_uuid, str) or not UUID_RE.fullmatch(device_uuid):
+            raise ValueError(f"CUDA device {ordinal} has no verifiable physical UUID.")
+        devices.append({"cuda_ordinal": ordinal, "uuid": device_uuid, "name": row["name"],
+                        "memory_total_bytes": row.get("memory_total_bytes")})
+    if len({device["uuid"] for device in devices}) != 2:
+        raise ValueError("CUDA devices do not map to two distinct physical UUIDs.")
+    return devices
+
+
+def _gpu_snapshot():
+    import torch
+    from importlib.metadata import version
+
+    if version("vllm") != "0.33.0":
+        raise RuntimeError("Pinned vLLM 0.33.0 is required.")
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 2:
+        raise RuntimeError("The Modal allocation must expose exactly two CUDA devices.")
+    rows = []
+    for ordinal in range(torch.cuda.device_count()):
+        props = torch.cuda.get_device_properties(ordinal)
+        rows.append({"name": props.name, "uuid": getattr(props, "uuid", None),
+                     "memory_total_bytes": props.total_memory})
+    devices = validate_devices(rows)
+    nvidia = subprocess.run(
+        ["nvidia-smi", "--query-gpu=uuid,name,memory.used,memory.total,utilization.gpu,driver_version",
+         "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True, timeout=10,
+    )
+    return devices, {"python": sys.version, "torch": version("torch"), "vllm": version("vllm"),
+                     "cuda_runtime": torch.version.cuda, "nvidia_smi": nvidia.stdout.strip(),
+                     "image": IMAGE_DIGEST, "router_backend": "python"}
+
+
+def _sanitize_log(data):
+    text = data.decode("utf-8", errors="replace")
+    text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
+    text = re.sub(r"(?i)(token|secret|password)([=: ]+)[^\s,;]+", r"\1\2[REDACTED]", text)
+    return text[-LOG_TAIL_BYTES:].encode("utf-8", errors="replace")
+
+
+def _drain_output(pipe, path, *, echo=False):
+    tail = deque()
+    size = 0
+    with open(path, "wb") as saved:
+        while True:
+            chunk = pipe.read1(4096)
+            if not chunk:
+                break
+            tail.append(chunk)
+            size += len(chunk)
+            while size > LOG_TAIL_BYTES and tail:
+                extra = size - LOG_TAIL_BYTES
+                first = tail.popleft()
+                if len(first) > extra:
+                    tail.appendleft(first[extra:])
+                    size -= extra
+                else:
+                    size -= len(first)
+            encoded = _sanitize_log(b"".join(tail))
+            saved.seek(0)
+            saved.write(encoded)
+            saved.truncate()
+            saved.flush()
+            if echo:
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+    pipe.close()
+
+
+def _tail(path):
+    try:
+        return _sanitize_log(Path(path).read_bytes()).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _checkpoint(run_dir, summary):
+    path = Path(run_dir) / "summary-v1.json"
+    path.write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    result_volume.commit()
+    return path
+
+
+def _record_failure(summary, error):
+    summary["status"] = "failed" if summary.get("cases") else "incomplete"
+    summary["error"] = {"type": type(error).__name__, "message": str(error)[:1000]}
+    return summary
+
+
+def _cleanup_complete(cleanup):
+    members = cleanup.get("worker_pgid_members_after")
+    return (cleanup.get("status") == "complete"
+            and not cleanup.get("owned_compute_pids_remaining")
+            and all(cleanup.get(name) is None
+                    or cleanup.get(name, {}).get("gone") is True
+                    for name in ("protocol", "gateway"))
+            and all(row.get("gone") is True
+                    for row in cleanup.get("worker_process_groups", {}).values())
+            and isinstance(members, dict)
+            and all(not pids for pids in members.values()))
+
+
+def _deadline_sleep(seconds, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("The 900-second application deadline expired.")
+    time.sleep(min(seconds, remaining))
+
+
+def _process_group_gone(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+
+
+def _stop_process_group_id(pgid, *, terminate_seconds=10, kill_seconds=5):
+    evidence = {"pgid": pgid, "term_sent": False, "kill_sent": False, "gone": False}
+    for sig, seconds in ((signal.SIGTERM, terminate_seconds), (signal.SIGKILL, kill_seconds)):
+        try:
+            if _process_group_gone(pgid):
+                break
+            os.killpg(pgid, sig)
+            evidence["term_sent" if sig == signal.SIGTERM else "kill_sent"] = True
+        except ProcessLookupError:
+            break
+        except OSError as error:
+            evidence["error"] = type(error).__name__
+            break
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            try:
+                if _process_group_gone(pgid):
+                    break
+            except OSError as error:
+                evidence["error"] = type(error).__name__
+                break
+            time.sleep(0.05)
+    try:
+        evidence["gone"] = _process_group_gone(pgid)
+    except OSError as error:
+        evidence["error"] = type(error).__name__
+    return evidence
+
+
+def _stop_group(process):
+    evidence = {"pid": process.pid, **_stop_process_group_id(process.pid)}
+    process.poll()
+    evidence["returncode"] = process.returncode
+    return evidence
+
+
+def _cleanup_owned_groups(protocol, gateway, worker_processes, *, budget_seconds=58):
+    """Use one bounded reserve for client, gateway, and all engine process groups."""
+    targets = {}
+    if protocol is not None:
+        targets["protocol"] = protocol.pid
+    if gateway is not None:
+        targets["gateway"] = gateway.pid
+    for worker_id, row in worker_processes.items():
+        targets[f"worker:{worker_id}"] = row["pgid"]
+    records = {name: {"pgid": pgid, "term_sent": False, "kill_sent": False,
+                      "gone": False} for name, pgid in targets.items()}
+    started = time.monotonic()
+
+    def state(name):
+        try:
+            return _process_group_gone(targets[name])
+        except OSError as error:
+            records[name]["error"] = type(error).__name__
+            return False
+
+    def signal_group(name, sig):
+        if state(name):
+            records[name]["gone"] = True
+            return
+        try:
+            os.killpg(targets[name], sig)
+            records[name]["term_sent" if sig == signal.SIGTERM else "kill_sent"] = True
+        except ProcessLookupError:
+            records[name]["gone"] = True
+        except OSError as error:
+            records[name]["error"] = type(error).__name__
+
+    def wait(names, seconds):
+        until = min(started + budget_seconds - 3, time.monotonic() + seconds)
+        while time.monotonic() < until:
+            pending = []
+            for name in names:
+                records[name]["gone"] = state(name)
+                if not records[name]["gone"]:
+                    pending.append(name)
+            if not pending:
+                return
+            time.sleep(0.1)
+
+    runner_groups = [name for name in ("protocol", "gateway") if name in targets]
+    for name in runner_groups:
+        signal_group(name, signal.SIGTERM)
+    wait(runner_groups, 12)
+    worker_groups = [name for name in targets if name.startswith("worker:")]
+    for name in worker_groups:
+        if not state(name):
+            signal_group(name, signal.SIGTERM)
+    wait(worker_groups, 20)
+    for name in targets:
+        if not state(name):
+            signal_group(name, signal.SIGKILL)
+    wait(list(targets), 20)
+    for name in targets:
+        records[name]["gone"] = state(name)
+    for name, process in (("protocol", protocol), ("gateway", gateway)):
+        if process is not None:
+            try:
+                process.poll()
+                records[name]["returncode"] = process.returncode
+            except Exception as error:
+                records[name]["poll_error"] = type(error).__name__
+    records["elapsed_seconds"] = round(time.monotonic() - started, 3)
+    return {"protocol": records.get("protocol"), "gateway": records.get("gateway"),
+            "worker_process_groups": {
+                worker_id: records.get(f"worker:{worker_id}") for worker_id in worker_processes
+            }, "elapsed_seconds": records["elapsed_seconds"]}
+
+
+def _prepare_cache():
+    from modal_hf_cache import HF_HOME, MANIFEST, snapshot_path, verify_snapshot
+
+    try:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise RuntimeError("Verified model cache is missing; this runner never downloads weights.") from error
+    checks = {}
+    for repo, revision in MODELS.items():
+        entry = manifest.get(repo)
+        if not isinstance(entry, dict) or entry.get("revision") != revision:
+            raise RuntimeError(f"Verified cache manifest does not match pinned revision for {repo}.")
+        verify_snapshot(snapshot_path(HF_HOME, repo, revision), HF_HOME, entry["paths"])
+        checks[repo] = {"revision": revision, "available": True}
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+    return checks
+
+
+def _check_gateway_imports():
+    """Fail early if the pinned vLLM image cannot import the project's gateway stack."""
+    from importlib.metadata import version
+    import fastapi
+    import httpx
+    import uvicorn
+    import pydantic
+
+    return {"fastapi": fastapi.__version__, "httpx": httpx.__version__,
+            "uvicorn": uvicorn.__version__, "pydantic": pydantic.__version__,
+            "vllm": version("vllm"), "modal": version("modal")}
+
+
+def _gpu_processes():
+    result = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,process_name", "--format=csv,noheader"],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    rows = []
+    for line in result.stdout.splitlines():
+        fields = [field.strip() for field in line.split(",", 2)]
+        if len(fields) == 3:
+            rows.append({"pid": int(fields[0]), "gpu_uuid": fields[1], "process_name": fields[2]})
+    return rows
+
+
+def _process_groups():
+    output = subprocess.run(["ps", "-axo", "pid=,pgid="], check=True,
+                            capture_output=True, text=True, timeout=10).stdout
+    groups = {}
+    for line in output.splitlines():
+        try:
+            pid, pgid = (int(value) for value in line.split())
+            groups[pid] = pgid
+        except (ValueError, TypeError):
+            continue
+    return groups
+
+
+def _gateway_metrics(token):
+    request = urllib.request.Request(
+        "http://127.0.0.1:8000/metrics", headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.loads(response.read())
+
+
+def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
+    group_apps = [row for row in gpu_processes if pid_groups.get(row["pid"]) == pgid]
+    if not group_apps or any(row.get("gpu_uuid") != expected_uuid for row in group_apps):
+        raise RuntimeError(f"Worker {worker_id} compute processes do not all match configured UUID.")
+    return group_apps
+
+
+def run_placement(placement, repository_sha="unknown"):
+    """Run a single interactive A-D protocol and persist partial evidence on errors."""
+    modal.interact()
+    if placement not in {"A", "B", "C", "D"}:
+        raise ValueError("placement must be A, B, C, or D.")
+    run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
+    run_dir = RUN_ROOT / run_id
+    run_dir.mkdir(parents=True, exist_ok=False)
+    summary = {"schema_version": 1, "run_id": run_id, "status": "running",
+               "placement": placement, "started_at": datetime.now(timezone.utc).isoformat(),
+               "repository_sha": repository_sha,
+               "checks": {}, "cases": [], "gpu_samples": [],
+               "cleanup": {"status": "not_started"}}
+    gateway = protocol = None
+    deadline = time.monotonic() + APP_BUDGET_SECONDS
+    _checkpoint(run_dir, summary)
+    try:
+        summary["cache"] = _prepare_cache()
+        summary["gateway_dependencies"] = _check_gateway_imports()
+        devices, environment = _gpu_snapshot()
+        summary["environment"] = environment
+        summary["devices"] = devices
+        summary["gpu_samples"].append({"phase": "before_load",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "nvidia_smi": environment["nvidia_smi"]})
+        config_path = run_dir / "serving.json"
+        config, config_hash = render_config(PROJECT_ROOT / f"configs/serving-{placement.lower()}.json",
+                                            config_path, devices)
+        summary["config_sha256"] = config_hash
+        summary["workers"] = [{"worker": row.id, "model": row.model,
+                                "gpu_uuid": row.gpu_uuid, "cuda_device": row.cuda_device,
+                                "endpoint": row.endpoint} for row in config.workers]
+        _checkpoint(run_dir, summary)
+        if not sys.stdin.isatty():
+            raise RuntimeError("The eight-case protocol requires an interactive terminal; no gateway started.")
+
+        token = uuid.uuid4().hex
+        child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
+                     "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python"}
+        gateway_log = run_dir / "gateway.log"
+        gateway = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "src.model_router:create_app", "--factory",
+             "--host", "127.0.0.1", "--port", "8000", "--workers", "1", "--no-access-log"],
+            cwd=PROJECT_ROOT, env=child_env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, start_new_session=True,
+        )
+        gateway_log_thread = threading.Thread(target=_drain_output,
+                                              args=(gateway.stdout, gateway_log), daemon=True)
+        gateway_log_thread.start()
+        summary["gateway"] = {"pid": gateway.pid, "pgid": gateway.pid, "endpoint": "http://127.0.0.1:8000"}
+        ready_deadline = min(deadline, time.monotonic() + STARTUP_LIMIT_SECONDS)
+        while time.monotonic() < ready_deadline:
+            if gateway.poll() is not None:
+                raise RuntimeError(f"Gateway exited during startup ({gateway.returncode}).")
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=2) as response:
+                    if response.status == 200:
+                        candidate_metrics = _gateway_metrics(token)
+                        states = candidate_metrics.get("workers", {})
+                        if (set(states) == {row.id for row in config.workers}
+                                and all(states[row.id].get("state") == "ready"
+                                        and states[row.id].get("process", {}).get("running") is True
+                                        for row in config.workers)):
+                            break
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
+            _deadline_sleep(1, ready_deadline)
+        else:
+            raise TimeoutError("Every configured worker did not become ready within 360 seconds.")
+        summary["checks"]["gateway_ready"] = True
+        summary["startup_metrics"] = candidate_metrics
+        summary["gpu_processes_before_protocol"] = _gpu_processes()
+        process_groups = _process_groups()
+        worker_processes = {}
+        for worker in config.workers:
+            leader = states[worker.id]["process"]["pid"]
+            pgid = states[worker.id]["process"]["pgid"]
+            if type(leader) is not int or pgid != leader:
+                raise RuntimeError(f"Worker {worker.id} has no verifiable owned process group.")
+            assigned = _verify_worker_gpu_assignment(
+                worker.id, worker.gpu_uuid, pgid,
+                summary["gpu_processes_before_protocol"], process_groups)
+            worker_processes[worker.id] = {"pid": leader, "pgid": pgid,
+                                           "gpu_compute_processes": assigned,
+                                           "gpu_uuid": worker.gpu_uuid}
+        summary["worker_processes"] = worker_processes
+        summary["owned_compute_pids"] = sorted({row["pid"] for worker in worker_processes.values()
+                                                for row in worker["gpu_compute_processes"]})
+        summary["ready_at"] = datetime.now(timezone.utc).isoformat()
+        summary["gpu_samples"].append({"phase": "after_load_before_traffic",
+            "recorded_at": datetime.now(timezone.utc).isoformat(),
+            "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
+        _checkpoint(run_dir, summary)
+
+        from benchmarks.workloads import build_workload
+        workloads = {}
+        for name, model in (("small", "Qwen/Qwen2.5-0.5B-Instruct"),
+                            ("large", "Qwen/Qwen3-1.7B")):
+            workload_path = run_dir / f"{name}-workload.json"
+            workload_payload = json.dumps(build_workload(model), indent=2) + "\n"
+            workload_path.write_text(workload_payload, encoding="utf-8")
+            workloads[name] = workload_path
+        summary["workloads"] = {
+            name: {"sha256": _sha256(path.read_bytes()), "path": str(path)}
+            for name, path in workloads.items()
+        }
+        _checkpoint(run_dir, summary)
+        integration_env = {**child_env, "RUN_MULTI_GPU_TESTS": "1",
+                           "MULTI_GPU_INTEGRATION_URL": "http://127.0.0.1:8000"}
+        integration = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "tests",
+             "-p", "test_multi_gpu_integration.py", "-v"],
+            cwd=PROJECT_ROOT, env=integration_env, capture_output=True, text=True,
+            timeout=min(240, max(1, deadline - time.monotonic())), check=False,
+        )
+        integration_output = (integration.stdout + integration.stderr).encode()
+        (run_dir / "integration.log").write_bytes(_sanitize_log(integration_output))
+        summary["integration"] = {"exit_code": integration.returncode,
+                                  "log_tail": _tail(run_dir / "integration.log")}
+        if integration.returncode != 0:
+            raise RuntimeError("Two-model integration checks failed.")
+        summary["checks"]["two_model_integration"] = True
+        _checkpoint(run_dir, summary)
+        failure_worker = {"A": "large-1", "B": "small-1", "C": "large-1", "D": "small-0"}[placement]
+        protocol_path = run_dir / "protocol.json"
+        protocol_log = run_dir / "protocol.log"
+        print("Worker process-group and GPU PID mapping:", flush=True)
+        print(json.dumps(summary["worker_processes"], indent=2), flush=True)
+        print("Starting the interactive eight-case protocol; its prompts will be echoed here.", flush=True)
+        protocol = subprocess.Popen(
+            [sys.executable, "-m", "benchmarks.multi_gpu_serving", "--url", "http://127.0.0.1:8000",
+             "--config", str(config_path), "--small-workload", str(workloads["small"]),
+             "--large-workload", str(workloads["large"]),
+             "--failure-worker", failure_worker,
+             "--fault-worker-pgid", str(summary["worker_processes"][failure_worker]["pgid"]),
+             "--gateway-pgid", str(gateway.pid), "--expected-gateway-exit-status=-15",
+             "--output", str(protocol_path)],
+            cwd=PROJECT_ROOT, env=child_env, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        protocol_log_thread = threading.Thread(target=_drain_output,
+                                               args=(protocol.stdout, protocol_log),
+                                               kwargs={"echo": True}, daemon=True)
+        protocol_log_thread.start()
+        last_gpu_sample = time.monotonic()
+        while protocol.poll() is None:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("The 900-second application deadline expired during protocol.")
+            if time.monotonic() - last_gpu_sample >= 5:
+                summary["gpu_samples"].append({"phase": "during_protocol",
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                    "nvidia_smi": _gpu_snapshot()[1]["nvidia_smi"]})
+                last_gpu_sample = time.monotonic()
+                _checkpoint(run_dir, summary)
+            time.sleep(0.2)
+        protocol_log_thread.join(timeout=5)
+        if protocol_path.exists():
+            payload = json.loads(protocol_path.read_text(encoding="utf-8"))
+            summary["cases"] = payload.get("cases", [])
+            if gateway is None:
+                observed_gateway_status = None
+            else:
+                try:
+                    observed_gateway_status = gateway.wait(timeout=10)
+                except subprocess.TimeoutExpired as error:
+                    raise RuntimeError("Gateway did not exit after the interactive shutdown confirmation.") from error
+            expected_gateway_status = payload.get("lifecycle", {}).get("cleanup", {}).get("gateway_exit_status")
+            if observed_gateway_status != expected_gateway_status:
+                raise RuntimeError("Gateway process exit status does not match lifecycle evidence.")
+            summary["protocol"] = payload
+            summary["protocol_sha256"] = _sha256(protocol_path.read_bytes())
+            if protocol.returncode != 0:
+                raise RuntimeError("The eight-case protocol reported failure.")
+            if payload.get("status") != "completed":
+                raise RuntimeError("The eight-case protocol did not complete all checks.")
+            summary["checks"]["eight_case_protocol"] = True
+        else:
+            raise RuntimeError(f"Protocol exited without its artifact ({protocol.returncode}).")
+        summary["status"] = "running"
+    except BaseException as error:
+        _record_failure(summary, error)
+    finally:
+        summary["cleanup"]["status"] = "running"
+        try:
+            coordinated = _cleanup_owned_groups(
+                protocol, gateway, summary.get("worker_processes", {}), budget_seconds=58)
+            summary["cleanup"].update(coordinated)
+        except Exception as error:
+            summary["cleanup"]["status"] = "unknown"
+            summary["cleanup"]["cleanup_coordinator_error_type"] = type(error).__name__
+        try:
+            post_groups = _process_groups()
+            summary["cleanup"]["worker_pgid_members_after"] = {
+                worker_id: sorted(pid for pid, pgid in post_groups.items() if pgid == row["pgid"])
+                for worker_id, row in summary.get("worker_processes", {}).items()
+            }
+        except Exception as error:
+            summary["cleanup"]["worker_pgid_members_after"] = None
+            summary["cleanup"]["process_table_error"] = type(error).__name__
+        try:
+            summary["cleanup"]["gpu_processes_after"] = _gpu_processes()
+            remaining_owned = sorted(set(summary.get("owned_compute_pids", [])) &
+                                      {row["pid"] for row in summary["cleanup"]["gpu_processes_after"]})
+            summary["cleanup"]["owned_compute_pids_remaining"] = remaining_owned
+            groups_stopped = all(row.get("gone") is True
+                                 for row in summary["cleanup"].get("worker_process_groups", {}).values())
+            members_after = summary["cleanup"].get("worker_pgid_members_after")
+            groups_empty = (isinstance(members_after, dict)
+                            and all(not pids for pids in members_after.values()))
+            runner_stopped = all(summary["cleanup"].get(name) is None
+                                 or summary["cleanup"].get(name, {}).get("gone") is True
+                                 for name in ("protocol", "gateway"))
+            summary["cleanup"]["status"] = (
+                "complete" if not remaining_owned and groups_stopped and groups_empty and runner_stopped
+                else "failed")
+        except Exception as error:
+            summary["cleanup"]["status"] = "unknown"
+            summary["cleanup"]["gpu_probe_error"] = type(error).__name__
+        for thread_name in ("gateway_log_thread", "protocol_log_thread"):
+            thread = locals().get(thread_name)
+            if thread is not None:
+                thread.join(timeout=5)
+        if not _cleanup_complete(summary["cleanup"]) and summary["status"] == "completed":
+            summary["status"] = "failed"
+        if summary["status"] == "running":
+            summary["status"] = "completed" if _cleanup_complete(summary["cleanup"]) else "failed"
+        try:
+            post_devices, post_environment = _gpu_snapshot()
+            summary["gpu_samples"].append({"phase": "after_cleanup",
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+                "nvidia_smi": post_environment["nvidia_smi"]})
+        except Exception as error:
+            summary["gpu_samples"].append({"phase": "after_cleanup", "status": "unknown",
+                "reason": type(error).__name__, "recorded_at": datetime.now(timezone.utc).isoformat()})
+        summary["finished_at"] = datetime.now(timezone.utc).isoformat()
+        summary["logs"] = {name: _tail(run_dir / f"{name}.log") for name in ("gateway", "protocol", "integration")}
+        _checkpoint(run_dir, summary)
+    return summary
+
+
+@app.function(cpu=0.25, memory=256, timeout=60, retries=0)
+def interactive_stdin_probe():
+    """Verify Modal stdin forwarding without allocating a GPU."""
+    modal.interact()
+    if not sys.stdin.isatty():
+        raise RuntimeError("Modal interactive stdin is unavailable.")
+    input("Interactive stdin probe: press Enter to continue. ")
+    return {"status": "interactive_stdin_verified"}
+
+
+@app.function(image=image, gpu="T4:2", cpu=4, memory=8192, max_containers=1,
+              min_containers=0, scaledown_window=2, timeout=PROVIDER_TIMEOUT_SECONDS,
+              retries=0, volumes={"/opt/huggingface": cache_volume,
+                                  "/opt/validation-runs": result_volume})
+def validate(placement: str, repository_sha: str):
+    return run_placement(placement, repository_sha)
+
+
+@app.local_entrypoint()
+def main(placement: str, probe_interactive_stdin: bool = False):
+    if probe_interactive_stdin:
+        print(json.dumps(interactive_stdin_probe.remote(), indent=2))
+        return
+    try:
+        repository_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=5).strip()
+    except (subprocess.SubprocessError, OSError):
+        repository_sha = "unknown"
+    result = validate.remote(placement, repository_sha)
+    print(json.dumps({"run_id": result["run_id"], "status": result["status"],
+                      "placement": result["placement"], "checks": result["checks"],
+                      "cleanup": result["cleanup"]}, indent=2))
+    if result["status"] != "completed":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ from time import perf_counter
 import httpx
 
 from benchmarks.client import _load_workload, _summary, run_request
-from benchmarks.common import environment, write_json
+from benchmarks.common import environment
 from src.serving_config import load_config
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 
@@ -27,6 +28,14 @@ LIFECYCLE_POLL_TIMEOUT = 30.0
 # reports -15. It is only accepted alongside confirmed worker shutdown; every other
 # nonzero status and an unknown status remain failures.
 GRACEFUL_EXIT_STATUSES = (0, -15)
+
+
+def _save_protocol(path, artifact):
+    path = Path(path)
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(artifact, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+                         encoding="utf-8")
+    os.replace(temporary, path)
 
 
 def _lifecycle(before_metrics, expected_workers, shutdown):
@@ -54,14 +63,25 @@ def _lifecycle(before_metrics, expected_workers, shutdown):
     }
 
 
-async def _shutdown_evidence(config):
-    await asyncio.to_thread(input, "Press Enter once the gateway process has exited: ")
-    try:
-        exit_status = int((await asyncio.to_thread(
-            input, "Enter that gateway process exit status (0 means orderly shutdown; "
-                   "-15 is orderly teardown after SIGTERM): ")).strip())
-    except ValueError:
-        exit_status = None
+async def _shutdown_evidence(config, *, gateway_pgid=None, expected_gateway_exit_status=None):
+    if gateway_pgid is not None:
+        if (type(gateway_pgid) is not int or gateway_pgid <= 0
+                or expected_gateway_exit_status not in GRACEFUL_EXIT_STATUSES):
+            raise ValueError("Gateway process-group handoff is invalid.")
+        answer = await asyncio.to_thread(
+            input, f"Type STOP-GATEWAY to stop gateway process group {gateway_pgid}: ")
+        if answer.strip() != "STOP-GATEWAY":
+            raise RuntimeError("Gateway shutdown was not confirmed.")
+        os.killpg(gateway_pgid, signal.SIGTERM)
+        exit_status = expected_gateway_exit_status
+    else:
+        await asyncio.to_thread(input, "Press Enter once the gateway process has exited: ")
+        try:
+            exit_status = int((await asyncio.to_thread(
+                input, "Enter that gateway process exit status (0 means orderly shutdown; "
+                       "-15 is orderly teardown after SIGTERM): ")).strip())
+        except ValueError:
+            exit_status = None
     stopped = {}
     async with httpx.AsyncClient(timeout=5, trust_env=False) as probe:
         for worker in config.workers:
@@ -85,7 +105,9 @@ def _partition_by_model(rows, failed_model):
     return affected, unaffected
 
 
-async def run_protocol(url, placement, config, small, large, failure_worker, output):
+async def run_protocol(url, placement, config, small, large, failure_worker, output,
+                       fault_worker_pgid=None, gateway_pgid=None,
+                       expected_gateway_exit_status=None):
     parsed_url = httpx.URL(url)
     if (parsed_url.scheme not in {"http", "https"} or not parsed_url.host
             or parsed_url.username or parsed_url.password or parsed_url.path not in ("", "/")
@@ -120,6 +142,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
                      "case_8_worker": failure_worker},
         "cases": [], "checks": {},
     }
+    _save_protocol(output, artifact)
     auth = os.environ.get("INFERENCE_API_TOKEN")
     headers = {"authorization": f"Bearer {auth}"} if auth else {}
     async with httpx.AsyncClient(timeout=180, headers=headers, trust_env=False,
@@ -148,6 +171,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
             entry = {"name": name, "rows": rows, "elapsed_seconds": elapsed}
             entry["summary"] = _summary(rows, elapsed)
             artifact["cases"].append(entry)
+            _save_protocol(output, artifact)
             return entry
 
         singles = {}
@@ -175,11 +199,30 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
             and all(row["status"] == "success" for row in mixed_entry["rows"])
         )
 
+        failed_process = before_metrics.get("workers", {}).get(failure_worker, {}).get("process", {})
+        process_group = failed_process.get("pgid")
         print(f"Case 8: stop worker {failure_worker} at {failed_config.endpoint}; do not stop the gateway.")
-        await asyncio.to_thread(input, "Wait until /ready reports not_ready, then press Enter: ")
-        ready = await client.get(url.rstrip("/") + "/ready")
+        if fault_worker_pgid is not None:
+            if (type(fault_worker_pgid) is not int or fault_worker_pgid <= 0
+                    or fault_worker_pgid != process_group):
+                raise ValueError("Fault process group does not match the selected worker's live process group.")
+            answer = await asyncio.to_thread(
+                input, f"Type STOP to send SIGTERM to the selected worker process group {fault_worker_pgid}: ")
+            if answer.strip() != "STOP":
+                raise RuntimeError("Manual fault injection was not confirmed.")
+            os.killpg(fault_worker_pgid, signal.SIGTERM)
+        else:
+            if type(process_group) is int and process_group > 0:
+                print(f"Stop its owned vLLM process group from another terminal: kill -TERM -- -{process_group}")
+            await asyncio.to_thread(input, "Wait until /metrics reports this worker unavailable; then press Enter: ")
+        unready_deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
+        while perf_counter() < unready_deadline:
+            ready = await client.get(url.rstrip("/") + "/ready")
+            initial_metrics = (await client.get(url.rstrip("/") + "/metrics")).json()
+            if initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") != "ready":
+                break
+            await asyncio.sleep(0.1)
         initial = ready.json()
-        initial_metrics = (await client.get(url.rstrip("/") + "/metrics")).json()
         artifact["case_8_before"] = initial
         if ready.status_code == 200 and initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "ready":
             raise RuntimeError("Selected failure worker is still ready; case 8 was not run.")
@@ -198,14 +241,19 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
         artifact["checks"]["case_8_other_model_unaffected"] = bool(unaffected) and all(row["status"] == "success" for row in unaffected)
         artifact["metrics_after"] = (await client.get(url.rstrip("/") + "/metrics")).json()
 
-        print("Lifecycle: stop the gateway with its configured stop signal now.")
+        if gateway_pgid is not None:
+            print("The runner owns the gateway. Confirm STOP-GATEWAY when prompted to terminate it cleanly.")
+        else:
+            print("Lifecycle: stop the gateway with its configured stop signal now.")
         artifact["lifecycle"] = _lifecycle(
             before_metrics, [worker.id for worker in config.workers],
-            await _shutdown_evidence(config))
+            await _shutdown_evidence(
+                config, gateway_pgid=gateway_pgid,
+                expected_gateway_exit_status=expected_gateway_exit_status))
         artifact["checks"]["lifecycle_evidence"] = artifact["lifecycle"]["complete"]
 
     artifact["status"] = "completed" if all(artifact["checks"].values()) else "failed"
-    write_json(output, artifact)
+    _save_protocol(output, artifact)
     return artifact
 
 
@@ -216,8 +264,14 @@ def main():
     parser.add_argument("--small-workload", required=True)
     parser.add_argument("--large-workload", required=True)
     parser.add_argument("--failure-worker", required=True,
-                        help="Worker to stop interactively before case 8; this client never kills it.")
+                        help="Configured worker to stop during the explicit case 8 fault confirmation.")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--fault-worker-pgid", type=int,
+                        help="Manual mode: require typing STOP before signaling this selected worker group.")
+    parser.add_argument("--gateway-pgid", type=int,
+                        help="Runner-owned gateway group to stop after explicit STOP-GATEWAY confirmation.")
+    parser.add_argument("--expected-gateway-exit-status", type=int,
+                        help="Expected status recorded after SIGTERM; the runner verifies the observed status.")
     args = parser.parse_args()
     if not sys.stdin.isatty():
         parser.error("Case 8 requires an interactive terminal for manual worker fault injection.")
@@ -226,7 +280,9 @@ def main():
         parser.error("Output already exists; select a new artifact path.")
     try:
         result = asyncio.run(run_protocol(args.url, config.placement, config,
-            args.small_workload, args.large_workload, args.failure_worker, args.output))
+            args.small_workload, args.large_workload, args.failure_worker, args.output,
+            fault_worker_pgid=args.fault_worker_pgid, gateway_pgid=args.gateway_pgid,
+            expected_gateway_exit_status=args.expected_gateway_exit_status))
     except (OSError, ValueError, httpx.HTTPError, RuntimeError) as error:
         parser.error(str(error))
     print(json.dumps({"status": result["status"], "placement": result["placement"],

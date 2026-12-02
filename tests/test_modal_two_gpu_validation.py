@@ -1,0 +1,350 @@
+import importlib.util
+import io
+import json
+import os
+import pty
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+def load_runner():
+    modal = types.ModuleType("modal")
+    modal.interact = lambda: None
+    modal.App = lambda name: types.SimpleNamespace(
+        function=lambda **kwargs: lambda fn: fn,
+        local_entrypoint=lambda: lambda fn: fn,
+    )
+    class Image:
+        @classmethod
+        def from_registry(cls, *args, **kwargs):
+            return cls()
+
+        def __getattr__(self, name):
+            return lambda *args, **kwargs: self
+
+    modal.Image = Image
+    class Volume:
+        def commit(self):
+            return None
+    modal.Volume = types.SimpleNamespace(from_name=lambda *args, **kwargs: Volume())
+    saved = sys.modules.get("modal")
+    sys.modules["modal"] = modal
+    try:
+        path = Path(__file__).parents[1] / "modal_two_gpu_validation.py"
+        spec = importlib.util.spec_from_file_location("modal_two_gpu_validation_tests", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        if saved is None:
+            sys.modules.pop("modal", None)
+        else:
+            sys.modules["modal"] = saved
+
+
+runner = load_runner()
+
+
+class DeviceEvidenceTests(unittest.TestCase):
+    uuids = ["GPU-00000000-0000-0000-0000-000000000001",
+             "GPU-00000000-0000-0000-0000-000000000002"]
+
+    def devices(self):
+        return [{"name": "Tesla T4", "uuid": value, "memory_total_bytes": 16}
+                for value in self.uuids]
+
+    def test_requires_two_distinct_t4_uuids(self):
+        self.assertEqual(len(runner.validate_devices(self.devices())), 2)
+        with self.assertRaisesRegex(ValueError, "two visible"):
+            runner.validate_devices(self.devices()[:1])
+        duplicate = self.devices()
+        duplicate[1]["uuid"] = duplicate[0]["uuid"]
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            runner.validate_devices(duplicate)
+        malformed = self.devices()
+        malformed[1]["uuid"] = "GPU-placeholder"
+        with self.assertRaisesRegex(ValueError, "verifiable"):
+            runner.validate_devices(malformed)
+        wrong_gpu = self.devices()
+        wrong_gpu[1]["name"] = "A10"
+        with self.assertRaisesRegex(ValueError, "not a T4"):
+            runner.validate_devices(wrong_gpu)
+
+    def test_all_four_templates_bind_workers_to_observed_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for placement in "ABCD":
+                output = Path(directory) / f"{placement}.json"
+                config, digest = runner.render_config(
+                    Path(__file__).parents[1] / f"configs/serving-{placement.lower()}.json",
+                    output, self.devices())
+                self.assertEqual(config.placement, placement)
+                self.assertEqual(len(digest), 64)
+                for worker in config.workers:
+                    self.assertEqual(worker.gpu_uuid, self.uuids[worker.cuda_device])
+                rendered = json.loads(output.read_text())
+                self.assertEqual(rendered["hosts"]["local"]["gpu_uuids"], self.uuids)
+
+    def test_worker_pid_group_must_use_only_configured_gpu_uuid(self):
+        row = {"pid": 22, "gpu_uuid": self.uuids[0], "process_name": "python"}
+        self.assertEqual(runner._verify_worker_gpu_assignment(
+            "small-0", self.uuids[0], 11, [row], {22: 11}), [row])
+        wrong = {**row, "gpu_uuid": self.uuids[1]}
+        with self.assertRaisesRegex(RuntimeError, "configured UUID"):
+            runner._verify_worker_gpu_assignment(
+                "small-0", self.uuids[0], 11, [row, wrong], {22: 11})
+
+    def test_renderer_rejects_malformed_device_data_before_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "config.json"
+            with self.assertRaises(ValueError):
+                runner.render_config(Path(__file__).parents[1] / "configs/serving-a.json",
+                                     output, self.devices()[:1])
+            self.assertFalse(output.exists())
+
+
+class DeadlineAndEvidenceTests(unittest.TestCase):
+    def test_deadline_clamps_sleep_and_expires(self):
+        with patch.object(runner.time, "monotonic", return_value=10), \
+             patch.object(runner.time, "sleep") as sleep:
+            runner._deadline_sleep(5, 12)
+            sleep.assert_called_once_with(2)
+        with patch.object(runner.time, "monotonic", return_value=12):
+            with self.assertRaises(TimeoutError):
+                runner._deadline_sleep(1, 12)
+
+    def test_startup_failure_and_partial_case_failure_are_never_passes(self):
+        startup = {"cases": []}
+        runner._record_failure(startup, RuntimeError("worker failed"))
+        self.assertEqual(startup["status"], "incomplete")
+        self.assertEqual(startup["error"]["type"], "RuntimeError")
+        partial = {"cases": [{"name": "case one"}]}
+        runner._record_failure(partial, TimeoutError("deadline"))
+        self.assertEqual(partial["status"], "failed")
+        self.assertNotEqual(partial["status"], "completed")
+
+    def test_run_placement_captures_startup_failure_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "RUN_ROOT", Path(directory)), \
+                 patch.object(runner.modal, "interact"), \
+                 patch.object(runner, "_prepare_cache", side_effect=RuntimeError("cache missing")), \
+                 patch.object(runner, "_cleanup_owned_groups", return_value={
+                     "protocol": None, "gateway": None, "worker_process_groups": {},
+                     "elapsed_seconds": 0.0}), \
+                 patch.object(runner, "_process_groups", return_value={}), \
+                 patch.object(runner, "_gpu_processes", return_value=[]), \
+                 patch.object(runner, "_gpu_snapshot", side_effect=RuntimeError("GPU unavailable")), \
+                 patch.object(runner.result_volume, "commit"):
+                result = runner.run_placement("A", "test-sha")
+            saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(saved["error"]["message"], "cache missing")
+            self.assertEqual(saved["repository_sha"], "test-sha")
+            self.assertEqual(saved["cleanup"]["status"], "complete")
+
+    def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0):
+        from src.serving_config import load_config
+        config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
+        leaders = {row.id: 1001 + index for index, row in enumerate(config.workers)}
+        apps = [{"pid": 2001 + index, "gpu_uuid": worker.gpu_uuid, "process_name": "python"}
+                for index, worker in enumerate(config.workers)]
+        groups = {row["pid"]: leaders[worker.id]
+                  for worker, row in zip(config.workers, apps)}
+        metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
+            "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True}}
+            for worker in config.workers}, "uptime_seconds": 2}
+
+        class Response:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+
+        class Process:
+            next_pid = 3000
+            gateway_process = None
+            def __init__(self, args, **kwargs):
+                self.args = args
+                self.pid = Process.next_pid
+                Process.next_pid += 1
+                self.stdout = io.BytesIO()
+                self.returncode = None if "uvicorn" in args else protocol_exit
+                if "uvicorn" in args:
+                    Process.gateway_process = self
+                if "--output" in args:
+                    payload = {"status": protocol_status, "cases": [{"name": "partial"}],
+                               "checks": {"ok": protocol_status == "completed"},
+                               "lifecycle": {"cleanup": {"gateway_exit_status": -15}}}
+                    Path(args[args.index("--output") + 1]).write_text(json.dumps(payload))
+            def poll(self):
+                if "--output" in self.args and Process.gateway_process is not None:
+                    Process.gateway_process.returncode = -15
+                return self.returncode
+            def wait(self, timeout=None): return self.poll()
+
+        cleanup = {"protocol": {"gone": True} if protocol_exit == 0 else {"gone": True},
+                   "gateway": {"gone": True},
+                   "worker_process_groups": {worker.id: {"gone": True} for worker in config.workers},
+                   "elapsed_seconds": 0.01}
+        gpu_rows = [apps, []]
+        group_rows = [groups, {}]
+        with patch.object(runner, "RUN_ROOT", Path(directory)), \
+             patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
+             patch.object(runner.modal, "interact"), \
+             patch.object(runner, "_prepare_cache", return_value={"models": "verified"}), \
+             patch.object(runner, "_check_gateway_imports", return_value={"vllm": "0.33.0"}), \
+             patch.object(runner, "_gpu_snapshot", return_value=(
+                 runner.validate_devices([{"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+                                          {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000002"}]),
+                 {"nvidia_smi": "gpu-sample", "image": runner.IMAGE_DIGEST})), \
+             patch.object(runner, "_gateway_metrics", return_value=metrics), \
+             patch.object(runner.urllib.request, "urlopen", return_value=Response()), \
+             patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
+             patch.object(runner, "_process_groups", side_effect=group_rows), \
+             patch.object(runner, "_cleanup_owned_groups", return_value=cleanup), \
+             patch("benchmarks.workloads.build_workload", return_value={"cases": [], "model": "test"}), \
+             patch.object(runner.subprocess, "Popen", side_effect=Process), \
+             patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
+             patch.object(runner.result_volume, "commit"):
+            return runner.run_placement("A", "mock-sha")
+
+    def test_run_placement_saves_success_only_after_protocol_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(directory)
+            saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(result["status"], "completed", result.get("error"))
+            self.assertTrue(result["checks"]["two_model_integration"])
+            self.assertTrue(result["checks"]["eight_case_protocol"])
+            self.assertEqual(saved["repository_sha"], "mock-sha")
+            self.assertEqual(len(saved["worker_processes"]), 2)
+
+    def test_run_placement_protocol_failure_stays_failed_after_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(directory, protocol_status="failed", protocol_exit=1)
+            saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(result["status"], "failed", result.get("error"))
+            self.assertNotIn("eight_case_protocol", result["checks"])
+            self.assertEqual(saved["cases"], [{"name": "partial"}])
+
+    def test_cleanup_probe_errors_are_saved_as_unknown(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(runner, "RUN_ROOT", Path(directory)), \
+                 patch.object(runner.modal, "interact"), \
+                 patch.object(runner, "_prepare_cache", side_effect=RuntimeError("startup failed")), \
+                 patch.object(runner, "_cleanup_owned_groups", side_effect=RuntimeError("cleanup failed")), \
+                 patch.object(runner, "_process_groups", side_effect=OSError("ps unavailable")), \
+                 patch.object(runner, "_gpu_processes", side_effect=OSError("nvidia-smi unavailable")), \
+                 patch.object(runner, "_gpu_snapshot", side_effect=RuntimeError("GPU unavailable")), \
+                 patch.object(runner.result_volume, "commit"):
+                result = runner.run_placement("D", "test-sha")
+            saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(result["status"], "incomplete")
+            self.assertEqual(saved["cleanup"]["status"], "unknown")
+            self.assertEqual(saved["cleanup"]["cleanup_coordinator_error_type"], "RuntimeError")
+            self.assertEqual(saved["cleanup"]["process_table_error"], "OSError")
+
+    def test_checkpoint_persists_partial_evidence_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner.result_volume, "commit", create=True) as commit:
+            summary = {"status": "running", "cases": [], "cleanup": {"status": "running"}}
+            path = runner._checkpoint(directory, summary)
+            self.assertEqual(json.loads(path.read_text()), summary)
+            commit.assert_called_once()
+
+    def test_cleanup_requires_gateway_protocol_and_worker_groups_gone(self):
+        complete = {"status": "complete", "protocol": {"gone": True}, "gateway": {"gone": True},
+                    "worker_process_groups": {"small-0": {"gone": True}},
+                    "worker_pgid_members_after": {"small-0": []},
+                    "owned_compute_pids_remaining": []}
+        self.assertTrue(runner._cleanup_complete(complete))
+        for key, value in (("gateway", {"gone": False}),
+                           ("worker_process_groups", {"small-0": {"gone": False}}),
+                           ("worker_pgid_members_after", {"small-0": [123]}),
+                           ("owned_compute_pids_remaining", [123])):
+            broken = {**complete, key: value}
+            self.assertFalse(runner._cleanup_complete(broken), key)
+        self.assertFalse(runner._cleanup_complete({"status": "unknown"}))
+
+    def test_log_evidence_is_bounded(self):
+        sanitized = runner._sanitize_log(b"x" * 20000)
+        self.assertLessEqual(len(sanitized), runner.LOG_TAIL_BYTES)
+
+    def test_log_evidence_redacts_credentials_in_retained_tail(self):
+        sanitized = runner._sanitize_log(
+            b"Authorization: Bearer abcdef123456\nAPI_TOKEN=secret-value\n")
+        self.assertNotIn(b"abcdef123456", sanitized)
+        self.assertNotIn(b"secret-value", sanitized)
+
+    def test_interactive_child_inherits_a_terminal_and_receives_stdin(self):
+        master, slave = pty.openpty()
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-c", "import sys; print(sys.stdin.isatty(), flush=True); print(input())"],
+                stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            os.close(slave)
+            slave = -1
+            os.write(master, b"continue\n")
+            output, _ = process.communicate(timeout=3)
+            self.assertEqual(process.returncode, 0)
+            self.assertIn("True", output)
+            self.assertIn("continue", output)
+        finally:
+            os.close(master)
+            if slave >= 0:
+                os.close(slave)
+
+    def test_log_drainer_flushes_short_interactive_prompt_before_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            master, slave = pty.openpty()
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-u", "-c", "print('PROMPT', flush=True); input()"],
+                    stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+                os.close(slave)
+                slave = -1
+                output_path = Path(directory) / "child.log"
+                output_path.touch()
+                thread = __import__("threading").Thread(
+                    target=runner._drain_output, args=(process.stdout, output_path), daemon=True)
+                thread.start()
+                deadline = runner.time.monotonic() + 3
+                while (runner.time.monotonic() < deadline
+                       and "PROMPT" not in output_path.read_text(errors="replace")):
+                    __import__("time").sleep(0.02)
+                self.assertIn("PROMPT", output_path.read_text(errors="replace"))
+                os.write(master, b"\n")
+                self.assertEqual(process.wait(timeout=3), 0)
+                thread.join(timeout=3)
+                self.assertFalse(thread.is_alive())
+            finally:
+                os.close(master)
+                if slave >= 0:
+                    os.close(slave)
+
+    def test_owned_process_group_cleanup_escalates_and_records_gone_state(self):
+        calls = []
+        existence = iter((False, True, True, True))
+        def exists(pgid):
+            return next(existence)
+        def killpg(pgid, sig):
+            calls.append((pgid, sig))
+        process = types.SimpleNamespace(pid=1234, returncode=None, poll=lambda: None)
+        with patch.object(runner, "_process_group_gone", side_effect=exists), \
+             patch.object(runner.os, "killpg", side_effect=killpg), \
+             patch.object(runner.time, "monotonic", side_effect=[0, 1, 2, 3, 4]), \
+             patch.object(runner.time, "sleep"):
+            evidence = runner._stop_group(process)
+        self.assertTrue(evidence["gone"])
+        self.assertTrue(evidence["term_sent"])
+        self.assertEqual(calls[0], (1234, runner.signal.SIGTERM))
+
+
+
+if __name__ == "__main__":
+    unittest.main()
