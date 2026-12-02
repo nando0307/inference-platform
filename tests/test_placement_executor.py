@@ -315,9 +315,9 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                                            ("activate", "after", "rolled_back")):
             with self.subTest(action=action, boundary=boundary):
                 await self.asyncSetUp()
-                self.executor.startup_timeout_s = .02
-                self.executor.drain_timeout_s = .02
-                self.executor.shutdown_timeout_s = .02
+                self.executor.startup_timeout_s = 1
+                self.executor.drain_timeout_s = 1
+                self.executor.shutdown_timeout_s = 1
                 interrupted = False
 
                 async def interrupt(current, worker):
@@ -330,7 +330,8 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(asyncio.CancelledError):
                     await self.executor.execute(self.rec, self.runtime)
                 setattr(self.runtime, boundary, None)
-                await asyncio.sleep(.03)
+                record = next(iter(self.executor.journal.values()))
+                record.deadlines[record.intent[:3]] = asyncio.get_running_loop().time() - 1
                 result = await self.executor.execute(self.rec, self.runtime)
                 state = await self.runtime.snapshot()
                 self.assertEqual((result.status, result.placement, result.workers),
@@ -340,9 +341,29 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                                                              "large-0" if action == "start" else "large-1")),
                                  0 if boundary == "before" else 1)
 
+    async def test_retry_with_noncanonical_path_restores_recorded_origin(self):
+        self.executor.startup_timeout_s = 1
+
+        async def interrupt(action, worker):
+            if action == "start" and worker == "large-0":
+                raise asyncio.CancelledError()
+
+        self.runtime.after = interrupt
+        with self.assertRaises(asyncio.CancelledError):
+            await self.executor.execute(self.rec, self.runtime)
+        self.runtime.after = None
+        await self.runtime.update_memory("small-1", .9)
+        record = next(iter(self.executor.journal.values()))
+        record.deadlines[record.intent[:3]] = asyncio.get_running_loop().time() - 1
+        result = await self.executor.execute(self.rec, self.runtime)
+        state = await self.runtime.snapshot()
+        self.assertEqual((result.status, result.placement, result.workers),
+                         ("rolled_back", "A", frozenset(self.old)))
+        self.assertEqual((state.placement, state.workers), (result.placement, result.workers))
+
     async def test_expired_wait_and_compensation_resume_only_rollback(self):
-        self.executor.startup_timeout_s = .05
-        self.executor.shutdown_timeout_s = .02
+        self.executor.startup_timeout_s = 1
+        self.executor.shutdown_timeout_s = 1
         self.runtime.provide_readiness = False
         task = asyncio.create_task(self.executor.execute(self.rec, self.runtime))
         while not self.executor.journal or next(iter(self.executor.journal.values())).intent != ("forward", 0, "startup", "wait"):
@@ -350,14 +371,15 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         task.cancel()
         with self.assertRaises(asyncio.CancelledError):
             await task
-        await asyncio.sleep(.06)
+        record = next(iter(self.executor.journal.values()))
+        record.deadlines[record.intent[:3]] = asyncio.get_running_loop().time() - 1
         result = await self.executor.execute(self.rec, self.runtime)
         self.assertEqual((result.status, result.workers), ("rolled_back", frozenset(self.old)))
         self.assertEqual((await self.runtime.snapshot()).workers, result.workers)
 
         await self.asyncSetUp()
-        self.executor.startup_timeout_s = .02
-        self.executor.shutdown_timeout_s = .02
+        self.executor.startup_timeout_s = 1
+        self.executor.shutdown_timeout_s = 1
         interrupted = False
 
         async def after(action, worker):
@@ -372,15 +394,19 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await self.executor.execute(self.rec, self.runtime)
         self.runtime.after = None
-        await asyncio.sleep(.03)
+        record = next(iter(self.executor.journal.values()))
+        record.deadlines[("rollback", 2, "startup", 0)] = asyncio.get_running_loop().time() - 1
+        expired = record.deadlines[("rollback", 2, "startup", 0)]
         result = await self.executor.execute(self.rec, self.runtime)
         self.assertEqual((result.status, result.placement, result.workers),
                          ("rolled_back", "A", frozenset(self.old)))
         self.assertEqual((await self.runtime.snapshot()).workers, result.workers)
         self.assertEqual(self.runtime.actions.count(("start", "large-1")), 1)
+        self.assertEqual(record.deadlines[("rollback", 2, "startup", 0)], expired)
+        self.assertGreater(record.deadlines[("rollback", 2, "startup", 1)], expired)
 
     async def test_expired_recovery_read_failure_preserves_unknown_intent(self):
-        self.executor.startup_timeout_s = .02
+        self.executor.startup_timeout_s = 1
         self.executor.shutdown_timeout_s = .02
 
         async def interrupt(action, worker):
@@ -392,7 +418,8 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
             await self.executor.execute(self.rec, self.runtime)
         self.runtime.after = None
         committed = list(self.runtime.actions)
-        await asyncio.sleep(.03)
+        record = next(iter(self.executor.journal.values()))
+        record.deadlines[record.intent[:3]] = asyncio.get_running_loop().time() - 1
 
         async def blocked():
             await asyncio.Event().wait()

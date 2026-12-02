@@ -52,7 +52,8 @@ class Operation:
     direction: str = "forward"
     rollback_index: int = -1
     intent: tuple[str, int, str, str] | None = None
-    deadlines: dict[tuple[str, int, str], float] = field(default_factory=dict)
+    deadlines: dict[tuple, float] = field(default_factory=dict)
+    rollback_attempt: int = 0
     reason: str = ""
     activation_pending: bool = False
     mutated: bool | None = False
@@ -326,11 +327,15 @@ class PlacementExecutor:
                 acquired.append(lock)
             group = self.resources
             record = self.journal.get(key)
+            def phase_key(direction, index, phase):
+                return ((direction, index, phase, record.rollback_attempt) if direction == "rollback" else
+                        (direction, index, phase))
             retry_limit = None
             recovering = False
+            renew_compensation = False
             if record and record.intent:
                 direction, index, phase, _ = record.intent
-                retry_limit = record.deadlines.get((direction, index, phase))
+                retry_limit = record.deadlines.get(phase_key(direction, index, phase))
                 recovering = record.mutated is None or (retry_limit is not None and self.clock() > retry_limit)
                 if recovering:
                     retry_limit = self.clock() + min(self.ttl_s, self.shutdown_timeout_s)
@@ -347,7 +352,7 @@ class PlacementExecutor:
                 return reject(str(error))
             if recovering and record.intent:
                 direction, index, phase, action = record.intent
-                if record.deadlines.get((direction, index, phase), float("inf")) < self.clock():
+                if record.deadlines.get(phase_key(direction, index, phase), float("inf")) < self.clock():
                     if record.direction == "forward":
                         record.reason = "phase deadline exceeded"
                         record.direction = "rollback"
@@ -355,9 +360,7 @@ class PlacementExecutor:
                         self._emit("placement_timeout", key, name, phase=phase, reason=record.reason)
                         self._emit("placement_rollback", key, name, reason=record.reason)
                     else:
-                        for phase_key in tuple(record.deadlines):
-                            if phase_key[0] == "rollback" and record.deadlines[phase_key] < self.clock():
-                                del record.deadlines[phase_key]
+                        renew_compensation = True
                     if record.mutated is False and action != "wait":
                         record.mutated = None
             if record and record.result:
@@ -374,8 +377,9 @@ class PlacementExecutor:
                     return reject(str(error), state)
                 record.result = replace(record.result, last_verified=state)
                 return record.result
+            original = record.original if record else frozenset(w.id for w in self.configs[name].workers)
             try:
-                original = self._transition(recommendation, state)
+                self._transition(recommendation, state)
                 if not record:
                     if state.placement != name or state.workers != original:
                         raise ValueError("unexpected current placement or membership")
@@ -434,8 +438,7 @@ class PlacementExecutor:
                 self._safe(snapshot, snapshot.workers, reserve)
                 return snapshot
             def deadline(index, phase):
-                phase_key = (record.direction, index, phase)
-                return record.deadlines.setdefault(phase_key, self.clock() +
+                return record.deadlines.setdefault(phase_key(record.direction, index, phase), self.clock() +
                                                    (self.startup_timeout_s if phase == "startup" else
                                                     self.drain_timeout_s if phase == "drain" else self.shutdown_timeout_s))
             async def command(action, worker, snapshot, index, phase):
@@ -463,7 +466,7 @@ class PlacementExecutor:
                 phase = "startup" if action == "add" else "drain"
                 deadline(index, phase)
                 while True:
-                    if phase == "drain" and (record.direction, index, "shutdown") in record.deadlines:
+                    if phase == "drain" and phase_key(record.direction, index, "shutdown") in record.deadlines:
                         phase = "shutdown"
                     snapshot = await observe(deadline(index, phase))
                     before = frozenset(step.available_before if record.direction == "forward" else step.available_after)
@@ -473,7 +476,7 @@ class PlacementExecutor:
                     ev = snapshot.evidence[worker]
                     if action == "add":
                         if worker in snapshot.workers and ev.state == "running" and ev.ready and ev.routing:
-                            if (record.direction, index, "startup") in record.deadlines and self.clock() > deadline(index, "startup"):
+                            if phase_key(record.direction, index, "startup") in record.deadlines and self.clock() > deadline(index, "startup"):
                                 raise TimeoutError("startup deadline exceeded")
                             return
                         if ev.state == "stopped":
@@ -487,7 +490,7 @@ class PlacementExecutor:
                             await self._bounded(asyncio.sleep(.01), limit)
                     else:
                         if worker not in snapshot.workers and ev.state == "stopped":
-                            if (record.direction, index, "shutdown") in record.deadlines and self.clock() > deadline(index, "shutdown"):
+                            if phase_key(record.direction, index, "shutdown") in record.deadlines and self.clock() > deadline(index, "shutdown"):
                                 raise TimeoutError("shutdown deadline exceeded")
                             return
                         if ev.routing:
@@ -497,8 +500,8 @@ class PlacementExecutor:
                             record.intent = (record.direction, index, "drain", "wait")
                             await self._bounded(asyncio.sleep(.01), limit)
                         else:
-                            if ((record.direction, index, "drain") in record.deadlines
-                                    and (record.direction, index, "shutdown") not in record.deadlines
+                            if (phase_key(record.direction, index, "drain") in record.deadlines
+                                    and phase_key(record.direction, index, "shutdown") not in record.deadlines
                                     and self.clock() > deadline(index, "drain")):
                                 raise TimeoutError("drain deadline exceeded")
                             self._safe(snapshot, snapshot.workers - {worker}, reserve)
@@ -579,7 +582,7 @@ class PlacementExecutor:
                                steps[index].worker if index < len(steps) else None,
                                phase=record.intent[2] if record.intent else "observation", reason=str(error))
                 recovered = None
-                if record.intent and record.intent[3] != "wait":
+                if record.intent and (record.intent[3] != "wait" or renew_compensation):
                     try:
                         recovered = await observe()
                     except (ValueError, TimeoutError):
@@ -603,6 +606,8 @@ class PlacementExecutor:
                     record.rollback_index = min(record.index, len(steps) - 1)
                     record.intent = None
                     self._emit("placement_rollback", key, name, reason=record.reason)
+                if renew_compensation:
+                    record.rollback_attempt += 1
                 failed = []
                 try:
                     for index in range(record.rollback_index, -1, -1):
