@@ -198,11 +198,15 @@ class MultiWorkerManager:
                 "active_lease_ids": sorted(lease.generation for lease in w.active),
                 "queued": len(w.queue),
                 "queue_capacity": self.config.queue_capacity_per_worker, "error": w.last_error,
-                "startup_error": w.startup_error,
                 "startup_ms": getattr(w.engine, "metadata", {}).get("startup_ms"),
-                "startup_log": w.engine.startup_log() if hasattr(w.engine, "startup_log") else "",
             } for w in self.workers.values()},
         }
+
+    def startup_diagnostics(self):
+        return {worker_id: {
+            "startup_error": worker.startup_error,
+            "startup_log": worker.engine.startup_log() if hasattr(worker.engine, "startup_log") else "",
+        } for worker_id, worker in self.workers.items()}
 
     def readiness(self):
         return {"ready": self.snapshot()["ready"]}

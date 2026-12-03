@@ -78,7 +78,7 @@ def _lifecycle(before_metrics, expected_workers, shutdown):
 
 def _runner_action(control_fd, action):
     with socket.socket(fileno=os.dup(control_fd)) as channel:
-        channel.settimeout(30)
+        channel.settimeout(50)
         channel.sendall(json.dumps({"action": action}).encode() + b"\n")
         response = bytearray()
         while b"\n" not in response and len(response) <= 4096:

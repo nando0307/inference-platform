@@ -743,6 +743,15 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
         async def metrics():
             return app.state.manager.metrics()
 
+        if (os.environ.get("INFERENCE_WORKER_STARTUP_LOGS")
+                and os.environ.get(AUTH_TOKEN_ENV, "").strip()):
+            @app.get("/validation/startup-diagnostics")
+            async def startup_diagnostics():
+                result = app.state.manager.metrics()
+                for worker_id, diagnostics in app.state.manager.startup_diagnostics().items():
+                    result["workers"][worker_id].update(diagnostics)
+                return result
+
     @app.post("/v1/chat/completions")
     async def completion(request: Request):
         lease = None

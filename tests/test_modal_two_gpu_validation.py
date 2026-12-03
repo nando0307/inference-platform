@@ -6,6 +6,7 @@ import io
 import json
 import os
 import pty
+import socket
 import subprocess
 import sys
 import tempfile
@@ -347,18 +348,39 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner._deadline_sleep(1, 12)
 
-    def test_runner_gateway_action_uses_observed_owned_process_exit(self):
-        gateway = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                   start_new_session=True)
+    def test_runner_gateway_action_observes_slow_owned_process_exit(self):
+        code = ("import signal,time,sys; "
+                "signal.signal(signal.SIGTERM, lambda *_: (time.sleep(10.2), sys.exit(0))); "
+                "print('READY', flush=True); time.sleep(30)")
+        gateway = subprocess.Popen([sys.executable, "-c", code], start_new_session=True,
+                                   stdout=subprocess.PIPE, text=True)
+        self.assertEqual(gateway.stdout.readline().strip(), "READY")
+        started = time.monotonic()
         try:
             result = runner._handle_protocol_action(
                 {"action": "stop_gateway"}, "worker", {}, gateway,
-                time.monotonic() + 5)
+                time.monotonic() + 70)
             self.assertEqual(result["exit_status"], gateway.returncode)
-            self.assertEqual(result["exit_status"], -runner.signal.SIGTERM)
+            self.assertEqual(result["exit_status"], 0)
+            self.assertGreaterEqual(time.monotonic() - started, 10)
         finally:
             if gateway.poll() is None:
                 runner._stop_group(gateway)
+
+    def test_protocol_eof_waits_for_acknowledged_child_and_rejects_early_eof(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.35); raise SystemExit(0)"])
+        started = time.monotonic()
+        try:
+            self.assertEqual(runner._wait_protocol_after_control_eof(
+                child, started + 60, gateway_stop_acknowledged=True), 0)
+            self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        with self.assertRaisesRegex(RuntimeError, "closed unexpectedly"):
+            runner._wait_protocol_after_control_eof(
+                child, time.monotonic() + 1, gateway_stop_acknowledged=False)
 
     def test_runner_control_rejects_foreign_worker_and_arbitrary_requests(self):
         foreign = {"pid": 123, "pgid": 123, "start_ticks": 1,
@@ -577,6 +599,10 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 self.stdout = io.BytesIO()
                 self.poll_count = 0
                 self.returncode = None if "uvicorn" in args else protocol_exit
+                self.control_holder = None
+                if "--runner-control-fd" in args:
+                    self.control_holder = socket.socket(
+                        fileno=os.dup(int(args[args.index("--runner-control-fd") + 1])))
                 if "uvicorn" in args:
                     Process.gateway_process = self
                     for index, worker in enumerate(config.workers):
@@ -601,6 +627,9 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 self.poll_count += 1
                 if "--output" in self.args and self.poll_count == 1:
                     return None
+                if self.control_holder is not None:
+                    self.control_holder.close()
+                    self.control_holder = None
                 if "--output" in self.args and Process.gateway_process is not None:
                     Process.gateway_process.returncode = -15
                 return self.returncode

@@ -554,7 +554,10 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(manager.shutdown)
         manager.workers["small-0"].engine.startup_log = lambda: "worker startup diagnostic"
         metrics = manager.metrics()
-        self.assertEqual(metrics["workers"]["small-0"]["startup_log"], "worker startup diagnostic")
+        self.assertNotIn("startup_log", metrics["workers"]["small-0"])
+        self.assertNotIn("startup_error", metrics["workers"]["small-0"])
+        self.assertEqual(manager.startup_diagnostics()["small-0"]["startup_log"],
+                         "worker startup diagnostic")
         self.assertEqual(len(metrics["physical_gpus"]), 2)
         self.assertTrue(all(row["utilization_percent"] is None for row in metrics["physical_gpus"]))
         gpu0 = [row for row in metrics["physical_gpus"] if row["physical_gpu_uuid"].endswith("0001")]

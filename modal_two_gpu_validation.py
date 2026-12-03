@@ -33,6 +33,7 @@ APP_BUDGET_SECONDS = 900
 PROVIDER_TIMEOUT_SECONDS = 958
 STARTUP_LIMIT_SECONDS = 360
 FINAL_SUMMARY_RESERVE_SECONDS = 5
+CLEANUP_RESERVE_SECONDS = 58
 LOG_TAIL_BYTES = 16_384
 UUID_RE = re.compile(r"^GPU-[0-9a-fA-F-]{36}$")
 RESULT_VOLUME = "inference-two-gpu-validation-evidence"
@@ -403,6 +404,18 @@ def _signal_verified_worker(worker, sig):
     os.killpg(pgid, sig)
 
 
+def _wait_protocol_after_control_eof(protocol, deadline, *, gateway_stop_acknowledged):
+    if not gateway_stop_acknowledged:
+        raise RuntimeError("Protocol runner-control channel closed unexpectedly.")
+    remaining = deadline - time.monotonic() - CLEANUP_RESERVE_SECONDS
+    if remaining <= 0:
+        raise TimeoutError("Application deadline expired while protocol exited.")
+    try:
+        return protocol.wait(timeout=min(30, remaining))
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("Protocol did not finish after confirmed gateway shutdown.") from error
+
+
 def _handle_protocol_action(request, failure_worker, worker_processes, gateway, deadline):
     if not isinstance(request, dict) or set(request) != {"action"}:
         raise ValueError("Malformed protocol control request.")
@@ -412,9 +425,11 @@ def _handle_protocol_action(request, failure_worker, worker_processes, gateway, 
     if request["action"] == "stop_gateway":
         if gateway is None:
             raise RuntimeError("No runner-owned gateway is available.")
+        remaining = deadline - time.monotonic() - CLEANUP_RESERVE_SECONDS
+        if remaining <= 0:
+            raise TimeoutError("Application deadline expired during gateway shutdown.")
         gateway.send_signal(signal.SIGTERM)
-        return {"ok": True, "exit_status": gateway.wait(
-            timeout=max(0.1, min(10, deadline - time.monotonic())))}
+        return {"ok": True, "exit_status": gateway.wait(timeout=min(35, remaining))}
     raise ValueError("Unknown protocol control action.")
 
 
@@ -628,9 +643,9 @@ def _worker_process_evidence(worker_id, pgid, expected_uuid, process_rows, gpu_p
              "gpu_compute_process": row["pid"] in gpu_by_pid} for row in sorted(members, key=lambda item: item["pid"])]
 
 
-def _gateway_metrics(token, timeout=5):
+def _gateway_metrics(token, timeout=5, path="/metrics"):
     request = urllib.request.Request(
-        "http://127.0.0.1:8000/metrics", headers={"Authorization": f"Bearer {token}"})
+        f"http://127.0.0.1:8000{path}", headers={"Authorization": f"Bearer {token}"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
 
@@ -796,7 +811,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             try:
                 _ensure_before_deadline(deadline)
                 candidate_metrics = _gateway_metrics(
-                    token, timeout=max(0.1, min(5, deadline - time.monotonic())))
+                    token, timeout=max(0.1, min(5, deadline - time.monotonic())),
+                    path="/validation/startup-diagnostics")
                 summary["startup_metrics"] = candidate_metrics
                 states = candidate_metrics.get("workers", {})
                 failed_workers = [worker_id for worker_id, state in states.items()
@@ -936,6 +952,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         protocol_control_parent.settimeout(5)
         control_buffer = bytearray()
         control_eof = False
+        gateway_stop_acknowledged = False
         protocol_log_thread = threading.Thread(target=_drain_output,
                                                args=(protocol.stdout, protocol_log),
                                                kwargs={"echo": True}, daemon=True)
@@ -948,6 +965,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                 chunk = protocol_control_parent.recv(4097)
                 if not chunk:
                     control_eof = True
+                    if control_buffer:
+                        raise RuntimeError("Protocol runner-control request was truncated.")
+                    _wait_protocol_after_control_eof(
+                        protocol, deadline, gateway_stop_acknowledged=gateway_stop_acknowledged)
+                    break
                 else:
                     control_buffer.extend(chunk)
                     if len(control_buffer) > 4096:
@@ -956,9 +978,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                         raw_action, _, remainder = control_buffer.partition(b"\n")
                         control_buffer[:] = remainder
                         try:
+                            request = json.loads(raw_action)
                             response = _handle_protocol_action(
-                                json.loads(raw_action), failure_worker,
-                                summary["worker_processes"], gateway, deadline)
+                                request, failure_worker, summary["worker_processes"], gateway, deadline)
+                            gateway_stop_acknowledged |= (request.get("action") == "stop_gateway"
+                                                          and response.get("ok") is True)
                         except Exception as action_error:
                             response = {"ok": False, "error": type(action_error).__name__}
                         protocol_control_parent.sendall(json.dumps(response).encode() + b"\n")
@@ -1022,10 +1046,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         if gateway is not None and locals().get("token"):
             try:
                 summary["startup_metrics"] = _gateway_metrics(
-                    token, timeout=max(0.1, min(5, deadline - time.monotonic())))
+                    token, timeout=max(0.1, min(5, deadline - time.monotonic())),
+                    path="/validation/startup-diagnostics")
             except (OSError, ValueError, urllib.error.URLError):
                 pass
-        cleanup_deadline = time.monotonic() + 58
+        cleanup_deadline = time.monotonic() + CLEANUP_RESERVE_SECONDS
         try:
             _checkpoint(run_dir, summary, min(cleanup_deadline, time.monotonic() + 2))
         except Exception as checkpoint_error:
@@ -1034,7 +1059,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         for control_socket in (protocol_control_child, protocol_control_parent):
             if control_socket is not None:
                 control_socket.close()
-        cleanup_deadline = cleanup_deadline or time.monotonic() + 58
+        cleanup_deadline = cleanup_deadline or time.monotonic() + CLEANUP_RESERVE_SECONDS
         summary["cleanup"]["status"] = "running"
         try:
             coordinated = _cleanup_owned_groups(
