@@ -45,7 +45,7 @@ result_volume = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)
 
 SOURCE_EXCLUDES = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
                    ".ruff_cache", "build", "build-env", "dist", "target", "node_modules",
-                   ".ua", "benchmark-results", "models"}
+                   ".ua", "benchmark-results", "models", "two-gpu-validation-results"}
 
 
 def _ignore_source_path(path, root=ROOT):

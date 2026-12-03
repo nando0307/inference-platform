@@ -256,7 +256,12 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             (root / ".git/metadata").write_bytes(b"excluded")
             (root / ".venv").mkdir()
             (root / ".venv/cache").write_bytes(b"excluded")
+            evidence = root / "two-gpu-validation-results/run/summary-v1.json"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_bytes(b"private runtime metadata")
             first = runner.source_bundle_hash(root)
+            evidence.write_bytes(b"changed private runtime metadata")
+            self.assertEqual(first, runner.source_bundle_hash(root))
             self.assertEqual(first, "1624ce3bca1ad77ac154f4792bd482128c058fe1e37db3e5f116e2a6858e8781")
             copied = root.parent / "image-source"
             expected_files = {
@@ -279,6 +284,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertNotEqual(second, third)
             self.assertTrue(runner._ignore_source_path(root / ".git/metadata", root))
             self.assertTrue(runner._ignore_source_path(root / ".venv/cache", root))
+            self.assertTrue(runner._ignore_source_path(evidence, root))
 
     def test_traffic_activity_uses_public_aggregate_request_counters(self):
         before = {"workers": {"small-0": {"in_flight": 0}},

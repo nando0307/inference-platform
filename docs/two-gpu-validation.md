@@ -56,11 +56,11 @@ modal app stop --yes inference-two-gpu-validation
 
 This stops the named app and its running containers. Confirm the app name/identity matches the intended run before issuing it; do not use it to stop another invocation. The runner normally stops and verifies its own ephemeral App, so use this only when that cleanup path fails.
 
-See the official Modal [GPU](https://modal.com/docs/guide/gpu), [timeout](https://modal.com/docs/guide/timeouts), [Volumes](https://modal.com/docs/guide/volumes), [pricing](https://modal.com/pricing), [budget](https://modal.com/docs/guide/budgets), and [app CLI](https://modal.com/docs/reference/cli/app) references; verify them again before approval. Hardware validation remains pending until reviewed real-run evidence is produced.
+See the official Modal [GPU](https://modal.com/docs/guide/gpu), [timeout](https://modal.com/docs/guide/timeouts), [Volumes](https://modal.com/docs/guide/volumes), [pricing](https://modal.com/pricing), [budget](https://modal.com/docs/guide/budgets), and [app CLI](https://modal.com/docs/reference/cli/app) references; verify them again before approval. Reviewed hardware evidence and its commit limits are recorded in [the run record](two-gpu-validation-results.md).
 
 ## Local verification before spending
 
-Run the CPU suite and lint before a paid retry. The new runtime verifier is covered by fake CUDA driver boundary tests, missing/stale/wrong-device/foreign-process rejection, the exact provider PID 1 regression, readiness, and failure checkpoint tests. A local Linux subprocess check verifies real `/proc` start identities. A CPU-only check against the cached pinned vLLM image exercises its actual post-device-init extension hook with a fake CUDA driver. These checks validate the integration shape; they do not establish actual GPU isolation or a successful A-D serving protocol. Hardware status stays pending until the operator supplies accepted evidence.
+Run the CPU suite and lint before a paid retry. The new runtime verifier is covered by fake CUDA driver boundary tests, missing/stale/wrong-device/foreign-process rejection, the exact provider PID 1 regression, readiness, and failure checkpoint tests. A local Linux subprocess check verifies real `/proc` start identities. A CPU-only check against the cached pinned vLLM image exercises its actual post-device-init extension hook with a fake CUDA driver. These checks validate the integration shape; they do not establish actual GPU isolation or a successful A-D serving protocol. The current hardware status reflects the separately reviewed operator evidence in the run record.
 
 The terminal prints the preflight, worker startup, and runtime ownership stages. A permanently unavailable worker fails immediately with its latest redacted metrics checkpointed before cleanup, rather than consuming the entire readiness wait.
 
@@ -74,7 +74,9 @@ The summary records missing observations as unknown or absent; it does not infer
 
 | Layout | Placement | Hardware status |
 |---|---|---|
-| A | small-0 on GPU 0; large-1 on GPU 1 | Pending |
-| D | small-0 and large-0 on GPU 0; GPU 1 observed idle | Pending |
-| B | small-0 and large-0 on GPU 0; small-1 on GPU 1 | Pending |
-| C | small-0 and large-0 on GPU 0; large-1 on GPU 1 | Pending |
+| A | small-0 on GPU 0; large-1 on GPU 1 | Passed* |
+| D | small-0 and large-0 on GPU 0; GPU 1 observed idle | Passed |
+| B | small-0 and large-0 on GPU 0; small-1 on GPU 1 | Passed |
+| C | small-0 and large-0 on GPU 0; large-1 on GPU 1 | Passed |
+
+* A was tested on `bca3a2573e3881e55341368df5fa53de9a12d4ec`; B, C, and D were tested on `0f8787d161ea643f865d95bfdc4184ffb1ab4d60`. See the run record for the limitation that A predates the shared-GPU initialization fix.
