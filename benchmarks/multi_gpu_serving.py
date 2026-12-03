@@ -109,13 +109,11 @@ async def _shutdown_evidence(config, *, runner_control_fd=None):
     stopped = {}
     async with httpx.AsyncClient(timeout=5, trust_env=False) as probe:
         for worker in config.workers:
-            token = os.environ.get(worker.service_token_env)
-            worker_headers = {"authorization": f"Bearer {token}"} if token else {}
             deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
             stopped[worker.id] = False
             while perf_counter() < deadline:
                 try:
-                    await probe.get(worker.endpoint.rstrip("/") + "/health", headers=worker_headers)
+                    await probe.get(worker.endpoint.rstrip("/") + "/health")
                 except httpx.HTTPError:
                     stopped[worker.id] = True
                     break

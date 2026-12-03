@@ -7,7 +7,6 @@ import os
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from itertools import count
 from time import perf_counter, time
 from uuid import uuid4
 
@@ -77,15 +76,11 @@ def _observe(future):
         future.exception()
 
 
-_lease_generations = count(1)
-
-
 @dataclass(eq=False)
 class Lease:
     request_id: str
     request: RoutingRequest
     ready: asyncio.Future
-    generation: int = field(default_factory=lambda: next(_lease_generations))
     worker_generation: int | None = None
     prepared: dict | None = None
     task: asyncio.Task | None = None

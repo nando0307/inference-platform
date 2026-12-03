@@ -777,6 +777,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python",
                      "INFERENCE_WORKER_STARTUP_LOGS": "1",
+                     "INFERENCE_VALIDATION_FAIL_FAST_STARTUP": "1",
                      "INFERENCE_GPU_EVIDENCE_ROOT": str(run_dir / "gpu-runtime"),
                      "INFERENCE_GPU_EVIDENCE_NONCE": uuid.uuid4().hex,
                      **{worker.service_token_env: secrets.token_urlsafe(32)
@@ -913,7 +914,10 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         }
         _checkpoint(run_dir, summary, deadline)
         _ensure_before_deadline(deadline)
-        integration_env = {**child_env, "RUN_MULTI_GPU_TESTS": "1",
+        worker_token_names = {worker.service_token_env for worker in config.workers}
+        validation_child_env = {name: value for name, value in child_env.items()
+                                if name not in worker_token_names}
+        integration_env = {**validation_child_env, "RUN_MULTI_GPU_TESTS": "1",
                            "MULTI_GPU_INTEGRATION_URL": "http://127.0.0.1:8000"}
         integration = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests",
@@ -944,7 +948,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
              "--failure-worker", failure_worker,
              "--runner-control-fd", str(protocol_control_child.fileno()),
              "--output", str(protocol_path)],
-            cwd=PROJECT_ROOT, env=child_env, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            cwd=PROJECT_ROOT, env=validation_child_env, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True, pass_fds=(protocol_control_child.fileno(),),
         )
         protocol_control_child.close()

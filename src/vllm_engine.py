@@ -61,7 +61,8 @@ def stop_process_group(process, *, terminate_seconds=10, kill_seconds=5):
 class VLLMEngine:
     """The router owns admission; this object owns one private engine process group."""
 
-    def __init__(self, *, port=8001, startup_timeout=360, worker=None):
+    def __init__(self, *, port=8001, startup_timeout=360, worker=None,
+                 credential_env_names=()):
         if worker is None:
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError("Engine port must be in 1..65535.")
@@ -79,6 +80,7 @@ class VLLMEngine:
         if not 0 < self.startup_timeout <= 360:
             raise ValueError("Startup timeout must be in (0, 360].")
         self.worker = worker
+        self.credential_env_names = frozenset(credential_env_names)
         self.model = None
         self.process = None
         self.on_spawn = None
@@ -176,8 +178,12 @@ class VLLMEngine:
                 "--enable-request-id-headers",
             ]
             token = None
-            child_env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-                         "TOKENIZERS_PARALLELISM": "false", "VLLM_NO_USAGE_STATS": "1"}
+            child_env = os.environ.copy()
+            if self.worker is not None:
+                for name in self.credential_env_names | {"INFERENCE_API_TOKEN"}:
+                    child_env.pop(name, None)
+            child_env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                              "TOKENIZERS_PARALLELISM": "false", "VLLM_NO_USAGE_STATS": "1"})
             if self.worker is not None:
                 token = os.environ.get(self.worker.service_token_env)
                 if not token:
@@ -246,7 +252,8 @@ class VLLMEngine:
                         startup_ms=self.metadata["startup_ms"])
         except BaseException as error:
             self._event("load_failed", model=model_id, exception_type=type(error).__name__)
-            await asyncio.shield(self.stop())
+            if os.environ.get("INFERENCE_VALIDATION_FAIL_FAST_STARTUP") != "1":
+                await asyncio.shield(self.stop())
             raise
 
     async def stop(self):

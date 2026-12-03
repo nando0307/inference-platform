@@ -67,6 +67,42 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
     def config(self, placement):
         return load_config(ROOT / f"configs/serving-{placement.lower()}.json")
 
+    def test_local_engines_know_every_configured_worker_credential_name(self):
+        config = self.config("A")
+        manager = MultiWorkerManager(config)
+        expected = {row.service_token_env for row in config.workers}
+        self.assertTrue(all(engine.credential_env_names == expected
+                            for engine in (worker.engine for worker in manager.workers.values())))
+
+    async def test_validation_startup_cancels_blocked_sibling_after_permanent_failure(self):
+        canceled = asyncio.Event()
+
+        class StartupEngine(FakeEngine):
+            async def start(self, model):
+                if self.definition.id == "small-0":
+                    raise RuntimeError("permanent startup failure")
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    canceled.set()
+
+        engines = {}
+        def factory(definition):
+            engines[definition.id] = StartupEngine(definition)
+            return engines[definition.id]
+        manager = MultiWorkerManager(self.config("A"), engine_factory=factory)
+        self.addAsyncCleanup(manager.shutdown)
+        with patch.dict(os.environ, {"INFERENCE_VALIDATION_FAIL_FAST_STARTUP": "1"}):
+            started = asyncio.get_running_loop().time()
+            self.assertFalse(await asyncio.wait_for(manager.start(), 1))
+        self.assertLess(asyncio.get_running_loop().time() - started, 1)
+        self.assertTrue(canceled.is_set())
+        self.assertEqual(manager.workers["small-0"].state, "unavailable")
+        self.assertIn("permanent startup failure",
+                      manager.startup_diagnostics()["small-0"]["startup_error"])
+        self.assertEqual(manager.workers["large-1"].last_error, "startup_cancelled")
+        self.assertEqual(engines["small-0"].stops, 0)
+
     async def test_partial_startup_serves_only_ready_exact_model(self):
         engines = {}
         def factory(definition):
@@ -91,25 +127,19 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("private", str(caught.exception).lower())
         await manager.release(lease, True)
 
-    async def test_consecutive_requests_keep_unique_traffic_ids_and_worker_fence(self):
+    async def test_consecutive_requests_preserve_worker_generation_fence(self):
         manager = MultiWorkerManager(self.config("A"), engine_factory=FakeEngine)
         self.addAsyncCleanup(manager.shutdown)
         await manager.start()
         first = manager.submit(request(LOW_MODEL), "request-a")
         await first.ready
-        before = manager.snapshot()["workers"]["small-0"]["active_lease_ids"]
         worker_generation = first.worker_generation
         await manager.release(first, True)
 
         second = manager.submit(request(LOW_MODEL), "request-b")
         await second.ready
-        after = manager.snapshot()["workers"]["small-0"]["active_lease_ids"]
         self.assertEqual(first.worker_generation, second.worker_generation)
         self.assertEqual(worker_generation, second.worker.generation)
-        self.assertNotEqual(first.generation, second.generation)
-        self.assertEqual(before, [first.generation])
-        self.assertEqual(after, [second.generation])
-        self.assertFalse(set(before) & set(after))
         await manager.release(second, True)
 
     async def test_least_inflight_replica_routing_is_model_exact_and_stable(self):
@@ -564,8 +594,7 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(gpu0), 1)
         self.assertIn(LOW_MODEL, metrics["models"])
         self.assertNotIn("request_id", str(metrics))
-        self.assertTrue(all("active_lease_ids" not in row and "process" not in row
-                            for row in metrics["workers"].values()))
+        self.assertTrue(all("process" not in row for row in metrics["workers"].values()))
 
 
     async def test_bounded_vllm_poll_keeps_unknown_and_stale_values_null(self):

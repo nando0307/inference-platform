@@ -354,9 +354,9 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 "print('READY', flush=True); time.sleep(30)")
         gateway = subprocess.Popen([sys.executable, "-c", code], start_new_session=True,
                                    stdout=subprocess.PIPE, text=True)
-        self.assertEqual(gateway.stdout.readline().strip(), "READY")
         started = time.monotonic()
         try:
+            self.assertEqual(gateway.stdout.readline().strip(), "READY")
             result = runner._handle_protocol_action(
                 {"action": "stop_gateway"}, "worker", {}, gateway,
                 time.monotonic() + 70)
@@ -366,6 +366,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         finally:
             if gateway.poll() is None:
                 runner._stop_group(gateway)
+            gateway.stdout.close()
 
     def test_protocol_eof_waits_for_acknowledged_child_and_rejects_early_eof(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(.35); raise SystemExit(0)"])
@@ -592,6 +593,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         class Process:
             next_pid = 3000
             gateway_process = None
+            protocol_environment = None
+            gateway_environment = None
             def __init__(self, args, **kwargs):
                 self.args = args
                 self.pid = Process.next_pid
@@ -605,6 +608,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                         fileno=os.dup(int(args[args.index("--runner-control-fd") + 1])))
                 if "uvicorn" in args:
                     Process.gateway_process = self
+                    Process.gateway_environment = kwargs["env"]
                     for index, worker in enumerate(config.workers):
                         env = kwargs["env"]
                         evidence_dir = Path(env["INFERENCE_GPU_EVIDENCE_ROOT"]) / worker.id
@@ -619,6 +623,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                                   "gpu_uuid": worker.gpu_uuid}
                         (evidence_dir / f"{apps[index]['pid']}.json").write_text(json.dumps(record))
                 if "--output" in args:
+                    Process.protocol_environment = kwargs["env"]
                     payload = {"status": protocol_status, "cases": [{"name": "partial"}],
                                "checks": {"ok": protocol_status == "completed"},
                                "lifecycle": {"cleanup": {"gateway_exit_status": -15}}}
@@ -646,6 +651,10 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             provider_apps = [{**apps[0], "gpu_uuid": apps[1]["gpu_uuid"]}, apps[1]]
         gpu_rows = [provider_apps, []]
         group_rows = [{}, {}]
+        integration_environment = {}
+        def run_integration(*args, **kwargs):
+            integration_environment.update(kwargs["env"])
+            return subprocess.CompletedProcess(args[0], 0, "", "")
         with patch.object(runner, "RUN_ROOT", Path(directory)), \
              patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
              patch.object(runner.modal, "interact"), \
@@ -677,11 +686,18 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                  self._checked_cleanup_checkpoint(directory, cleanup, startup_unavailable)), \
              patch("benchmarks.workloads.build_workload", return_value={"cases": [], "model": "test"}), \
              patch.object(runner.subprocess, "Popen", side_effect=Process), \
-             patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             patch.object(runner.subprocess, "run", side_effect=run_integration), \
              patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
              patch.object(runner.result_volume, "commit") as commit:
             commit.aio = AsyncMock()
-            return runner.run_placement("A", "mock-sha", "mock-source-sha")
+            result = runner.run_placement("A", "mock-sha", "mock-source-sha")
+        worker_token_names = {row.service_token_env for row in config.workers}
+        if Process.protocol_environment is not None:
+            gateway_token = Process.gateway_environment["INFERENCE_API_TOKEN"]
+            for environment in (integration_environment, Process.protocol_environment):
+                self.assertEqual(environment["INFERENCE_API_TOKEN"], gateway_token)
+                self.assertFalse(worker_token_names & environment.keys())
+        return result
 
     def _checked_cleanup_checkpoint(self, directory, cleanup, startup_unavailable):
         if startup_unavailable:

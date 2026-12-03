@@ -15,7 +15,8 @@ async def serve(config_path, worker_id):
     worker = next((row for row in config.workers if row.id == worker_id), None)
     if worker is None:
         raise ValueError("Worker ID is not present in the selected configuration.")
-    engine = VLLMEngine(worker=worker)
+    engine = VLLMEngine(worker=worker,
+                         credential_env_names=tuple(row.service_token_env for row in config.workers))
     stopped = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGINT, signal.SIGTERM):
