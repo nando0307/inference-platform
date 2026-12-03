@@ -90,6 +90,7 @@ image = (
     .env({"PYTHONPATH": "/root/inference-platform"})
     .add_local_dir(ROOT, "/root/inference-platform", copy=True,
                    ignore=lambda path: _ignore_source_path(path, ROOT))
+    .add_local_python_source("modal_hf_cache")
 )
 
 
