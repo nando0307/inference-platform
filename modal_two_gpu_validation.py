@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -660,7 +661,9 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         token = uuid.uuid4().hex
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python",
-                     "INFERENCE_WORKER_STARTUP_LOGS": "1"}
+                     "INFERENCE_WORKER_STARTUP_LOGS": "1",
+                     **{worker.service_token_env: secrets.token_urlsafe(32)
+                        for worker in config.workers}}
         gateway_log = run_dir / "gateway.log"
         _ensure_before_deadline(deadline)
         summary["worker_ownership_complete"] = False

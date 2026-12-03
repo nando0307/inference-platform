@@ -385,6 +385,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)
         gateway.wait()
+        gateway_environment = {}
         self.addCleanup(lambda: runner._stop_process_group_id(engine.pid))
         devices = runner.validate_devices([
             {"name": "Tesla T4", "uuid": "GPU-00000000-0000-0000-0000-000000000001"},
@@ -429,13 +430,21 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "_process_groups", side_effect=lambda timeout=10: (
                  {engine.pid: engine.pid} if engine.poll() is None else {})), \
              patch.object(runner, "_gpu_processes", return_value=[]), \
-             patch.object(runner.subprocess, "Popen", return_value=gateway), \
+             patch.object(runner.subprocess, "Popen", side_effect=lambda *args, **kwargs: (
+                 gateway_environment.update(kwargs["env"]) or gateway)), \
              patch.object(runner.result_volume, "commit") as commit:
             commit.aio = AsyncMock()
             result = runner.run_placement("A", "test-sha")
+            summary_text = (Path(directory) / result["run_id"] / "summary-v1.json").read_text()
         self.assertIsNotNone(engine.poll(), {"workers": result["worker_processes"],
                                            "cleanup": result["cleanup"]})
         self.assertEqual(result["worker_processes"][worker.id]["pgid"], engine.pid)
+        configured_workers = config.workers
+        credentials = [gateway_environment[row.service_token_env] for row in configured_workers]
+        self.assertTrue(all(credentials))
+        self.assertEqual(len(set(credentials)), len(configured_workers))
+        for credential in credentials:
+            self.assertNotIn(credential, summary_text)
         self.assertTrue(result["cleanup"]["worker_process_groups"][worker.id]["gone"])
         self.assertFalse(result["cleanup"]["worker_ownership_complete"])
         self.assertNotEqual(result["cleanup"]["status"], "complete")
