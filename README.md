@@ -36,6 +36,7 @@ Run the CPU test suite with:
 - [Adaptive placement](docs/adaptive-placement.md): placement planning and its constraints.
 - [Workload generator](docs/workload-generator.md): reproducible workload generation.
 - [Modal T4 lab operator guide](docs/modal-t4-lab.md): pinned one-T4 validation workflow.
+- [Two-GPU Modal validation](docs/two-gpu-validation.md): prepare and review a bounded A-D two-T4 validation run.
 - [Results summary](logs/results-summary.md): scoped experiment results and caveats.
 - [Learning log](logs/practice.md) and [roadmap](plan.md): detailed history and remaining learning work.
 
@@ -43,7 +44,7 @@ For locally managed workers, the gateway keeps native admission in `MultiWorkerM
 
 ## Optional GPU and multi-worker experiments
 
-GPU, Modal, and multi-GPU commands can consume paid resources. Do not run them without explicit approval for the specific workload, hardware, and expected cost; check current provider pricing and budget first. The repo's CPU tests do not validate GPU memory, hardware performance, or co-resident placement. The static multi-GPU configurations contain placeholder device UUIDs and require operator review and real device UUIDs before use. Their memory-utilization settings are not physical memory partitions; placement, recovery, and failover are limited and operator-controlled. Follow the [operator guide](docs/modal-t4-lab.md) and [routing guide](docs/request-routing.md), not historical measurements in isolation.
+GPU, Modal, and multi-GPU commands can consume paid resources. Do not run them without explicit approval for the specific workload, hardware, and expected cost; check current provider pricing and budget first. The repo's CPU tests do not validate GPU memory, hardware performance, or co-resident placement. Checked-in static multi-GPU configurations contain placeholder device UUIDs; the [two-GPU validation runner](docs/two-gpu-validation.md) renders a run-specific config only after observing two distinct T4 UUIDs. Memory-utilization settings are not physical memory partitions; placement, recovery, and failover are limited and operator-controlled. Follow the [one-T4 operator guide](docs/modal-t4-lab.md), [two-GPU validation guide](docs/two-gpu-validation.md), and [routing guide](docs/request-routing.md), not historical measurements in isolation.
 
 ## Optional native routing
 
