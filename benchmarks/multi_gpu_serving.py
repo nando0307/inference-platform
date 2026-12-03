@@ -4,7 +4,10 @@ import argparse
 import asyncio
 import json
 import os
+import socket
 import sys
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from time import perf_counter
@@ -12,7 +15,7 @@ from time import perf_counter
 import httpx
 
 from benchmarks.client import _load_workload, _summary, run_request
-from benchmarks.common import environment, write_json
+from benchmarks.common import environment
 from src.serving_config import load_config
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 
@@ -27,6 +30,30 @@ LIFECYCLE_POLL_TIMEOUT = 30.0
 # reports -15. It is only accepted alongside confirmed worker shutdown; every other
 # nonzero status and an unknown status remain failures.
 GRACEFUL_EXIT_STATUSES = (0, -15)
+
+
+def _save_protocol(path, artifact, *, update=False):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(artifact, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if not update:
+        # Modal Volumes do not support hard links. Exclusive creation preserves
+        # the no-overwrite contract without requiring link(2) support.
+        with path.open("x", encoding="utf-8") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                         prefix=f".{path.name}.", suffix=".tmp", delete=False) as output:
+            temporary = Path(output.name)
+            output.write(payload)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def _lifecycle(before_metrics, expected_workers, shutdown):
@@ -54,24 +81,44 @@ def _lifecycle(before_metrics, expected_workers, shutdown):
     }
 
 
-async def _shutdown_evidence(config):
-    await asyncio.to_thread(input, "Press Enter once the gateway process has exited: ")
-    try:
-        exit_status = int((await asyncio.to_thread(
-            input, "Enter that gateway process exit status (0 means orderly shutdown; "
-                   "-15 is orderly teardown after SIGTERM): ")).strip())
-    except ValueError:
+def _runner_action(control_fd, action):
+    with socket.socket(fileno=os.dup(control_fd)) as channel:
+        channel.settimeout(50)
+        channel.sendall(json.dumps({"action": action}).encode() + b"\n")
+        response = bytearray()
+        while b"\n" not in response and len(response) <= 4096:
+            chunk = channel.recv(4097 - len(response))
+            if not chunk:
+                raise RuntimeError("Runner control channel closed before confirmation.")
+            response.extend(chunk)
+        if len(response) > 4096:
+            raise RuntimeError("Runner control response exceeded its limit.")
+        result = json.loads(response.split(b"\n", 1)[0])
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise RuntimeError("Runner rejected the requested process action.")
+        return result
+
+
+async def _shutdown_evidence(config, *, runner_control_fd=None):
+    if runner_control_fd is not None:
+        answer = await asyncio.to_thread(input, "Type STOP-GATEWAY to stop the gateway: ")
+        if answer.strip() != "STOP-GATEWAY":
+            raise RuntimeError("Gateway shutdown was not confirmed.")
+        result = await asyncio.to_thread(_runner_action, runner_control_fd, "stop_gateway")
+        exit_status = result.get("exit_status")
+        if type(exit_status) is not int:
+            raise RuntimeError("Runner did not provide an observed gateway exit status.")
+    else:
+        await asyncio.to_thread(input, "Press Enter once the gateway process has exited: ")
         exit_status = None
     stopped = {}
     async with httpx.AsyncClient(timeout=5, trust_env=False) as probe:
         for worker in config.workers:
-            token = os.environ.get(worker.service_token_env)
-            worker_headers = {"authorization": f"Bearer {token}"} if token else {}
             deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
             stopped[worker.id] = False
             while perf_counter() < deadline:
                 try:
-                    await probe.get(worker.endpoint.rstrip("/") + "/health", headers=worker_headers)
+                    await probe.get(worker.endpoint.rstrip("/") + "/health")
                 except httpx.HTTPError:
                     stopped[worker.id] = True
                     break
@@ -85,7 +132,15 @@ def _partition_by_model(rows, failed_model):
     return affected, unaffected
 
 
-async def run_protocol(url, placement, config, small, large, failure_worker, output):
+def _planned_case_names():
+    return [f"{model}: {label} prompt/output"
+            for model in (LOW_MODEL, HIGH_MODEL) for label in ("short", "long")] + [
+        "small: simultaneous same-model burst", "large: simultaneous same-model burst",
+        "mixed small+large concurrent traffic", "replica/failure isolation"]
+
+
+async def _run_protocol(url, placement, config, small, large, failure_worker, output,
+                       run_id, runner_control_fd=None):
     parsed_url = httpx.URL(url)
     if (parsed_url.scheme not in {"http", "https"} or not parsed_url.host
             or parsed_url.username or parsed_url.password or parsed_url.path not in ("", "/")
@@ -107,7 +162,7 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
     other_model = HIGH_MODEL if failed_config.model == LOW_MODEL else LOW_MODEL
     artifact = {
         "schema_version": 1, "experiment": "static-multi-gpu-serving",
-        "status": "running", "placement": placement,
+        "run_id": run_id, "status": "running", "placement": placement,
         "recorded_at": datetime.now(timezone.utc).isoformat(),
         "runtime": {"environment": environment(), "url": url,
                     "models": {model: {"revision": workload["model_revision"],
@@ -118,8 +173,10 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
                      "same_model_burst": BURST, "mixed_requests_per_model": MIXED_PER_MODEL,
                      "sampling": {"temperature": 0, "top_p": 1},
                      "case_8_worker": failure_worker},
-        "cases": [], "checks": {},
+        "cases": [{"name": name, "status": "incomplete", "rows": []}
+                  for name in _planned_case_names()], "checks": {},
     }
+    _save_protocol(output, artifact)
     auth = os.environ.get("INFERENCE_API_TOKEN")
     headers = {"authorization": f"Bearer {auth}"} if auth else {}
     async with httpx.AsyncClient(timeout=180, headers=headers, trust_env=False,
@@ -130,24 +187,37 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
                 or before_metrics.get("workers", {}).get(failure_worker, {}).get("state") != "ready"):
             raise RuntimeError("The selected failure worker must be ready before the benchmark starts.")
         artifact["case_8_worker_ready_before_run"] = True
-        async def execute(name, targets, *, warmups=0, concurrent=False):
+        case_index = 0
+        async def execute(name, targets, *, passes, warmups=0, concurrent=False):
+            nonlocal case_index
             rows = []
             started = None
-            for phase, count in (("warmup", warmups), ("measured", REPEATS if warmups else 1)):
-                if phase == "measured":
-                    started = perf_counter()
-                for iteration in range(1, count + 1):
-                    calls = [run_request(client, url, workloads[model], case, phase, iteration)
-                             for model, case in targets]
-                    if concurrent:
-                        rows.extend(await asyncio.gather(*calls))
-                    else:
-                        for call in calls:
-                            rows.append(await call)
-            elapsed = perf_counter() - started if started is not None else 0
-            entry = {"name": name, "rows": rows, "elapsed_seconds": elapsed}
-            entry["summary"] = _summary(rows, elapsed)
-            artifact["cases"].append(entry)
+            entry = {"name": name, "status": "incomplete", "rows": rows}
+            try:
+                for phase, count in (("warmup", warmups), ("measured", REPEATS if warmups else 1)):
+                    if phase == "measured":
+                        started = perf_counter()
+                    for iteration in range(1, count + 1):
+                        calls = [run_request(client, url, workloads[model], case, phase, iteration)
+                                 for model, case in targets]
+                        if concurrent:
+                            rows.extend(await asyncio.gather(*calls))
+                        else:
+                            for call in calls:
+                                rows.append(await call)
+                elapsed = perf_counter() - started if started is not None else 0
+                entry["elapsed_seconds"] = elapsed
+                entry["summary"] = _summary(rows, elapsed)
+                entry["status"] = "pass" if passes(entry) else "fail"
+            except BaseException as error:
+                entry["error_type"] = type(error).__name__
+                artifact["cases"][case_index] = entry
+                artifact["status"] = "incomplete"
+                _save_protocol(output, artifact, update=True)
+                raise
+            artifact["cases"][case_index] = entry
+            _save_protocol(output, artifact, update=True)
+            case_index += 1
             return entry
 
         singles = {}
@@ -157,29 +227,47 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
             for label, case_name in (("short", SHORT), ("long", LONG)):
                 case = {**selected[case_name], "model": model,
                         "model_revision": workload["model_revision"]}
-                entry = await execute(f"{model}: {label} prompt/output", [(model, case)], warmups=WARMUPS)
+                entry = await execute(
+                    f"{model}: {label} prompt/output", [(model, case)], warmups=WARMUPS,
+                    passes=lambda result: result["summary"]["successes"] == REPEATS)
                 singles[(model, label)] = (workload, case)
                 artifact["checks"][f"single_{'small' if model == LOW_MODEL else 'large'}_{label}"] = entry["summary"]["successes"] == REPEATS
 
         for model, label in ((LOW_MODEL, "small"), (HIGH_MODEL, "large")):
             workload, case = singles[(model, "short")]
             targets = [(model, case)] * BURST
-            entry = await execute(f"{label}: simultaneous same-model burst", targets, concurrent=True)
+            entry = await execute(
+                f"{label}: simultaneous same-model burst", targets, concurrent=True,
+                passes=lambda result: result["summary"]["successes"] + result["summary"]["rejections"] == BURST)
             artifact["checks"][f"burst_{label}_bounded"] = (entry["summary"]["successes"] + entry["summary"]["rejections"] == BURST)
 
         mixed = [*([(LOW_MODEL, singles[(LOW_MODEL, "short")][1])] * MIXED_PER_MODEL),
                  *([(HIGH_MODEL, singles[(HIGH_MODEL, "short")][1])] * MIXED_PER_MODEL)]
-        mixed_entry = await execute("mixed small+large concurrent traffic", mixed, concurrent=True)
+        mixed_entry = await execute(
+            "mixed small+large concurrent traffic", mixed, concurrent=True,
+            passes=lambda result: len(result["rows"]) == 2 * MIXED_PER_MODEL
+            and all(row["status"] == "success" for row in result["rows"]))
         artifact["checks"]["mixed_model_identity"] = (
             len(mixed_entry["rows"]) == 2 * MIXED_PER_MODEL
             and all(row["status"] == "success" for row in mixed_entry["rows"])
         )
 
         print(f"Case 8: stop worker {failure_worker} at {failed_config.endpoint}; do not stop the gateway.")
-        await asyncio.to_thread(input, "Wait until /ready reports not_ready, then press Enter: ")
-        ready = await client.get(url.rstrip("/") + "/ready")
+        if runner_control_fd is not None:
+            answer = await asyncio.to_thread(input, "Type STOP to stop the selected worker: ")
+            if answer.strip() != "STOP":
+                raise RuntimeError("Manual fault injection was not confirmed.")
+            await asyncio.to_thread(_runner_action, runner_control_fd, "stop_failure_worker")
+        else:
+            await asyncio.to_thread(input, "Stop the selected worker externally, then press Enter: ")
+        unready_deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
+        while perf_counter() < unready_deadline:
+            ready = await client.get(url.rstrip("/") + "/ready")
+            initial_metrics = (await client.get(url.rstrip("/") + "/metrics")).json()
+            if initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") != "ready":
+                break
+            await asyncio.sleep(0.1)
         initial = ready.json()
-        initial_metrics = (await client.get(url.rstrip("/") + "/metrics")).json()
         artifact["case_8_before"] = initial
         if ready.status_code == 200 and initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "ready":
             raise RuntimeError("Selected failure worker is still ready; case 8 was not run.")
@@ -188,7 +276,19 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
         artifact["case_8_expectation"] = "same-model replica remains routable" if should_retain else "model returns 503; no substitution to the idle/dedicated other GPU"
         failure_targets = [(failed_config.model, singles[(failed_config.model, "short")][1]),
                           (other_model, singles[(other_model, "short")][1])]
-        failure_entry = await execute("replica/failure isolation", failure_targets, concurrent=True)
+        def case8_pass(result):
+            affected, unaffected = _partition_by_model(result["rows"], failed_config.model)
+            worker_unavailable = initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "unavailable"
+            expected_availability = (
+                failed_ready > 0 and bool(affected)
+                and all(row["status"] == "success" for row in affected)
+                if should_retain else failed_ready == 0 and bool(affected)
+                and all(row["http_status"] == 503 for row in affected))
+            return (worker_unavailable and expected_availability and bool(unaffected)
+                    and all(row["status"] == "success" for row in unaffected))
+
+        failure_entry = await execute(
+            "replica/failure isolation", failure_targets, concurrent=True, passes=case8_pass)
         affected, unaffected = _partition_by_model(failure_entry["rows"], failed_config.model)
         artifact["checks"]["case_8_worker_unready"] = initial_metrics.get("workers", {}).get(failure_worker, {}).get("state") == "unavailable"
         artifact["checks"]["case_8_expected_availability"] = (
@@ -198,15 +298,36 @@ async def run_protocol(url, placement, config, small, large, failure_worker, out
         artifact["checks"]["case_8_other_model_unaffected"] = bool(unaffected) and all(row["status"] == "success" for row in unaffected)
         artifact["metrics_after"] = (await client.get(url.rstrip("/") + "/metrics")).json()
 
-        print("Lifecycle: stop the gateway with its configured stop signal now.")
+        if runner_control_fd is not None:
+            print("The runner owns the gateway. Confirm STOP-GATEWAY when prompted to terminate it cleanly.")
+        else:
+            print("Lifecycle: stop the gateway with its configured stop signal now.")
         artifact["lifecycle"] = _lifecycle(
             before_metrics, [worker.id for worker in config.workers],
-            await _shutdown_evidence(config))
+            await _shutdown_evidence(
+                config, runner_control_fd=runner_control_fd))
         artifact["checks"]["lifecycle_evidence"] = artifact["lifecycle"]["complete"]
 
     artifact["status"] = "completed" if all(artifact["checks"].values()) else "failed"
-    write_json(output, artifact)
+    _save_protocol(output, artifact, update=True)
     return artifact
+
+
+async def run_protocol(url, placement, config, small, large, failure_worker, output,
+                       runner_control_fd=None):
+    run_id = uuid.uuid4().hex
+    try:
+        return await _run_protocol(
+            url, placement, config, small, large, failure_worker, output, run_id,
+            runner_control_fd=runner_control_fd)
+    except BaseException:
+        path = Path(output)
+        if path.exists():
+            artifact = json.loads(path.read_text(encoding="utf-8"))
+            if artifact.get("run_id") == run_id:
+                artifact["status"] = "incomplete"
+                _save_protocol(path, artifact, update=True)
+        raise
 
 
 def main():
@@ -216,8 +337,10 @@ def main():
     parser.add_argument("--small-workload", required=True)
     parser.add_argument("--large-workload", required=True)
     parser.add_argument("--failure-worker", required=True,
-                        help="Worker to stop interactively before case 8; this client never kills it.")
+                        help="Configured worker to stop during the explicit case 8 fault confirmation.")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--runner-control-fd", type=int,
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not sys.stdin.isatty():
         parser.error("Case 8 requires an interactive terminal for manual worker fault injection.")
@@ -226,7 +349,8 @@ def main():
         parser.error("Output already exists; select a new artifact path.")
     try:
         result = asyncio.run(run_protocol(args.url, config.placement, config,
-            args.small_workload, args.large_workload, args.failure_worker, args.output))
+            args.small_workload, args.large_workload, args.failure_worker, args.output,
+            runner_control_fd=args.runner_control_fd))
     except (OSError, ValueError, httpx.HTTPError, RuntimeError) as error:
         parser.error(str(error))
     print(json.dumps({"status": result["status"], "placement": result["placement"],

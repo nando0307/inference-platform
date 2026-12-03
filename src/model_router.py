@@ -81,6 +81,7 @@ class Lease:
     request_id: str
     request: RoutingRequest
     ready: asyncio.Future
+    worker_generation: int | None = None
     prepared: dict | None = None
     task: asyncio.Task | None = None
     upstream: httpx.Response | None = None
@@ -616,7 +617,7 @@ async def _complete(request, lease):
         payload["stream_options"] = {"include_usage": True}
     client = request.app.state.client
     worker = getattr(lease, "worker", None)
-    if worker is not None and (worker.generation != lease.generation
+    if worker is not None and (worker.generation != lease.worker_generation
                                or lease not in worker.active or worker.state != "ready"):
         raise RouterError(503, "not_ready", "The selected worker became unavailable.")
     engine = worker.engine if worker is not None else request.app.state.manager.engine
@@ -736,6 +737,15 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
         @app.get("/metrics")
         async def metrics():
             return app.state.manager.metrics()
+
+        if (os.environ.get("INFERENCE_WORKER_STARTUP_LOGS")
+                and os.environ.get(AUTH_TOKEN_ENV, "").strip()):
+            @app.get("/validation/startup-diagnostics")
+            async def startup_diagnostics():
+                result = app.state.manager.metrics()
+                for worker_id, diagnostics in app.state.manager.startup_diagnostics().items():
+                    result["workers"][worker_id].update(diagnostics)
+                return result
 
     @app.post("/v1/chat/completions")
     async def completion(request: Request):

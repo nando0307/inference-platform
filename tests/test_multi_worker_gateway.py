@@ -323,6 +323,38 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.state, "unavailable")
         self.assertEqual(worker.inflight, 0)
 
+    async def test_startup_diagnostics_are_opt_in_authenticated_and_not_metrics(self):
+        missing = await self.client.get(
+            "/validation/startup-diagnostics",
+            headers={"authorization": "Bearer CLIENT-SECRET"})
+        self.assertEqual(missing.status_code, 404)
+        with patch.dict(os.environ, {"INFERENCE_WORKER_STARTUP_LOGS": "1"}):
+            app = create_app(config=self.config, worker_engine_factory=FakeWorkerEngine)
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
+        await app.state.client.aclose()
+        app.state.client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(500)), trust_env=False)
+        client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway")
+        try:
+            app.state.manager.workers["small-0"].engine.startup_log = lambda: "private startup secret"
+            unauthorized = await client.get("/validation/startup-diagnostics")
+            self.assertEqual(unauthorized.status_code, 401)
+            diagnostic = await client.get("/validation/startup-diagnostics",
+                headers={"authorization": "Bearer CLIENT-SECRET"})
+            self.assertEqual(diagnostic.status_code, 200)
+            self.assertEqual(diagnostic.json()["workers"]["small-0"]["startup_log"],
+                             "private startup secret")
+            metrics = await client.get("/metrics", headers={
+                "authorization": "Bearer CLIENT-SECRET"})
+            serialized = json.dumps(metrics.json())
+            self.assertNotIn("startup_log", serialized)
+            self.assertNotIn("private startup secret", serialized)
+        finally:
+            await client.aclose()
+            await app.state.client.aclose()
+            await lifespan.__aexit__(None, None, None)
+
     async def test_gateway_auth_rejects_before_worker_dispatch(self):
         response = await self.post(LOW_MODEL, token="wrong-token")
         self.assertEqual(response.status_code, 401)

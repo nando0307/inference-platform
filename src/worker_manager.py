@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from time import perf_counter
@@ -21,6 +22,17 @@ from .worker_lifecycle import WorkerLifecycle
 _nvml_initialized = False
 
 logger = logging.getLogger("inference.workers")
+
+
+def _safe_startup_error(error):
+    message = str(error)
+    message = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", message)
+    message = re.sub(r"(?i)(token|secret|password|api[-_]?key)([=: ]+)[^\s,;]+",
+                     r"\1\2[REDACTED]", message)
+    message = re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                     r"\1[REDACTED]", message)
+    message = message[:512]
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 @dataclass
@@ -69,6 +81,7 @@ class Worker:
     tokens: dict = field(default_factory=lambda: {"prompt": 0, "completion": 0})
     ready_at: float | None = None
     last_error: str | None = None
+    startup_error: str | None = None
     http: Observations = field(default_factory=Observations)
     vllm_sample: dict = field(default_factory=dict)
     vllm_sample_at: float | None = None
@@ -131,7 +144,9 @@ class MultiWorkerManager:
         self.mode = mode
         self.started = perf_counter()
         if engine_factory is None:
-            engine_factory = (lambda definition: VLLMEngine(worker=definition)) if mode == "local" else RemoteWorkerEngine
+            credential_env_names = tuple(row.service_token_env for row in config.workers)
+            engine_factory = (lambda definition: VLLMEngine(
+                worker=definition, credential_env_names=credential_env_names)) if mode == "local" else RemoteWorkerEngine
         self.workers = {row.id: Worker(row, engine_factory(row)) for row in config.workers}
         self.lifecycle = WorkerLifecycle(self)
         self.gateway_owner = None
@@ -181,11 +196,18 @@ class MultiWorkerManager:
                 "state": w.state, "model": w.definition.model,
                 "revision": self._revision(w.definition.model), "host": w.definition.host,
                 "physical_gpu_uuid": w.definition.gpu_uuid, "cuda_device": w.definition.cuda_device,
-                "in_flight": len(w.active), "queued": len(w.queue),
+                "in_flight": len(w.active),
+                "queued": len(w.queue),
                 "queue_capacity": self.config.queue_capacity_per_worker, "error": w.last_error,
                 "startup_ms": getattr(w.engine, "metadata", {}).get("startup_ms"),
             } for w in self.workers.values()},
         }
+
+    def startup_diagnostics(self):
+        return {worker_id: {
+            "startup_error": worker.startup_error,
+            "startup_log": worker.engine.startup_log() if hasattr(worker.engine, "startup_log") else "",
+        } for worker_id, worker in self.workers.items()}
 
     def readiness(self):
         return {"ready": self.snapshot()["ready"]}
@@ -213,13 +235,26 @@ class MultiWorkerManager:
     async def start(self):
         if self.closing or (self.mode == "local" and not self.lifecycle.begin_manager()):
             return False
+        fail_fast = os.environ.get("INFERENCE_VALIDATION_FAIL_FAST_STARTUP") == "1"
+        startup_locks = {}
+
+        async def start_engine(worker):
+            if self.mode != "local":
+                await worker.engine.start(worker.definition.model)
+                return
+            key = (worker.definition.host, worker.definition.gpu_uuid)
+            lock = startup_locks.setdefault(key, asyncio.Lock())
+            # vLLM profiles device-wide memory during initialization. Another
+            # engine allocating on this GPU would corrupt that measurement.
+            async with lock:
+                await worker.engine.start(worker.definition.model)
 
         async def start_worker(worker):
             try:
                 if self.mode == "local":
                     self.lifecycle.worker_starting(worker)
                 async with asyncio.timeout(worker.definition.startup_timeout_s):
-                    await worker.engine.start(worker.definition.model)
+                    await start_engine(worker)
                 if self.mode == "local":
                     self.lifecycle.worker_started(worker)
                 if self.closing:
@@ -230,18 +265,37 @@ class MultiWorkerManager:
                 worker.ready_at = perf_counter()
                 worker.last_error = None
                 self.emit("ready", worker)
+            except asyncio.CancelledError:
+                worker.state = "unavailable"
+                worker.last_error = "startup_cancelled"
+                worker.startup_error = "CancelledError: startup cancelled after sibling failure."
+                self.emit("startup_failed", worker)
+                raise
             except Exception as error:
                 worker.state = "unavailable"
                 worker.last_error = type(error).__name__
+                worker.startup_error = _safe_startup_error(error)
                 self.emit("startup_failed", worker)
-                try:
-                    await self._stop_worker(worker)
-                except Exception:
-                    worker.last_error = "cleanup_failed"
+                if not fail_fast:
+                    try:
+                        await self._stop_worker(worker)
+                    except Exception:
+                        worker.last_error = "cleanup_failed"
 
         self.startup_tasks = {asyncio.create_task(start_worker(w)) for w in self.workers.values()}
         try:
-            await asyncio.gather(*self.startup_tasks)
+            if fail_fast:
+                pending = set(self.startup_tasks)
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED)
+                    if any(worker.state == "unavailable" for worker in self.workers.values()):
+                        for task in pending:
+                            task.cancel()
+                        break
+                await asyncio.gather(*self.startup_tasks, return_exceptions=True)
+            else:
+                await asyncio.gather(*self.startup_tasks)
         except asyncio.CancelledError:
             if not self.closing:
                 await self.shutdown()
@@ -392,7 +446,7 @@ class MultiWorkerManager:
         worker = candidates[selected]
         lease = Lease(request_id, body, asyncio.get_running_loop().create_future())
         lease.ready.add_done_callback(_observe)
-        lease.worker, lease.generation = worker, worker.generation
+        lease.worker, lease.worker_generation = worker, worker.generation
         if self.mode == "local":
             try:
                 if self.gateway_owner is None:
@@ -425,7 +479,7 @@ class MultiWorkerManager:
         if self.mode == "local":
             try:
                 self.lifecycle.authorize_dispatch(self.gateway_owner, lease.worker.definition.id,
-                                                  lease.generation, lease.request_id)
+                                                  lease.worker_generation, lease.request_id)
             except Exception:
                 raise RouterError(503, "not_ready", "The selected worker became unavailable.") from None
 
@@ -433,7 +487,7 @@ class MultiWorkerManager:
         worker = lease.worker
         try:
             prepare = (self.lifecycle.prepare(self.gateway_owner, worker.definition.id,
-                                              lease.generation, lease.request_id,
+                                              lease.worker_generation, lease.request_id,
                                               lease.request.model,
                                               [message.model_dump() for message in lease.request.messages],
                                               lease.request.max_tokens)
@@ -446,7 +500,7 @@ class MultiWorkerManager:
                 if lease not in worker.queue:
                     break
                 await worker.available.wait()
-            if worker.generation != lease.generation or worker.state != "ready":
+            if worker.generation != lease.worker_generation or worker.state != "ready":
                 raise RouterError(503, "not_ready", "The selected worker became unavailable.")
             if lease not in worker.active:
                 raise RouterError(503, "not_ready", "The selected worker lost its admission slot.")

@@ -3,9 +3,11 @@
 import asyncio
 import hashlib
 import os
+import re
 import signal
 import socket
 import subprocess
+import threading
 from collections import deque
 from importlib.metadata import version
 from time import perf_counter, sleep
@@ -17,6 +19,7 @@ MODEL_SPECS = {
     HIGH_MODEL: {"revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e", "thinking": False},
 }
 ENGINE_VERSION = "0.33.0"
+STARTUP_LOG_BYTES = 16_384
 
 
 def stop_process_group(process, *, terminate_seconds=10, kill_seconds=5):
@@ -58,7 +61,8 @@ def stop_process_group(process, *, terminate_seconds=10, kill_seconds=5):
 class VLLMEngine:
     """The router owns admission; this object owns one private engine process group."""
 
-    def __init__(self, *, port=8001, startup_timeout=360, worker=None):
+    def __init__(self, *, port=8001, startup_timeout=360, worker=None,
+                 credential_env_names=()):
         if worker is None:
             if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError("Engine port must be in 1..65535.")
@@ -76,11 +80,15 @@ class VLLMEngine:
         if not 0 < self.startup_timeout <= 360:
             raise ValueError("Startup timeout must be in (0, 360].")
         self.worker = worker
+        self.credential_env_names = frozenset(credential_env_names)
         self.model = None
         self.process = None
         self.on_spawn = None
         self.events = deque(maxlen=256)
         self.metadata = {}
+        self._startup_log = bytearray()
+        self._startup_log_lock = threading.Lock()
+        self._log_thread = None
         self._tokenizers = {}
         self._tokenizer_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
@@ -170,14 +178,28 @@ class VLLMEngine:
                 "--enable-request-id-headers",
             ]
             token = None
-            child_env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-                         "TOKENIZERS_PARALLELISM": "false", "VLLM_NO_USAGE_STATS": "1"}
+            child_env = os.environ.copy()
+            if self.worker is not None:
+                for name in self.credential_env_names | {"INFERENCE_API_TOKEN"}:
+                    child_env.pop(name, None)
+            child_env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
+                              "TOKENIZERS_PARALLELISM": "false", "VLLM_NO_USAGE_STATS": "1"})
             if self.worker is not None:
                 token = os.environ.get(self.worker.service_token_env)
                 if not token:
                     raise RuntimeError("Worker service credential is not configured.")
                 child_env["VLLM_API_KEY"] = token
                 child_env["CUDA_VISIBLE_DEVICES"] = self.worker.gpu_uuid
+                evidence_root = os.environ.get("INFERENCE_GPU_EVIDENCE_ROOT")
+                if evidence_root:
+                    from pathlib import Path
+                    child_env.update({
+                        "INFERENCE_GPU_EVIDENCE_DIR": str(Path(evidence_root) / self.worker.id),
+                        "INFERENCE_GPU_EXPECTED_UUID": self.worker.gpu_uuid,
+                        "INFERENCE_GPU_WORKER_ID": self.worker.id,
+                    })
+                    command += ["--worker-extension-cls",
+                                "src.gpu_runtime_evidence.RuntimeEvidenceExtension"]
             if model_id == HIGH_MODEL:
                 command += [
                     "--reasoning-parser", "qwen3",
@@ -196,7 +218,15 @@ class VLLMEngine:
                     "torch", "transformers", "tokenizers", "vllm", "httpx",
                 )},
             }
-            self.process = subprocess.Popen(command, start_new_session=True, env=child_env)
+            popen_options = {"start_new_session": True, "env": child_env}
+            capture_logs = self.worker is not None and os.environ.get("INFERENCE_WORKER_STARTUP_LOGS")
+            if capture_logs:
+                popen_options.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.process = subprocess.Popen(command, **popen_options)
+            if capture_logs:
+                self._log_thread = threading.Thread(target=self._drain_startup_log,
+                                                    args=(self.process.stdout,), daemon=True)
+                self._log_thread.start()
             if self.on_spawn is not None:
                 self.on_spawn(self.process)
             auth = {"authorization": f"Bearer {token}"} if token else {}
@@ -222,7 +252,8 @@ class VLLMEngine:
                         startup_ms=self.metadata["startup_ms"])
         except BaseException as error:
             self._event("load_failed", model=model_id, exception_type=type(error).__name__)
-            await asyncio.shield(self.stop())
+            if os.environ.get("INFERENCE_VALIDATION_FAIL_FAST_STARTUP") != "1":
+                await asyncio.shield(self.stop())
             raise
 
     async def stop(self):
@@ -235,8 +266,35 @@ class VLLMEngine:
             cleanup = await asyncio.to_thread(stop_process_group, process)
             self.metadata["cleanup"] = cleanup
             self._event("unload_finished", model=model, pid=process.pid, **cleanup)
+            if self._log_thread is not None:
+                self._log_thread.join(timeout=1)
+                self._log_thread = None
             if cleanup["stopped"]:
                 self.process = None
                 self.model = None
             if not cleanup["stopped"] or cleanup["forced"] or cleanup["error"]:
                 raise RuntimeError("Engine process group did not stop cleanly.")
+
+    def startup_log(self):
+        with self._startup_log_lock:
+            return self._startup_log.decode("utf-8", errors="replace")
+
+    def _drain_startup_log(self, pipe):
+        while True:
+            line = pipe.readline(STARTUP_LOG_BYTES + 1)
+            if not line:
+                return
+            if len(line) > STARTUP_LOG_BYTES:
+                while line and not line.endswith(b"\n"):
+                    line = pipe.readline(STARTUP_LOG_BYTES + 1)
+                continue
+            text = line.decode("utf-8", errors="replace")
+            text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
+            text = re.sub(r"(?i)(token|secret|password|api[-_]?key)([=: ]+)[^\s,;]+",
+                          r"\1\2[REDACTED]", text)
+            text = re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                          r"\1[REDACTED]", text)
+            encoded = text.encode("utf-8")[-STARTUP_LOG_BYTES:]
+            with self._startup_log_lock:
+                self._startup_log.extend(encoded)
+                del self._startup_log[:-STARTUP_LOG_BYTES]

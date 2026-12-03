@@ -2,7 +2,6 @@ import asyncio
 import os
 import tempfile
 import unittest
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,7 +10,7 @@ import httpx
 
 from src.model_router import RouterError, RoutingRequest, _complete
 from src.serving_config import load_config
-from src.worker_manager import MultiWorkerManager
+from src.worker_manager import MultiWorkerManager, _safe_startup_error
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +52,41 @@ class FakeEngine:
 
 
 class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_gpu_initialization_is_serial_but_other_gpu_can_progress(self):
+        active = set()
+        entered = set()
+        other_gpu_entered = asyncio.Event()
+
+        class ProfilingEngine(FakeEngine):
+            async def start(engine, model):
+                key = (engine.definition.host, engine.definition.gpu_uuid)
+                if key in active:
+                    raise AssertionError("Concurrent device-wide memory profiling")
+                active.add(key)
+                entered.add(engine.definition.id)
+                try:
+                    if engine.definition.id == "small-0":
+                        await asyncio.wait_for(other_gpu_entered.wait(), 2)
+                        await asyncio.sleep(0)
+                    elif engine.definition.id == "small-1":
+                        other_gpu_entered.set()
+                    await super().start(model)
+                finally:
+                    active.remove(key)
+
+        manager = MultiWorkerManager(self.config("B"), engine_factory=ProfilingEngine)
+        try:
+            await manager.start()
+            self.assertEqual(entered, {"small-0", "large-0", "small-1"})
+            self.assertTrue(all(worker.state == "ready" for worker in manager.workers.values()))
+        finally:
+            await manager.shutdown()
+
+    def test_startup_error_diagnostic_redacts_credentials(self):
+        message = _safe_startup_error(RuntimeError(
+            "token=abc123 --api-key private-key Bearer bearer-secret"))
+        self.assertEqual(message, "RuntimeError: token=[REDACTED] --api-key [REDACTED] Bearer [REDACTED]")
+
     def setUp(self):
         state_dir = tempfile.TemporaryDirectory()
         self.addCleanup(state_dir.cleanup)
@@ -62,6 +96,42 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
 
     def config(self, placement):
         return load_config(ROOT / f"configs/serving-{placement.lower()}.json")
+
+    def test_local_engines_know_every_configured_worker_credential_name(self):
+        config = self.config("A")
+        manager = MultiWorkerManager(config)
+        expected = {row.service_token_env for row in config.workers}
+        self.assertTrue(all(engine.credential_env_names == expected
+                            for engine in (worker.engine for worker in manager.workers.values())))
+
+    async def test_validation_startup_cancels_blocked_sibling_after_permanent_failure(self):
+        canceled = asyncio.Event()
+
+        class StartupEngine(FakeEngine):
+            async def start(self, model):
+                if self.definition.id == "small-0":
+                    raise RuntimeError("permanent startup failure")
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    canceled.set()
+
+        engines = {}
+        def factory(definition):
+            engines[definition.id] = StartupEngine(definition)
+            return engines[definition.id]
+        manager = MultiWorkerManager(self.config("A"), engine_factory=factory)
+        self.addAsyncCleanup(manager.shutdown)
+        with patch.dict(os.environ, {"INFERENCE_VALIDATION_FAIL_FAST_STARTUP": "1"}):
+            started = asyncio.get_running_loop().time()
+            self.assertFalse(await asyncio.wait_for(manager.start(), 1))
+        self.assertLess(asyncio.get_running_loop().time() - started, 1)
+        self.assertTrue(canceled.is_set())
+        self.assertEqual(manager.workers["small-0"].state, "unavailable")
+        self.assertIn("permanent startup failure",
+                      manager.startup_diagnostics()["small-0"]["startup_error"])
+        self.assertEqual(manager.workers["large-1"].last_error, "startup_cancelled")
+        self.assertEqual(engines["small-0"].stops, 0)
 
     async def test_partial_startup_serves_only_ready_exact_model(self):
         engines = {}
@@ -86,6 +156,21 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status, 503)
         self.assertNotIn("private", str(caught.exception).lower())
         await manager.release(lease, True)
+
+    async def test_consecutive_requests_preserve_worker_generation_fence(self):
+        manager = MultiWorkerManager(self.config("A"), engine_factory=FakeEngine)
+        self.addAsyncCleanup(manager.shutdown)
+        await manager.start()
+        first = manager.submit(request(LOW_MODEL), "request-a")
+        await first.ready
+        worker_generation = first.worker_generation
+        await manager.release(first, True)
+
+        second = manager.submit(request(LOW_MODEL), "request-b")
+        await second.ready
+        self.assertEqual(first.worker_generation, second.worker_generation)
+        self.assertEqual(worker_generation, second.worker.generation)
+        await manager.release(second, True)
 
     async def test_least_inflight_replica_routing_is_model_exact_and_stable(self):
         manager = MultiWorkerManager(self.config("B"), engine_factory=FakeEngine)
@@ -357,6 +442,7 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         failed = manager.workers["small-0"]
         self.assertEqual(failed.state, "unavailable")
         self.assertEqual(failed.last_error, "RuntimeError")
+        self.assertEqual(failed.startup_error, "RuntimeError: private partial startup")
         self.assertFalse(manager.readiness()["ready"])
         self.assertEqual(failed.engine.stops, 1)
         self.assertFalse(failed.engine.is_alive())
@@ -526,13 +612,19 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_metrics_deduplicate_physical_device_and_leave_unavailable_unknown(self):
         manager = MultiWorkerManager(self.config("B"), engine_factory=FakeEngine)
         self.addAsyncCleanup(manager.shutdown)
+        manager.workers["small-0"].engine.startup_log = lambda: "worker startup diagnostic"
         metrics = manager.metrics()
+        self.assertNotIn("startup_log", metrics["workers"]["small-0"])
+        self.assertNotIn("startup_error", metrics["workers"]["small-0"])
+        self.assertEqual(manager.startup_diagnostics()["small-0"]["startup_log"],
+                         "worker startup diagnostic")
         self.assertEqual(len(metrics["physical_gpus"]), 2)
         self.assertTrue(all(row["utilization_percent"] is None for row in metrics["physical_gpus"]))
         gpu0 = [row for row in metrics["physical_gpus"] if row["physical_gpu_uuid"].endswith("0001")]
         self.assertEqual(len(gpu0), 1)
         self.assertIn(LOW_MODEL, metrics["models"])
         self.assertNotIn("request_id", str(metrics))
+        self.assertTrue(all("process" not in row for row in metrics["workers"].values()))
 
 
     async def test_bounded_vllm_poll_keeps_unknown_and_stale_values_null(self):

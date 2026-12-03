@@ -43,7 +43,7 @@ QUEUE_CAPACITY = 2
 STREAM_SEND_TIMEOUT = 5.0
 MAX_BODY_BYTES = 65536
 AUTH_TOKEN_ENV = "INFERENCE_API_TOKEN"
-AUTH_PATHS = frozenset({"/v1/chat/completions", "/metrics"})
+AUTH_PATHS = frozenset({"/v1/chat/completions", "/metrics", "/validation/startup-diagnostics"})
 LATENCY_WINDOW = 256
 
 

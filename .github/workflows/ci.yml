@@ -49,7 +49,7 @@ jobs:
         run: |
           python -m venv build-env
           build-env/bin/pip install maturin==1.12.6 ruff==0.15.5
-          build-env/bin/ruff check src/placement_executor.py tests/test_placement_executor.py tests/test_placement_execution.py src/model_router.py src/worker_manager.py src/routing_backend.py tests/test_routing_backend.py tests/test_native_gateway.py tests/test_routing_socket.py benchmarks/native_selector.py rust-python-selector/python
+          build-env/bin/ruff check src/placement_executor.py tests/test_placement_executor.py tests/test_placement_execution.py src/model_router.py src/worker_manager.py src/routing_backend.py tests/test_routing_backend.py tests/test_native_gateway.py tests/test_routing_socket.py tests/test_modal_two_gpu_validation.py tests/test_multi_gpu_integration.py tests/test_multi_gpu_serving.py benchmarks/native_selector.py benchmarks/multi_gpu_serving.py modal_two_gpu_validation.py rust-python-selector/python
           build-env/bin/maturin build --release --locked --manifest-path rust-python-selector/Cargo.toml --out dist
       - name: Install wheel and test both gateway backends
         run: |
