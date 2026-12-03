@@ -481,7 +481,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertEqual(saved["repository_sha"], "test-sha")
             self.assertEqual(saved["cleanup"]["status"], "complete")
 
-    def test_startup_exit_stops_engine_group_captured_before_all_workers_ready(self):
+    def test_startup_failure_does_not_adopt_unowned_engine_process_group(self):
         from src.serving_config import load_config
         config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
         worker = config.workers[0]
@@ -505,7 +505,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         def process_rows(timeout=10):
             if engine.poll() is not None:
                 return []
-            return [{"pid": engine.pid, "ppid": gateway.pid, "pgid": engine.pid,
+            return [{"pid": engine.pid, "ppid": os.getpid(), "pgid": engine.pid,
                      "start_ticks": runner._process_start_ticks(engine.pid),
                      "command": f"vllm serve {worker.model} --port {worker.endpoint.rsplit(':', 1)[-1]}"},
                     {"pid": gateway.pid, "ppid": 1, "pgid": gateway.pid,
@@ -696,7 +696,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "_process_groups", side_effect=group_rows), \
              patch.object(runner, "_cleanup_owned_groups", side_effect=lambda *args, **kwargs:
                  self._checked_cleanup_checkpoint(directory, cleanup, startup_unavailable)), \
-             patch("benchmarks.workloads.build_workload", return_value={"cases": [], "model": "test"}), \
+             patch("src.workload_spec.build_workload", return_value={"cases": [], "model": "test"}), \
              patch.object(runner.subprocess, "Popen", side_effect=Process), \
              patch.object(runner.subprocess, "run", side_effect=run_integration), \
              patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
