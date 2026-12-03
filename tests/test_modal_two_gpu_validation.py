@@ -1,4 +1,5 @@
 import asyncio
+import builtins
 import importlib.util
 import io
 import json
@@ -14,7 +15,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 
-def load_runner():
+def load_runner(block_cache=False):
     modal = types.ModuleType("modal")
     modal.interact = lambda: None
     modal.App = lambda name: types.SimpleNamespace(
@@ -40,7 +41,16 @@ def load_runner():
         path = Path(__file__).parents[1] / "modal_two_gpu_validation.py"
         spec = importlib.util.spec_from_file_location("modal_two_gpu_validation_tests", path)
         module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        original_import = builtins.__import__
+        def import_without_cache(name, *args, **kwargs):
+            if name == "modal_hf_cache":
+                raise ModuleNotFoundError("No module named 'modal_hf_cache'")
+            return original_import(name, *args, **kwargs)
+        if block_cache:
+            with patch("builtins.__import__", side_effect=import_without_cache):
+                spec.loader.exec_module(module)
+        else:
+            spec.loader.exec_module(module)
         return module
     finally:
         if saved is None:
@@ -89,6 +99,10 @@ def fake_volume(artifacts, on_write=None, on_enter=None):
 
 
 class DeviceEvidenceTests(unittest.TestCase):
+    def test_runner_import_does_not_require_cache_helper(self):
+        isolated_runner = load_runner(block_cache=True)
+        self.assertTrue(callable(isolated_runner.interactive_stdin_probe))
+
     uuids = ["GPU-00000000-0000-0000-0000-000000000001",
              "GPU-00000000-0000-0000-0000-000000000002"]
 

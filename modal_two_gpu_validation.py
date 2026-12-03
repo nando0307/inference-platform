@@ -21,8 +21,6 @@ from pathlib import Path
 
 import modal
 
-from modal_hf_cache import MODELS
-
 ROOT = Path(__file__).parent
 PROJECT_ROOT = Path("/root/inference-platform")
 IMAGE_DIGEST = "vllm/vllm-openai@sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3"
@@ -389,7 +387,7 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
 
 
 def _prepare_cache():
-    from modal_hf_cache import HF_HOME, MANIFEST, snapshot_path, verify_snapshot
+    from modal_hf_cache import HF_HOME, MANIFEST, MODELS, snapshot_path, verify_snapshot
 
     try:
         manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
