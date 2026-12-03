@@ -207,6 +207,14 @@ class DeviceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "distinct nvidia-smi GPU UUIDs"):
             runner._map_cuda_uuid_order(inventory, [None, None], "2,5")
 
+    def test_failure_logs_redact_worker_credentials(self):
+        logs = ("startup failed token=abc123 --api-key private-key "
+                "authorization: Bearer bearer-secret")
+        sanitized = runner._sanitize_log(logs.encode()).decode()
+        for secret in ("abc123", "private-key", "bearer-secret"):
+            self.assertNotIn(secret, sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+
 
 class GatewayPreflightTests(unittest.TestCase):
     def test_gateway_preflight_does_not_require_modal_distribution_metadata(self):

@@ -6,6 +6,7 @@ import os
 import signal
 import socket
 import subprocess
+from pathlib import Path
 from collections import deque
 from importlib.metadata import version
 from time import perf_counter, sleep
@@ -81,6 +82,7 @@ class VLLMEngine:
         self.on_spawn = None
         self.events = deque(maxlen=256)
         self.metadata = {}
+        self._log_file = None
         self._tokenizers = {}
         self._tokenizer_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
@@ -196,7 +198,15 @@ class VLLMEngine:
                     "torch", "transformers", "tokenizers", "vllm", "httpx",
                 )},
             }
-            self.process = subprocess.Popen(command, start_new_session=True, env=child_env)
+            popen_options = {"start_new_session": True, "env": child_env}
+            log_dir = os.environ.get("INFERENCE_WORKER_LOG_DIR")
+            if self.worker is not None and log_dir:
+                log_path = Path(log_dir) / f"{self.worker.id}.log"
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                self._log_file = log_path.open("ab", buffering=0)
+                popen_options.update(stdout=self._log_file, stderr=subprocess.STDOUT)
+                self.metadata["log_path"] = str(log_path)
+            self.process = subprocess.Popen(command, **popen_options)
             if self.on_spawn is not None:
                 self.on_spawn(self.process)
             auth = {"authorization": f"Bearer {token}"} if token else {}
@@ -229,14 +239,21 @@ class VLLMEngine:
         async with self._stop_lock:
             if self.process is None:
                 self.model = None
+                self._close_log_file()
                 return
             process, model = self.process, self.model
             self._event("unload_started", model=model, pid=process.pid)
             cleanup = await asyncio.to_thread(stop_process_group, process)
             self.metadata["cleanup"] = cleanup
             self._event("unload_finished", model=model, pid=process.pid, **cleanup)
+            self._close_log_file()
             if cleanup["stopped"]:
                 self.process = None
                 self.model = None
             if not cleanup["stopped"] or cleanup["forced"] or cleanup["error"]:
                 raise RuntimeError("Engine process group did not stop cleanly.")
+
+    def _close_log_file(self):
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = None

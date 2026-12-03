@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -58,6 +60,54 @@ class WorkerLaunchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(secret, json.dumps(engine.metadata))
         self.assertEqual(spawned["env"]["VLLM_API_KEY"], secret)
         self.assertEqual(engine.metadata["launch_command"], spawned["command"])
+
+    async def test_modal_worker_startup_logs_are_written_to_configured_file(self):
+        worker = load_config(ROOT / "configs/serving-a.json").workers[0]
+        spawned = {}
+
+        class FakeProcess:
+            pid = 4322
+            returncode = 0
+
+            def poll(self):
+                return None
+
+        def fake_popen(command, **kwargs):
+            spawned.update(kwargs)
+            return FakeProcess()
+
+        class ReadyUpstream:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+            async def get(self, url, headers=None):
+                request = httpx.Request("GET", url)
+                if url.endswith("/health"):
+                    return httpx.Response(200, request=request)
+                return httpx.Response(200, json={"data": [{"id": worker.model}]}, request=request)
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, {"INFERENCE_WORKER_LOG_DIR": directory}), \
+                patch("src.vllm_engine.subprocess.Popen", fake_popen), \
+                patch("src.vllm_engine.stop_process_group", return_value={
+                    "stopped": True, "forced": False, "error": None}), \
+                patch("src.vllm_engine.version", return_value=ENGINE_VERSION), \
+                patch("torch.cuda.is_available", return_value=True), \
+                patch("httpx.AsyncClient", ReadyUpstream):
+            engine = VLLMEngine(worker=worker)
+            await engine.start(worker.model)
+            log_file = spawned["stdout"]
+            self.assertIs(spawned["stderr"], subprocess.STDOUT)
+            self.assertFalse(log_file.closed)
+            await engine.stop()
+            self.assertTrue(log_file.closed)
+        self.assertEqual(engine.metadata["log_path"], str(Path(directory) / "small-0.log"))
 
 
 if __name__ == "__main__":

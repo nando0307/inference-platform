@@ -231,7 +231,10 @@ def _gpu_snapshot(timeout=10):
 def _sanitize_log(data):
     text = data.decode("utf-8", errors="replace")
     text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
-    text = re.sub(r"(?i)(token|secret|password)([=: ]+)[^\s,;]+", r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)(token|secret|password|api[-_]?key)([=: ]+)[^\s,;]+",
+                  r"\1\2[REDACTED]", text)
+    text = re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                  r"\1[REDACTED]", text)
     return text[-LOG_TAIL_BYTES:].encode("utf-8", errors="replace")
 
 
@@ -656,7 +659,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
 
         token = uuid.uuid4().hex
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
-                     "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python"}
+                     "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python",
+                     "INFERENCE_WORKER_LOG_DIR": str(run_dir / "engine-logs")}
         gateway_log = run_dir / "gateway.log"
         _ensure_before_deadline(deadline)
         summary["worker_ownership_complete"] = False
@@ -685,15 +689,17 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                 summary["worker_ownership_complete"] = False
             try:
                 _ensure_before_deadline(deadline)
-                with urllib.request.urlopen("http://127.0.0.1:8000/ready",
-                                            timeout=max(0.1, min(2, deadline - time.monotonic()))) as response:
-                    if response.status == 200:
-                        candidate_metrics = _gateway_metrics(token,
-                            timeout=max(0.1, min(5, deadline - time.monotonic())))
-                        states = candidate_metrics.get("workers", {})
-                        if (set(states) == {row.id for row in config.workers}
-                                and all(states[row.id].get("state") == "ready"
-                                        for row in config.workers)):
+                candidate_metrics = _gateway_metrics(
+                    token, timeout=max(0.1, min(5, deadline - time.monotonic())))
+                summary["startup_metrics"] = candidate_metrics
+                states = candidate_metrics.get("workers", {})
+                if (set(states) == {row.id for row in config.workers}
+                        and all(states[row.id].get("state") == "ready"
+                                for row in config.workers)):
+                    with urllib.request.urlopen(
+                            "http://127.0.0.1:8000/ready",
+                            timeout=max(0.1, min(2, deadline - time.monotonic()))) as response:
+                        if response.status == 200:
                             break
             except (OSError, ValueError, urllib.error.URLError):
                 pass
@@ -849,6 +855,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             except Exception as ownership_error:
                 summary["worker_ownership_error"] = type(ownership_error).__name__
         _record_failure(summary, error)
+        engine_log_dir = run_dir / "engine-logs"
+        if engine_log_dir.is_dir():
+            summary["engine_logs"] = {
+                path.stem: _tail(path) for path in sorted(engine_log_dir.glob("*.log"))
+            }
         cleanup_deadline = time.monotonic() + 58
         try:
             _checkpoint(run_dir, summary, min(cleanup_deadline, time.monotonic() + 2))

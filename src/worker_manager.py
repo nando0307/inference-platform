@@ -4,6 +4,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 from collections import deque
 from dataclasses import dataclass, field
 from time import perf_counter
@@ -21,6 +22,17 @@ from .worker_lifecycle import WorkerLifecycle
 _nvml_initialized = False
 
 logger = logging.getLogger("inference.workers")
+
+
+def _safe_startup_error(error):
+    message = str(error)
+    message = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", message)
+    message = re.sub(r"(?i)(token|secret|password|api[-_]?key)([=: ]+)[^\s,;]+",
+                     r"\1\2[REDACTED]", message)
+    message = re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                     r"\1[REDACTED]", message)
+    message = message[:512]
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 @dataclass
@@ -69,6 +81,7 @@ class Worker:
     tokens: dict = field(default_factory=lambda: {"prompt": 0, "completion": 0})
     ready_at: float | None = None
     last_error: str | None = None
+    startup_error: str | None = None
     http: Observations = field(default_factory=Observations)
     vllm_sample: dict = field(default_factory=dict)
     vllm_sample_at: float | None = None
@@ -185,6 +198,7 @@ class MultiWorkerManager:
                 "active_lease_ids": sorted(lease.generation for lease in w.active),
                 "queued": len(w.queue),
                 "queue_capacity": self.config.queue_capacity_per_worker, "error": w.last_error,
+                "startup_error": w.startup_error,
                 "startup_ms": getattr(w.engine, "metadata", {}).get("startup_ms"),
             } for w in self.workers.values()},
         }
@@ -235,6 +249,7 @@ class MultiWorkerManager:
             except Exception as error:
                 worker.state = "unavailable"
                 worker.last_error = type(error).__name__
+                worker.startup_error = _safe_startup_error(error)
                 self.emit("startup_failed", worker)
                 try:
                     await self._stop_worker(worker)

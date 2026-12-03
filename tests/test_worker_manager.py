@@ -11,7 +11,7 @@ import httpx
 
 from src.model_router import RouterError, RoutingRequest, _complete
 from src.serving_config import load_config
-from src.worker_manager import MultiWorkerManager
+from src.worker_manager import MultiWorkerManager, _safe_startup_error
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,6 +53,11 @@ class FakeEngine:
 
 
 class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
+    def test_startup_error_diagnostic_redacts_credentials(self):
+        message = _safe_startup_error(RuntimeError(
+            "token=abc123 --api-key private-key Bearer bearer-secret"))
+        self.assertEqual(message, "RuntimeError: token=[REDACTED] --api-key [REDACTED] Bearer [REDACTED]")
+
     def setUp(self):
         state_dir = tempfile.TemporaryDirectory()
         self.addCleanup(state_dir.cleanup)
@@ -378,6 +383,7 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         failed = manager.workers["small-0"]
         self.assertEqual(failed.state, "unavailable")
         self.assertEqual(failed.last_error, "RuntimeError")
+        self.assertEqual(failed.startup_error, "RuntimeError: private partial startup")
         self.assertFalse(manager.readiness()["ready"])
         self.assertEqual(failed.engine.stops, 1)
         self.assertFalse(failed.engine.is_alive())
