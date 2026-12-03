@@ -153,7 +153,6 @@ def _map_cuda_uuid_order(nvidia_devices, torch_uuids, visible_devices):
     if len(normalized) == 2 and all(normalized):
         if len(set(normalized)) != 2 or any(value not in by_uuid for value in normalized):
             raise RuntimeError("PyTorch GPU UUIDs do not match the nvidia-smi device inventory.")
-        return normalized, "torch_device_properties"
 
     tokens = [value.strip() for value in (visible_devices or "").split(",") if value.strip()]
     if tokens:
@@ -171,6 +170,8 @@ def _map_cuda_uuid_order(nvidia_devices, torch_uuids, visible_devices):
         else:
             raise RuntimeError("CUDA_VISIBLE_DEVICES has an unsupported GPU identifier format.")
     else:
+        if len(normalized) == 2 and all(normalized):
+            return normalized, "torch_device_properties"
         if len(nvidia_devices) != 2:
             raise RuntimeError("Cannot map CUDA ordinals without a two-device visible inventory.")
         mapped = [row["uuid"] for row in sorted(nvidia_devices, key=lambda row: row["index"])]

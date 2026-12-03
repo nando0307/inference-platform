@@ -193,6 +193,14 @@ class DeviceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Partial PyTorch GPU UUID evidence conflicts"):
             runner._map_cuda_uuid_order(inventory, [self.uuids[1], None], "2,5")
 
+    def test_cuda_uuid_mapping_rejects_complete_torch_evidence_conflicting_with_visibility(self):
+        first, second = self.uuids
+        inventory = [{"index": 2, "uuid": first}, {"index": 5, "uuid": second}]
+        for visible in (f"{second},{first}", "5,2"):
+            with self.subTest(visible=visible):
+                with self.assertRaisesRegex(RuntimeError, "conflicts with the selected mapping"):
+                    runner._map_cuda_uuid_order(inventory, [first, second], visible)
+
     def test_cuda_uuid_mapping_rejects_duplicate_inventory_uuids(self):
         inventory = [{"index": 2, "uuid": self.uuids[0]},
                      {"index": 5, "uuid": self.uuids[0]}]
