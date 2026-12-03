@@ -101,6 +101,14 @@ def fake_volume(artifacts, on_write=None, on_enter=None):
 
 
 class DeviceEvidenceTests(unittest.TestCase):
+    def test_benchmark_workloads_resolve_from_project_package(self):
+        import benchmarks
+        from benchmarks.workloads import build_workload
+
+        self.assertEqual(Path(benchmarks.__file__).resolve(),
+                         Path(__file__).parents[1] / "benchmarks" / "__init__.py")
+        self.assertTrue(callable(build_workload))
+
     def test_runner_import_does_not_require_cache_helper(self):
         isolated_runner = load_runner(block_cache=True)
         self.assertTrue(callable(isolated_runner.interactive_stdin_probe))
