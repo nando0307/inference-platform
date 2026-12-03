@@ -15,8 +15,9 @@ class WorkerProcessTests(unittest.IsolatedAsyncioTestCase):
         output = []
 
         class CrashedEngine:
-            def __init__(self, worker=None):
+            def __init__(self, worker=None, credential_env_names=()):
                 nonlocal engine
+                assert credential_env_names == ("WORKER_SMALL_0_TOKEN", "WORKER_LARGE_1_TOKEN")
                 engine = self
                 self.stops = 0
 
@@ -41,8 +42,9 @@ class WorkerProcessTests(unittest.IsolatedAsyncioTestCase):
         output = []
 
         class RunningEngine:
-            def __init__(self, worker=None):
+            def __init__(self, worker=None, credential_env_names=()):
                 nonlocal engine
+                assert credential_env_names == ("WORKER_SMALL_0_TOKEN", "WORKER_LARGE_1_TOKEN")
                 engine = self
                 self.stops = 0
 
@@ -58,11 +60,16 @@ class WorkerProcessTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(worker_process, "VLLMEngine", RunningEngine), \
                 patch("builtins.print", lambda *args, **kwargs: output.append(args[0])):
             serving = asyncio.create_task(worker_process.serve(ROOT / "configs/serving-a.json", "small-0"))
-            async with asyncio.timeout(1):
-                while not output:
-                    await asyncio.sleep(0)
-            handlers[signal.SIGTERM]()
-            await asyncio.wait_for(serving, 1)
+            try:
+                async with asyncio.timeout(1):
+                    while not output:
+                        await asyncio.sleep(0)
+                handlers[signal.SIGTERM]()
+                await asyncio.wait_for(serving, 1)
+            finally:
+                if not serving.done():
+                    handlers[signal.SIGTERM]()
+                await asyncio.gather(serving, return_exceptions=True)
         self.assertEqual(engine.stops, 1)
         self.assertTrue(output)
 
@@ -75,8 +82,9 @@ class WorkerProcessTests(unittest.IsolatedAsyncioTestCase):
         printed = []
 
         class SlowEngine:
-            def __init__(self, worker=None):
+            def __init__(self, worker=None, credential_env_names=()):
                 nonlocal engine
+                assert credential_env_names == ("WORKER_SMALL_0_TOKEN", "WORKER_LARGE_1_TOKEN")
                 engine = self
                 self.worker = worker
                 self.handlers_at_start = None
@@ -104,11 +112,16 @@ class WorkerProcessTests(unittest.IsolatedAsyncioTestCase):
             serving = asyncio.create_task(
                 worker_process.serve(ROOT / "configs/serving-a.json", "small-0")
             )
-            await asyncio.wait_for(started.wait(), 2)
-            self.assertIn(signal.SIGTERM, engine.handlers_at_start)
-            self.assertIn(signal.SIGINT, engine.handlers_at_start)
-            engine.handlers_at_start[signal.SIGTERM]()
-            await asyncio.wait_for(serving, 2)
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.assertIn(signal.SIGTERM, engine.handlers_at_start)
+                self.assertIn(signal.SIGINT, engine.handlers_at_start)
+                engine.handlers_at_start[signal.SIGTERM]()
+                await asyncio.wait_for(serving, 2)
+            finally:
+                if not serving.done() and handlers.get(signal.SIGTERM):
+                    handlers[signal.SIGTERM]()
+                await asyncio.gather(serving, return_exceptions=True)
 
         self.assertTrue(engine.stopped)
         self.assertTrue(engine.start_cancelled)
