@@ -135,6 +135,55 @@ def validate_devices(rows):
     return devices
 
 
+def _normalize_gpu_uuid(value):
+    if isinstance(value, str) and UUID_RE.fullmatch(value):
+        return value
+    if isinstance(value, uuid.UUID):
+        return f"GPU-{value}"
+    if isinstance(value, bytes) and len(value) == 16:
+        return f"GPU-{uuid.UUID(bytes=value)}"
+    return None
+
+
+def _map_cuda_uuid_order(nvidia_devices, torch_uuids, visible_devices):
+    """Map CUDA ordinals to physical UUIDs using the strongest available evidence."""
+    by_uuid = {row["uuid"]: row for row in nvidia_devices}
+    by_index = {row["index"]: row["uuid"] for row in nvidia_devices}
+    normalized = [_normalize_gpu_uuid(value) for value in torch_uuids]
+    if len(normalized) == 2 and all(normalized):
+        if len(set(normalized)) != 2 or any(value not in by_uuid for value in normalized):
+            raise RuntimeError("PyTorch GPU UUIDs do not match the nvidia-smi device inventory.")
+        return normalized, "torch_device_properties"
+
+    tokens = [value.strip() for value in (visible_devices or "").split(",") if value.strip()]
+    if tokens:
+        if len(tokens) != 2:
+            raise RuntimeError("CUDA_VISIBLE_DEVICES does not identify exactly two GPUs.")
+        if all(UUID_RE.fullmatch(value) for value in tokens):
+            mapped = tokens
+            source = "CUDA_VISIBLE_DEVICES_UUIDs"
+        elif all(value.isdecimal() for value in tokens):
+            try:
+                mapped = [by_index[int(value)] for value in tokens]
+            except KeyError as error:
+                raise RuntimeError("CUDA_VISIBLE_DEVICES index is absent from nvidia-smi inventory.") from error
+            source = "CUDA_VISIBLE_DEVICES_indices"
+        else:
+            raise RuntimeError("CUDA_VISIBLE_DEVICES has an unsupported GPU identifier format.")
+    else:
+        if len(nvidia_devices) != 2:
+            raise RuntimeError("Cannot map CUDA ordinals without a two-device visible inventory.")
+        mapped = [row["uuid"] for row in sorted(nvidia_devices, key=lambda row: row["index"])]
+        source = "nvidia_smi_visible_order"
+    if len(set(mapped)) != 2 or any(value not in by_uuid for value in mapped):
+        raise RuntimeError("CUDA ordinal mapping does not match two distinct nvidia-smi GPU UUIDs.")
+    if len(normalized) == 2 and any(
+            value is not None and value != mapped[ordinal]
+            for ordinal, value in enumerate(normalized)):
+        raise RuntimeError("Partial PyTorch GPU UUID evidence conflicts with the selected mapping.")
+    return mapped, source
+
+
 def _gpu_snapshot(timeout=10):
     import torch
     from importlib.metadata import version
@@ -143,18 +192,38 @@ def _gpu_snapshot(timeout=10):
         raise RuntimeError("Pinned vLLM 0.33.0 is required.")
     if not torch.cuda.is_available() or torch.cuda.device_count() != 2:
         raise RuntimeError("The Modal allocation must expose exactly two CUDA devices.")
-    rows = []
-    for ordinal in range(torch.cuda.device_count()):
-        props = torch.cuda.get_device_properties(ordinal)
-        rows.append({"name": props.name, "uuid": getattr(props, "uuid", None),
-                     "memory_total_bytes": props.total_memory})
-    devices = validate_devices(rows)
     nvidia = subprocess.run(
-        ["nvidia-smi", "--query-gpu=uuid,name,memory.used,memory.total,utilization.gpu,driver_version",
+        ["nvidia-smi", "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,driver_version",
          "--format=csv,noheader,nounits"], check=True, capture_output=True, text=True, timeout=timeout,
     )
+    nvidia_rows = []
+    for line in nvidia.stdout.splitlines():
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) != 7:
+            raise RuntimeError("nvidia-smi returned an unparseable GPU inventory row.")
+        try:
+            index = int(fields[0])
+        except ValueError as error:
+            raise RuntimeError("nvidia-smi returned a nonnumeric GPU index.") from error
+        nvidia_rows.append({"index": index, "uuid": fields[1], "name": fields[2],
+                            "telemetry": fields[1:]})
+    if len(nvidia_rows) != 2 or any(not UUID_RE.fullmatch(row["uuid"]) for row in nvidia_rows):
+        raise RuntimeError("nvidia-smi did not report exactly two GPUs with physical UUIDs.")
+    properties = [torch.cuda.get_device_properties(ordinal) for ordinal in range(2)]
+    mapped_uuids, mapping_source = _map_cuda_uuid_order(
+        nvidia_rows, [getattr(row, "uuid", None) for row in properties],
+        os.environ.get("CUDA_VISIBLE_DEVICES"))
+    devices = validate_devices([
+        {"name": props.name, "uuid": mapped_uuids[ordinal],
+         "memory_total_bytes": props.total_memory}
+        for ordinal, props in enumerate(properties)])
+    by_uuid = {row["uuid"]: row for row in nvidia_rows}
+    if any(by_uuid[row["uuid"]]["name"] not in {"Tesla T4", "NVIDIA T4"} for row in devices):
+        raise ValueError("nvidia-smi reports a non-T4 device in the CUDA ordinal mapping.")
+    telemetry = "\n".join(", ".join(by_uuid[row["uuid"]]["telemetry"]) for row in devices)
     return devices, {"python": sys.version, "torch": version("torch"), "vllm": version("vllm"),
-                     "cuda_runtime": torch.version.cuda, "nvidia_smi": nvidia.stdout.strip(),
+                     "cuda_runtime": torch.version.cuda, "nvidia_smi": telemetry,
+                     "gpu_uuid_mapping_source": mapping_source,
                      "image": IMAGE_DIGEST, "router_backend": "python"}
 
 
@@ -415,7 +484,7 @@ def _check_gateway_imports():
 
     return {"fastapi": fastapi.__version__, "httpx": httpx.__version__,
             "uvicorn": uvicorn.__version__, "pydantic": pydantic.__version__,
-            "vllm": version("vllm"), "modal": version("modal")}
+            "vllm": version("vllm")}
 
 
 def _gpu_processes(timeout=10):

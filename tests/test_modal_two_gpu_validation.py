@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import importlib.metadata
 import importlib.util
 import io
 import json
@@ -157,6 +158,66 @@ class DeviceEvidenceTests(unittest.TestCase):
                 runner.render_config(Path(__file__).parents[1] / "configs/serving-a.json",
                                      output, self.devices()[:1])
             self.assertFalse(output.exists())
+
+    def test_cuda_uuid_mapping_uses_visible_uuid_order_when_torch_uuid_is_missing(self):
+        first, second = self.uuids
+        inventory = [{"index": 2, "uuid": first}, {"index": 5, "uuid": second}]
+        mapped, source = runner._map_cuda_uuid_order(
+            inventory, [None, None], f"{second},{first}")
+        self.assertEqual(mapped, [second, first])
+        self.assertEqual(source, "CUDA_VISIBLE_DEVICES_UUIDs")
+
+    def test_cuda_uuid_mapping_translates_visible_indices_to_nvidia_uuids(self):
+        first, second = self.uuids
+        inventory = [{"index": 2, "uuid": first}, {"index": 5, "uuid": second}]
+        mapped, source = runner._map_cuda_uuid_order(inventory, [None, None], "5,2")
+        self.assertEqual(mapped, [second, first])
+        self.assertEqual(source, "CUDA_VISIBLE_DEVICES_indices")
+
+    def test_cuda_uuid_mapping_fails_closed_on_unknown_visibility(self):
+        inventory = [{"index": 2, "uuid": self.uuids[0]},
+                     {"index": 5, "uuid": self.uuids[1]}]
+        with self.assertRaisesRegex(RuntimeError, "unsupported GPU identifier"):
+            runner._map_cuda_uuid_order(inventory, [None, None], "device-a,device-b")
+
+    def test_cuda_uuid_mapping_uses_inventory_order_when_visibility_is_unset(self):
+        inventory = [{"index": 5, "uuid": self.uuids[1]},
+                     {"index": 2, "uuid": self.uuids[0]}]
+        mapped, source = runner._map_cuda_uuid_order(inventory, [None, None], None)
+        self.assertEqual(mapped, self.uuids)
+        self.assertEqual(source, "nvidia_smi_visible_order")
+
+    def test_cuda_uuid_mapping_rejects_partial_torch_evidence_that_conflicts(self):
+        inventory = [{"index": 2, "uuid": self.uuids[0]},
+                     {"index": 5, "uuid": self.uuids[1]}]
+        with self.assertRaisesRegex(RuntimeError, "Partial PyTorch GPU UUID evidence conflicts"):
+            runner._map_cuda_uuid_order(inventory, [self.uuids[1], None], "2,5")
+
+    def test_cuda_uuid_mapping_rejects_duplicate_inventory_uuids(self):
+        inventory = [{"index": 2, "uuid": self.uuids[0]},
+                     {"index": 5, "uuid": self.uuids[0]}]
+        with self.assertRaisesRegex(RuntimeError, "distinct nvidia-smi GPU UUIDs"):
+            runner._map_cuda_uuid_order(inventory, [None, None], "2,5")
+
+
+class GatewayPreflightTests(unittest.TestCase):
+    def test_gateway_preflight_does_not_require_modal_distribution_metadata(self):
+        modules = {}
+        for name in ("fastapi", "httpx", "uvicorn", "pydantic"):
+            module = types.ModuleType(name)
+            module.__version__ = "test-version"
+            modules[name] = module
+
+        def package_version(name):
+            if name != "vllm":
+                raise AssertionError(f"unexpected distribution metadata lookup: {name}")
+            return "0.33.0"
+
+        with patch.dict(sys.modules, modules), \
+             patch.object(importlib.metadata, "version", side_effect=package_version):
+            result = runner._check_gateway_imports()
+        self.assertEqual(result["vllm"], "0.33.0")
+        self.assertNotIn("modal", result)
 
 
 class DeadlineAndEvidenceTests(unittest.TestCase):
