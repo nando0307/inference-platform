@@ -36,16 +36,21 @@ def _save_protocol(path, artifact, *, update=False):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(artifact, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    if not update:
+        # Modal Volumes do not support hard links. Exclusive creation preserves
+        # the no-overwrite contract without requiring link(2) support.
+        with path.open("x", encoding="utf-8") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        return
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
                                          prefix=f".{path.name}.", suffix=".tmp", delete=False) as output:
             temporary = Path(output.name)
             output.write(payload)
-        if update:
-            os.replace(temporary, path)
-        else:
-            os.link(temporary, path)
+        os.replace(temporary, path)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

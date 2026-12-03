@@ -160,6 +160,17 @@ class ProtocolArtifactTests(unittest.TestCase):
             self.assertEqual(len(errors), 1)
             self.assertIn(json.loads(path.read_text()), artifacts)
 
+    def test_protocol_evidence_does_not_require_filesystem_hard_links(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(protocol.os, "link", side_effect=PermissionError(1, "not supported")):
+            path = Path(directory) / "protocol.json"
+            _save_protocol(path, {"status": "running"})
+            with self.assertRaises(FileExistsError):
+                _save_protocol(path, {"status": "replacement"})
+            self.assertEqual(json.loads(path.read_text()), {"status": "running"})
+            _save_protocol(path, {"status": "incomplete"}, update=True)
+            self.assertEqual(json.loads(path.read_text()), {"status": "incomplete"})
+
 
 class RunnerControlTests(unittest.TestCase):
     def test_private_runner_action_uses_bounded_json_line_exchange(self):
