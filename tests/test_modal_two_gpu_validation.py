@@ -1,4 +1,3 @@
-import shutil
 import importlib.util
 import io
 import json
@@ -159,12 +158,19 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             (root / ".venv").mkdir()
             (root / ".venv/cache").write_bytes(b"excluded")
             first = runner.source_bundle_hash(root)
+            self.assertEqual(first, "1624ce3bca1ad77ac154f4792bd482128c058fe1e37db3e5f116e2a6858e8781")
             copied = root.parent / "image-source"
-            for source in root.rglob("*"):
-                if source.is_file() and not runner._ignore_source_path(source, root):
-                    destination = copied / source.relative_to(root)
-                    destination.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(source, destination)
+            expected_files = {
+                "README.md", "modal_two_gpu_validation.py", "src/module.py",
+                "src/plugins/worker.py",
+            }
+            for relative in expected_files:
+                destination = copied / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes((root / relative).read_bytes())
+            self.assertEqual(
+                {path.relative_to(copied).as_posix() for path in copied.rglob("*") if path.is_file()},
+                expected_files)
             self.assertEqual(first, runner.source_bundle_hash(copied))
             (root / "modal_two_gpu_validation.py").write_bytes(b"runner edited")
             second = runner.source_bundle_hash(root)
