@@ -1,6 +1,6 @@
 # Two-GPU static serving validation
 
-This runner prepares reproducible evidence for one static placement per invocation. The implementation is shipped as **preparation complete; hardware pending**. No T4 allocation, model download, or paid Modal command was run while building it. Passing CPU checks does not establish that the pinned image, two-T4 allocation, model co-residency, or serving protocol works.
+This runner prepares reproducible evidence for one static placement per invocation. **A, B, C, and D have successful operator-run two-T4 hardware evidence**, reviewed on 2026-12-03. See [the hardware run record](two-gpu-validation-results.md) for exact commits, run IDs, and limits. Publication and PR checks remain separate from hardware validation.
 
 ## Path and limits
 
