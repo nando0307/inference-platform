@@ -34,3 +34,6 @@ rust-python-selector/target/
 
 # Reproducible benchmark run artifacts and profiler traces
 /benchmark-results/
+
+# Local two-GPU validation evidence includes runtime process metadata
+/two-gpu-validation-results/
