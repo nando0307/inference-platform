@@ -914,7 +914,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         _checkpoint(run_dir, summary, deadline)
         _ensure_before_deadline(deadline)
 
-        from benchmarks.workloads import build_workload
+        from src.workload_spec import build_workload
         workloads = {}
         for name, model in (("small", "Qwen/Qwen2.5-0.5B-Instruct"),
                             ("large", "Qwen/Qwen3-1.7B")):
