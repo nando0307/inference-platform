@@ -329,6 +329,15 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 runner.main("invalid")
             validate.remote.assert_not_called()
 
+    def test_cleanup_reaps_exited_direct_child_before_checking_its_group(self):
+        process = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        time.sleep(0.1)
+        self.assertIsNone(process.returncode)
+        result = runner._cleanup_owned_groups(
+            None, process, {}, deadline=time.monotonic() + 4)
+        self.assertEqual(result["gateway"]["returncode"], 0)
+        self.assertTrue(result["gateway"]["gone"])
+
     def test_deadline_clamps_sleep_and_expires(self):
         with patch.object(runner.time, "monotonic", return_value=10), \
              patch.object(runner.time, "sleep") as sleep:

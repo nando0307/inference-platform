@@ -392,8 +392,13 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
     records = {name: {"pgid": pgid, "term_sent": False, "kill_sent": False,
                       "gone": False} for name, pgid in targets.items()}
     started = time.monotonic()
+    direct_children = {name: process for name, process in
+                       (("protocol", protocol), ("gateway", gateway)) if process is not None}
 
     def state(name):
+        process = direct_children.get(name)
+        if process is not None:
+            process.poll()
         try:
             return _process_group_gone(targets[name])
         except OSError as error:
