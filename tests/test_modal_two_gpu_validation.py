@@ -362,13 +362,30 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertFalse(runner._is_gateway_descendant(leader, [leader], 10))
 
     def test_worker_cleanup_refuses_reused_process_identity(self):
-        row = {"pid": 123, "pgid": 123, "start_ticks": 5, "ownership_status": "verified"}
+        row = {"pid": 123, "pgid": 123, "start_ticks": 5,
+               "owned_members": [{"pid": 124, "pgid": 123, "start_ticks": 7}],
+               "ownership_status": "verified"}
         with patch.object(runner, "_process_group_gone", return_value=False), \
-             patch.object(runner, "_process_start_ticks", return_value=6), \
+             patch.object(runner, "_process_table", return_value=[
+                 {"pid": 124, "pgid": 123, "start_ticks": 8}]), \
+             patch.object(runner, "_process_start_ticks", return_value=8), \
              patch.object(runner.os, "killpg") as killpg:
             runner._cleanup_owned_groups(None, None, {"worker": row},
                                          deadline=time.monotonic() + 1)
         killpg.assert_not_called()
+
+    def test_worker_cleanup_uses_live_verified_descendant_after_leader_exit(self):
+        row = {"pid": 123, "pgid": 123, "start_ticks": 5,
+               "owned_members": [{"pid": 124, "pgid": 123, "start_ticks": 7}],
+               "ownership_status": "verified"}
+        with patch.object(runner, "_process_group_gone", return_value=False), \
+             patch.object(runner, "_process_table", return_value=[
+                 {"pid": 124, "pgid": 123, "start_ticks": 7}]), \
+             patch.object(runner, "_process_start_ticks", return_value=7), \
+             patch.object(runner.os, "killpg") as killpg:
+            runner._cleanup_owned_groups(None, None, {"worker": row},
+                                         deadline=time.monotonic() + 1)
+        self.assertTrue(killpg.called)
 
     def test_startup_failure_and_partial_case_failure_are_never_passes(self):
         startup = {"cases": []}

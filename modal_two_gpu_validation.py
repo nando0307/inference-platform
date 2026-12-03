@@ -407,16 +407,29 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
             return False
 
     def signal_group(name, sig):
-        if name.startswith("worker:"):
-            worker_id = name.split(":", 1)[1]
-            row = worker_processes[worker_id]
-            if (_process_start_ticks(row.get("pid")) != row.get("start_ticks")
-                    or row.get("ownership_status") not in {"observed", "verified"}):
-                records[name]["ownership_status"] = "unknown"
-                return
         if state(name):
             records[name]["gone"] = True
             return
+        if name.startswith("worker:"):
+            worker_id = name.split(":", 1)[1]
+            row = worker_processes[worker_id]
+            if row.get("ownership_status") not in {"observed", "verified"}:
+                records[name]["ownership_status"] = "unknown"
+                return
+            identities = row.get("owned_members", [])
+            live_rows = _process_table(timeout=2)
+            live_members = {(item.get("pid"), item.get("pgid"), item.get("start_ticks"))
+                            for item in live_rows
+                            if type(item.get("pid")) is int and type(item.get("pgid")) is int
+                            and type(item.get("start_ticks")) is int and item["start_ticks"] > 0}
+            if not any(type(item.get("pid")) is int and item["pid"] > 0
+                       and item.get("pgid") == targets[name]
+                       and type(item.get("start_ticks")) is int and item["start_ticks"] > 0
+                       and (item["pid"], targets[name], item["start_ticks"]) in live_members
+                       and _process_start_ticks(item["pid"]) == item["start_ticks"]
+                       for item in identities):
+                records[name]["ownership_status"] = "unknown"
+                return
         try:
             os.killpg(targets[name], sig)
             records[name]["term_sent" if sig == signal.SIGTERM else "kill_sent"] = True
@@ -651,8 +664,20 @@ def _capture_startup_worker_groups(summary, config, process_rows):
                    and _is_gateway_descendant(row, process_rows, summary["gateway"]["pid"])]
         if len(matches) == 1:
             leader = matches[0]
-            workers[worker.id] = {"pid": leader["pid"], "pgid": leader["pgid"],
+            row = workers.setdefault(worker.id, {})
+            identities = {(item["pid"], item["pgid"], item["start_ticks"])
+                          for item in row.get("owned_members", [])}
+            identities.add((leader["pid"], leader["pgid"], leader["start_ticks"]))
+            identities.update((item["pid"], item["pgid"], item["start_ticks"])
+                              for item in process_rows
+                              if item.get("pgid") == leader["pgid"]
+                              and type(item.get("pid")) is int and item["pid"] > 0
+                              and type(item.get("start_ticks")) is int and item["start_ticks"] > 0
+                              and _is_gateway_descendant(item, process_rows, summary["gateway"]["pid"]))
+            workers[worker.id] = {**row, "pid": leader["pid"], "pgid": leader["pgid"],
                                   "start_ticks": leader["start_ticks"],
+                                  "owned_members": [{"pid": pid, "pgid": pgid, "start_ticks": ticks}
+                                                    for pid, pgid, ticks in sorted(identities)],
                                   "gpu_uuid": worker.gpu_uuid,
                                   "ownership_status": "observed"}
     summary["worker_ownership_complete"] = all(
@@ -799,8 +824,18 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                          "source": runtime["source"]}]
             # PID 1 may alias multiple engine processes in the provider namespace.
             # Preserve provider rows without claiming they identify local workers.
+            owned_members = {(item["pid"], item["pgid"], item["start_ticks"])
+                              for item in ownership.get("owned_members", [])}
+            owned_members.update((item["pid"], item["pgid"], item["start_ticks"])
+                                 for item in process_rows
+                                 if item.get("pgid") == pgid
+                                 and type(item.get("pid")) is int and item["pid"] > 0
+                                 and type(item.get("start_ticks")) is int and item["start_ticks"] > 0
+                                 and _is_gateway_descendant(item, process_rows, gateway.pid))
             worker_processes[worker.id] = {
                 "pid": leader, "pgid": pgid, "start_ticks": leader_row["start_ticks"],
+                "owned_members": [{"pid": pid, "pgid": member_pgid, "start_ticks": ticks}
+                                  for pid, member_pgid, ticks in sorted(owned_members)],
                 "ownership_status": "verified",
                 "gpu_compute_processes": assigned, "gpu_uuid": worker.gpu_uuid,
                 "runtime_gpu_evidence": runtime,
