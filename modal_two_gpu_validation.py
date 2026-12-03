@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import signal
 import subprocess
 import sys
@@ -406,6 +407,13 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
             return False
 
     def signal_group(name, sig):
+        if name.startswith("worker:"):
+            worker_id = name.split(":", 1)[1]
+            row = worker_processes[worker_id]
+            if (_process_start_ticks(row.get("pid")) != row.get("start_ticks")
+                    or row.get("ownership_status") not in {"observed", "verified"}):
+                records[name]["ownership_status"] = "unknown"
+                return
         if state(name):
             records[name]["gone"] = True
             return
@@ -510,6 +518,14 @@ def _gpu_processes(timeout=10):
     return rows
 
 
+def _process_start_ticks(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def _process_table(timeout=10):
     output = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,command="], check=True,
                             capture_output=True, text=True, timeout=timeout).stdout
@@ -517,10 +533,32 @@ def _process_table(timeout=10):
     for line in output.splitlines():
         try:
             pid, ppid, pgid, command = line.strip().split(None, 3)
-            rows.append({"pid": int(pid), "ppid": int(ppid), "pgid": int(pgid), "command": command})
+            rows.append({"pid": int(pid), "ppid": int(ppid), "pgid": int(pgid),
+                         "start_ticks": _process_start_ticks(int(pid)), "command": command})
         except (ValueError, TypeError):
             continue
     return rows
+
+
+def _is_gateway_descendant(row, process_rows, gateway_pid):
+    by_pid = {item["pid"]: item for item in process_rows}
+    current = row
+    visited = set()
+    while current and current["pid"] not in visited:
+        if current["pid"] == gateway_pid:
+            return True
+        visited.add(current["pid"])
+        current = by_pid.get(current.get("ppid"))
+    return False
+
+
+def _has_exact_port(command, port):
+    try:
+        args = shlex.split(command)
+    except ValueError:
+        return False
+    return any(args[index] == "--port" and args[index + 1] == str(port)
+               for index in range(len(args) - 1))
 
 
 def _process_groups(timeout=10):
@@ -606,11 +644,15 @@ def _capture_startup_worker_groups(summary, config, process_rows):
             continue
         port = urlsplit(worker.endpoint).port
         matches = [row for row in process_rows
-                   if f"--port {port}" in row.get("command", "")
-                   and type(row.get("pgid")) is int and row["pgid"] > 0]
-        leader = next((row for row in matches if row.get("pid") == row["pgid"]), None)
-        if leader is not None:
+                   if _has_exact_port(row.get("command", ""), port)
+                   and type(row.get("pgid")) is int and row["pgid"] > 0
+                   and row.get("pid") == row.get("pgid")
+                   and type(row.get("start_ticks")) is int
+                   and _is_gateway_descendant(row, process_rows, summary["gateway"]["pid"])]
+        if len(matches) == 1:
+            leader = matches[0]
             workers[worker.id] = {"pid": leader["pid"], "pgid": leader["pgid"],
+                                  "start_ticks": leader["start_ticks"],
                                   "gpu_uuid": worker.gpu_uuid,
                                   "ownership_status": "observed"}
     summary["worker_ownership_complete"] = all(
@@ -732,10 +774,15 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         process_groups = {row["pid"]: row["pgid"] for row in process_rows}
         worker_processes = {}
         for worker in config.workers:
-            port = urlsplit(worker.endpoint).port
+            ownership = summary["worker_processes"].get(worker.id, {})
             leader_row = next((row for row in process_rows
-                               if row["pid"] == row["pgid"]
-                               and f"--port {port}" in row["command"]), None)
+                               if row.get("pid") == ownership.get("pid")
+                               and row.get("pgid") == ownership.get("pgid")
+                               and row.get("start_ticks") == ownership.get("start_ticks")
+                               and row.get("pid") == row.get("pgid")
+                               and _has_exact_port(row.get("command", ""),
+                                                   urlsplit(worker.endpoint).port)
+                               and _is_gateway_descendant(row, process_rows, gateway.pid)), None)
             if leader_row is None:
                 raise RuntimeError(f"Worker {worker.id} has no verifiable owned process group.")
             leader = pgid = leader_row["pid"]
@@ -753,7 +800,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             # PID 1 may alias multiple engine processes in the provider namespace.
             # Preserve provider rows without claiming they identify local workers.
             worker_processes[worker.id] = {
-                "pid": leader, "pgid": pgid, "ownership_status": "verified",
+                "pid": leader, "pgid": pgid, "start_ticks": leader_row["start_ticks"],
+                "ownership_status": "verified",
                 "gpu_compute_processes": assigned, "gpu_uuid": worker.gpu_uuid,
                 "runtime_gpu_evidence": runtime,
                 "provider_pid_mapping": "correlated" if correlated else "unavailable",

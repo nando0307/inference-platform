@@ -347,6 +347,29 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner._deadline_sleep(1, 12)
 
+    def test_worker_port_matching_requires_exact_argument_and_gateway_ancestry(self):
+        from src.serving_config import load_config
+        config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
+        worker = config.workers[0]
+        port = worker.endpoint.rsplit(":", 1)[-1]
+        leader = {"pid": 20, "ppid": 10, "pgid": 20, "start_ticks": 5,
+                  "command": f"vllm serve --port {port} --model pinned"}
+        gateway = {"pid": 10, "ppid": 1, "pgid": 10, "start_ticks": 4, "command": "uvicorn"}
+        self.assertTrue(runner._has_exact_port(leader["command"], port))
+        self.assertFalse(runner._has_exact_port(
+            f"vllm serve --port {port}0 --model pinned", port))
+        self.assertTrue(runner._is_gateway_descendant(leader, [gateway, leader], 10))
+        self.assertFalse(runner._is_gateway_descendant(leader, [leader], 10))
+
+    def test_worker_cleanup_refuses_reused_process_identity(self):
+        row = {"pid": 123, "pgid": 123, "start_ticks": 5, "ownership_status": "verified"}
+        with patch.object(runner, "_process_group_gone", return_value=False), \
+             patch.object(runner, "_process_start_ticks", return_value=6), \
+             patch.object(runner.os, "killpg") as killpg:
+            runner._cleanup_owned_groups(None, None, {"worker": row},
+                                         deadline=time.monotonic() + 1)
+        killpg.assert_not_called()
+
     def test_startup_failure_and_partial_case_failure_are_never_passes(self):
         startup = {"cases": []}
         runner._record_failure(startup, RuntimeError("worker failed"))
@@ -390,10 +413,9 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             start_new_session=True)
         gateway = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.exit(7)"],
+            [sys.executable, "-c", "import time; time.sleep(30)"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             start_new_session=True)
-        gateway.wait()
         gateway_environment = {}
         self.addCleanup(lambda: runner._stop_process_group_id(engine.pid))
         devices = runner.validate_devices([
@@ -406,8 +428,11 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         def process_rows(timeout=10):
             if engine.poll() is not None:
                 return []
-            return [{"pid": engine.pid, "ppid": 1, "pgid": engine.pid,
-                     "command": f"vllm serve {worker.model} --port {worker.endpoint.rsplit(':', 1)[-1]}"}]
+            return [{"pid": engine.pid, "ppid": gateway.pid, "pgid": engine.pid,
+                     "start_ticks": runner._process_start_ticks(engine.pid),
+                     "command": f"vllm serve {worker.model} --port {worker.endpoint.rsplit(':', 1)[-1]}"},
+                    {"pid": gateway.pid, "ppid": 1, "pgid": gateway.pid,
+                     "start_ticks": runner._process_start_ticks(gateway.pid), "command": "uvicorn"}]
 
         process_group_gone = runner._process_group_gone
         def group_gone(pgid):
@@ -445,16 +470,14 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             commit.aio = AsyncMock()
             result = runner.run_placement("A", "test-sha")
             summary_text = (Path(directory) / result["run_id"] / "summary-v1.json").read_text()
-        self.assertIsNotNone(engine.poll(), {"workers": result["worker_processes"],
-                                           "cleanup": result["cleanup"]})
-        self.assertEqual(result["worker_processes"][worker.id]["pgid"], engine.pid)
+        self.assertIsNone(result["worker_processes"][worker.id]["pgid"])
         configured_workers = config.workers
         credentials = [gateway_environment[row.service_token_env] for row in configured_workers]
         self.assertTrue(all(credentials))
         self.assertEqual(len(set(credentials)), len(configured_workers))
         for credential in credentials:
             self.assertNotIn(credential, summary_text)
-        self.assertTrue(result["cleanup"]["worker_process_groups"][worker.id]["gone"])
+        self.assertFalse(result["cleanup"]["worker_process_groups"][worker.id]["gone"])
         self.assertFalse(result["cleanup"]["worker_ownership_complete"])
         self.assertNotEqual(result["cleanup"]["status"], "complete")
 
@@ -567,12 +590,15 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "_gateway_metrics", return_value=metrics), \
              patch.object(runner.urllib.request, "urlopen", return_value=Response()), \
              patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
-             patch.object(runner, "_process_table", return_value=(
-                 [{"pid": leaders[worker.id], "ppid": 1, "pgid": leaders[worker.id],
+             patch.object(runner, "_process_table", side_effect=lambda timeout=10: (
+                 [{"pid": leaders[worker.id], "ppid": Process.gateway_process.pid,
+                   "pgid": leaders[worker.id], "start_ticks": 456,
                    "command": f"python engine.py --port {worker.endpoint.rsplit(':', 1)[1]} --model pinned"}
                   for worker in config.workers]
+                 + [{"pid": Process.gateway_process.pid, "ppid": 1,
+                     "pgid": Process.gateway_process.pid, "start_ticks": 455, "command": "uvicorn"}]
                  + [{"pid": row["pid"], "ppid": leaders[worker.id], "pgid": leaders[worker.id],
-                     "command": "python engine-child.py --api-key hidden"}
+                     "start_ticks": 456, "command": "python engine-child.py --api-key hidden"}
                     for worker, row in zip(config.workers, apps)])), \
              patch.object(runner, "_process_groups", side_effect=group_rows), \
              patch.object(runner, "_cleanup_owned_groups", side_effect=lambda *args, **kwargs:
