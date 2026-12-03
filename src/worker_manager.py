@@ -592,18 +592,13 @@ class MultiWorkerManager:
         uptime = perf_counter() - self.started
         workers = self.snapshot()["workers"]
         for worker_id, row in workers.items():
+            row.pop("active_lease_ids", None)
             ready_at = self.workers[worker_id].ready_at
             row["ready_seconds_after_start"] = (
                 round(ready_at - self.started, 3) if ready_at is not None else None)
             worker = self.workers[worker_id]
             age = perf_counter() - worker.vllm_sample_at if worker.vllm_sample_at is not None else None
             fresh = worker.vllm_ok and age is not None and age <= 2 * self.metrics_interval
-            process = getattr(worker.engine, "process", None)
-            row["process"] = {
-                "pid": process.pid if process is not None else None,
-                "pgid": process.pid if process is not None else None,
-                "running": bool(process is not None and process.poll() is None),
-            }
             row["vllm"] = {
                 "status": "available" if fresh else "stale" if age is not None else "unavailable",
                 "sample_age_seconds": round(age, 3) if age is not None else None,

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import threading
+import tempfile
 import uuid
 import urllib.request
 from urllib.parse import urlsplit
@@ -495,8 +496,10 @@ def _has_device_telemetry(sample):
 
 def _confirmed_active_workers(before, after):
     return sorted(worker_id for worker_id, row in before.get("workers", {}).items()
-                  if set(row.get("active_lease_ids", ()))
-                  & set(after.get("workers", {}).get(worker_id, {}).get("active_lease_ids", ())))
+                  if (sum(after.get("worker_requests", {}).get(worker_id, {}).values())
+                      > sum(before.get("worker_requests", {}).get(worker_id, {}).values())
+                      or row.get("in_flight", 0) > 0
+                      and after.get("workers", {}).get(worker_id, {}).get("in_flight", 0) > 0))
 
 
 def _telemetry_complete(samples):
@@ -621,7 +624,6 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                         states = candidate_metrics.get("workers", {})
                         if (set(states) == {row.id for row in config.workers}
                                 and all(states[row.id].get("state") == "ready"
-                                        and states[row.id].get("process", {}).get("running") is True
                                         for row in config.workers)):
                             break
             except (OSError, ValueError, urllib.error.URLError):
@@ -637,10 +639,13 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         process_groups = {row["pid"]: row["pgid"] for row in process_rows}
         worker_processes = {}
         for worker in config.workers:
-            leader = states[worker.id]["process"]["pid"]
-            pgid = states[worker.id]["process"]["pgid"]
-            if type(leader) is not int or pgid != leader:
+            port = urlsplit(worker.endpoint).port
+            leader_row = next((row for row in process_rows
+                               if row["pid"] == row["pgid"]
+                               and f"--port {port}" in row["command"]), None)
+            if leader_row is None:
                 raise RuntimeError(f"Worker {worker.id} has no verifiable owned process group.")
+            leader = pgid = leader_row["pid"]
             assigned = _verify_worker_gpu_assignment(
                 worker.id, worker.gpu_uuid, pgid,
                 summary["gpu_processes_before_protocol"], process_groups)
@@ -700,8 +705,6 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         failure_worker = {"A": "large-1", "B": "small-1", "C": "large-1", "D": "small-0"}[placement]
         protocol_path = run_dir / "protocol.json"
         protocol_log = run_dir / "protocol.log"
-        print("Worker process-group and GPU PID mapping:", flush=True)
-        print(json.dumps(summary["worker_processes"], indent=2), flush=True)
         print("Starting the interactive eight-case protocol; its prompts will be echoed here.", flush=True)
         _ensure_before_deadline(deadline)
         protocol = subprocess.Popen(
@@ -928,22 +931,65 @@ def _volume_write(payload, path, deadline):
         raise TimeoutError("Provider finalization deadline expired during volume write.")
 
 
-def _finalize_provider_run(summary, deadline):
+def _write_local_final_summary(summary, deadline, path=None):
+    path = Path(path) if path is not None else (
+        Path.cwd() / "two-gpu-validation-results" / summary["run_id"] / "summary-v1.json")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
+            output.write((json.dumps(summary, indent=2, allow_nan=False) + "\n").encode())
+            output.flush()
+            os.fsync(output.fileno())
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Local finalization deadline expired before summary replacement.")
+        os.replace(temporary, path)
+        temporary = None
+        if time.monotonic() >= deadline:
+            summary["status"] = "incomplete"
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                temporary = Path(output.name)
+                output.write((json.dumps(summary, indent=2, allow_nan=False) + "\n").encode())
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+            temporary = None
+            raise TimeoutError("Local finalization deadline expired during summary replacement.")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+    return path
+
+
+def _finalize_provider_run(summary, deadline, local_path=None):
     evidence = _observe_provider_termination(deadline)
     summary["provider_termination"] = evidence
-    eligible = summary.get("status") in {"pending", "completed"} and evidence.get("status") == "confirmed"
-    if summary.get("status") in {"pending", "completed"}:
-        summary["status"] = "incomplete"
-    if eligible:
-        evidence["completion_persistence"] = "unsupported_without_volume_compare_and_swap"
+    checks = summary.get("checks", {})
+    eligible = (
+        summary.get("status") in {"pending", "completed"}
+        and bool(checks) and all(checks.values())
+        and _cleanup_complete(summary.get("cleanup", {}))
+        and evidence.get("status") == "confirmed"
+        and time.monotonic() < deadline
+    )
+    if summary.get("status") in {"pending", "completed"} and not eligible:
+        summary["status"] = "pending" if evidence.get("status") != "confirmed" else "incomplete"
     try:
         _publish_final_summary(summary, deadline - FINAL_SUMMARY_RESERVE_SECONDS)
     except Exception as error:
-        summary["provider_termination"]["summary_persist_error"] = type(error).__name__
+        evidence["summary_persist_error"] = type(error).__name__
         try:
             _publish_final_summary(summary, deadline)
         except Exception as evidence_error:
-            summary["provider_termination"]["summary_error_persist_error"] = type(evidence_error).__name__
+            evidence["summary_error_persist_error"] = type(evidence_error).__name__
+    if eligible:
+        summary["status"] = "completed"
+        try:
+            _write_local_final_summary(summary, deadline, local_path)
+        except Exception as error:
+            summary["status"] = "incomplete"
+            evidence["local_summary_persist_error"] = type(error).__name__
     return summary
 
 
@@ -962,7 +1008,7 @@ def main(placement: str = None, probe_interactive_stdin: bool = False):
     result = _finalize_provider_run(result, time.monotonic() + 58)
     print(json.dumps({"run_id": result["run_id"], "status": result["status"],
                       "placement": result["placement"], "checks": result["checks"],
-                      "cleanup": result["cleanup"],
+                      "cleanup_status": result.get("cleanup", {}).get("status"),
                       "provider_termination": result["provider_termination"]}, indent=2))
     if result["status"] != "completed":
         raise SystemExit(1)

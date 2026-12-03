@@ -554,6 +554,8 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(gpu0), 1)
         self.assertIn(LOW_MODEL, metrics["models"])
         self.assertNotIn("request_id", str(metrics))
+        self.assertTrue(all("active_lease_ids" not in row and "process" not in row
+                            for row in metrics["workers"].values()))
 
 
     async def test_bounded_vllm_poll_keeps_unknown_and_stale_values_null(self):

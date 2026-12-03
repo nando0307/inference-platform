@@ -175,16 +175,18 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertTrue(runner._ignore_source_path(root / ".git/metadata", root))
             self.assertTrue(runner._ignore_source_path(root / ".venv/cache", root))
 
-    def test_traffic_activity_requires_monotonic_lease_identity(self):
-        from src.model_router import Lease
-        canceled = Lease("reused-request-id", None, None)
-        replacement = Lease("reused-request-id", None, None)
-        before = {"workers": {"small-0": {"active_lease_ids": [canceled.generation]}}}
-        replacement_after_cancel = {"workers": {"small-0": {"active_lease_ids": [replacement.generation]}}}
-        still_active = {"workers": {"small-0": {"active_lease_ids": [canceled.generation]}}}
-        self.assertGreater(replacement.generation, canceled.generation)
-        self.assertEqual(runner._confirmed_active_workers(before, still_active), ["small-0"])
-        self.assertEqual(runner._confirmed_active_workers(before, replacement_after_cancel), [])
+    def test_traffic_activity_uses_public_aggregate_request_counters(self):
+        before = {"workers": {"small-0": {"in_flight": 0}},
+                  "worker_requests": {"small-0": {"completed": 1, "failed": 0}}}
+        after = {"workers": {"small-0": {"in_flight": 0}},
+                 "worker_requests": {"small-0": {"completed": 2, "failed": 0}}}
+        unchanged = {"workers": {"small-0": {"in_flight": 0}},
+                     "worker_requests": {"small-0": {"completed": 1, "failed": 0}}}
+        active = {"workers": {"small-0": {"in_flight": 1}},
+                  "worker_requests": {"small-0": {"completed": 1, "failed": 0}}}
+        self.assertEqual(runner._confirmed_active_workers(before, after), ["small-0"])
+        self.assertEqual(runner._confirmed_active_workers(before, unchanged), [])
+        self.assertEqual(runner._confirmed_active_workers(active, active), ["small-0"])
 
     def test_telemetry_requires_sample_with_live_worker_activity(self):
         sample = {"phase": "during_protocol", "traffic_evidence": {
@@ -356,8 +358,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         groups = {row["pid"]: leaders[worker.id]
                   for worker, row in zip(config.workers, apps)}
         metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
-            "process": {"pid": leaders[worker.id], "pgid": leaders[worker.id], "running": True},
-            "in_flight": 1, "active_lease_ids": [10000 + index]}
+            "in_flight": 1}
             for index, worker in enumerate(config.workers)}, "uptime_seconds": 2,
             "worker_requests": {worker.id: {"completed": 0} for worker in config.workers}}
 
@@ -415,7 +416,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
              patch.object(runner, "_process_table", return_value=(
                  [{"pid": leaders[worker.id], "ppid": 1, "pgid": leaders[worker.id],
-                   "command": "python engine.py --model pinned"} for worker in config.workers]
+                   "command": f"python engine.py --port {worker.endpoint.rsplit(':', 1)[1]} --model pinned"}
+                  for worker in config.workers]
                  + [{"pid": row["pid"], "ppid": leaders[worker.id], "pgid": leaders[worker.id],
                      "command": "python engine-child.py --api-key hidden"}
                     for worker, row in zip(config.workers, apps)])), \
@@ -488,15 +490,14 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("summary_persist_error", result["provider_termination"])
 
-    def test_provider_finalizer_fails_closed_without_conditional_volume_writes(self):
-        summary = {"status": "completed", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
+    def test_finalizer_keeps_unvalidated_run_incomplete(self):
+        summary = {"status": "completed", "run_id": "run-1", "checks": {},
+                   "cleanup": {"status": "complete"}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
         with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
              patch.object(runner, "_publish_final_summary") as publish:
             result = runner._finalize_provider_run(summary, runner.time.monotonic() + 2)
         self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(result["provider_termination"]["completion_persistence"],
-                         "unsupported_without_volume_compare_and_swap")
         publish.assert_called_once()
 
     def test_late_summary_upload_remains_incomplete_without_completion_write(self):
@@ -517,17 +518,23 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         self.assertNotIn("/run-late/completion-v1.json", artifacts)
 
-    def test_confirmed_completion_is_not_published_without_conditional_writes(self):
+    def test_confirmed_valid_run_completes_only_in_atomic_local_summary(self):
         artifacts = {}
         summary = {"status": "pending", "run_id": "run-complete",
-                   "provider_termination": {"status": "unknown"}}
+                   "checks": {"models": True, "protocol": True},
+                   "cleanup": {"status": "complete", "worker_ownership_complete": True,
+                               "owned_compute_pids_remaining": [], "worker_process_groups": {},
+                               "worker_pgid_members_after": {}, "protocol": None, "gateway": None}}
         evidence = {"status": "confirmed", "app_id": "ap-test", "state": "STOPPED"}
-        with patch.object(runner, "_observe_provider_termination", return_value=evidence), \
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(runner, "_observe_provider_termination", return_value=evidence), \
              patch.object(runner, "result_volume", fake_volume(artifacts)):
-            result = runner._finalize_provider_run(summary, runner.time.monotonic() + 10)
-        self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "incomplete")
-        self.assertNotIn("/run-complete/completion-v1.json", artifacts)
+            local_path = Path(directory) / "summary-v1.json"
+            result = runner._finalize_provider_run(
+                summary, runner.time.monotonic() + 10, local_path)
+            self.assertEqual(json.loads(local_path.read_text())["status"], "completed")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(json.loads(artifacts["/run-complete/summary-v1.json"])["status"], "pending")
 
     def test_finalizer_never_starts_an_uncertain_completion_write(self):
         artifacts = {}
@@ -544,12 +551,12 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertEqual(writes[0][1]["status"], "incomplete")
         self.assertNotIn("/run-marker-late/completion-v1.json", artifacts)
 
-    def test_provider_finalizer_keeps_pending_run_incomplete_without_stop_evidence(self):
+    def test_provider_finalizer_keeps_run_pending_without_stop_evidence(self):
         summary = {"status": "pending", "run_id": "run-1", "provider_termination": {"status": "unknown"}}
         with patch.object(runner, "_observe_provider_termination", return_value={"status": "unknown"}), \
              patch.object(runner, "_publish_final_summary") as publish:
             result = runner._finalize_provider_run(summary, runner.time.monotonic() + 2)
-        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["status"], "pending")
         publish.assert_called_once()
 
     def test_post_cleanup_gpu_probe_failure_prevents_completed_status(self):

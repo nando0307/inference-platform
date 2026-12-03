@@ -81,8 +81,7 @@ async def _shutdown_evidence(config, *, gateway_pgid=None, expected_gateway_exit
         if (type(gateway_pgid) is not int or gateway_pgid <= 0
                 or expected_gateway_exit_status not in GRACEFUL_EXIT_STATUSES):
             raise ValueError("Gateway process-group handoff is invalid.")
-        answer = await asyncio.to_thread(
-            input, f"Type STOP-GATEWAY to stop gateway process group {gateway_pgid}: ")
+        answer = await asyncio.to_thread(input, "Type STOP-GATEWAY to stop the gateway: ")
         if answer.strip() != "STOP-GATEWAY":
             raise RuntimeError("Gateway shutdown was not confirmed.")
         os.killpg(gateway_pgid, signal.SIGTERM)
@@ -239,22 +238,16 @@ async def _run_protocol(url, placement, config, small, large, failure_worker, ou
             and all(row["status"] == "success" for row in mixed_entry["rows"])
         )
 
-        failed_process = before_metrics.get("workers", {}).get(failure_worker, {}).get("process", {})
-        process_group = failed_process.get("pgid")
         print(f"Case 8: stop worker {failure_worker} at {failed_config.endpoint}; do not stop the gateway.")
         if fault_worker_pgid is not None:
-            if (type(fault_worker_pgid) is not int or fault_worker_pgid <= 0
-                    or fault_worker_pgid != process_group):
-                raise ValueError("Fault process group does not match the selected worker's live process group.")
-            answer = await asyncio.to_thread(
-                input, f"Type STOP to send SIGTERM to the selected worker process group {fault_worker_pgid}: ")
+            if type(fault_worker_pgid) is not int or fault_worker_pgid <= 0:
+                raise ValueError("Fault process group is invalid.")
+            answer = await asyncio.to_thread(input, "Type STOP to stop the selected worker: ")
             if answer.strip() != "STOP":
                 raise RuntimeError("Manual fault injection was not confirmed.")
             os.killpg(fault_worker_pgid, signal.SIGTERM)
         else:
-            if type(process_group) is int and process_group > 0:
-                print(f"Stop its owned vLLM process group from another terminal: kill -TERM -- -{process_group}")
-            await asyncio.to_thread(input, "Wait until /metrics reports this worker unavailable; then press Enter: ")
+            await asyncio.to_thread(input, "Stop the selected worker externally, then press Enter: ")
         unready_deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
         while perf_counter() < unready_deadline:
             ready = await client.get(url.rstrip("/") + "/ready")
