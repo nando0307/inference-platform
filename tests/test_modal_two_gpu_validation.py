@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import io
 import json
@@ -71,7 +72,8 @@ def fake_volume(artifacts, on_write=None, on_enter=None):
         def put(self, data, path):
             payload = data.read()
             artifacts[path] = payload
-            if on_write: on_write(path, payload)
+            if on_write:
+                on_write(path, payload)
         async def put_async(self, data, path):
             self.put(data, path)
 
@@ -361,8 +363,6 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         leaders = {row.id: 1001 + index for index, row in enumerate(config.workers)}
         apps = [{"pid": 2001 + index, "gpu_uuid": worker.gpu_uuid, "process_name": "python"}
                 for index, worker in enumerate(config.workers)]
-        groups = {row["pid"]: leaders[worker.id]
-                  for worker, row in zip(config.workers, apps)}
         metrics = {"workers": {worker.id: {"state": "ready", "ready_seconds_after_start": 1,
             "in_flight": 1}
             for index, worker in enumerate(config.workers)}, "uptime_seconds": 2,
