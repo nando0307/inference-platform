@@ -99,7 +99,8 @@ class WorkerLaunchTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"data": [{"id": worker.model}]}, request=request)
 
         with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(os.environ, {"INFERENCE_WORKER_STARTUP_LOGS": "1"}), \
+                patch.dict(os.environ, {"INFERENCE_WORKER_STARTUP_LOGS": "1",
+                                       worker.service_token_env: "worker-service-secret"}), \
                 patch("src.vllm_engine.subprocess.Popen", fake_popen), \
                 patch("src.vllm_engine.stop_process_group", return_value={
                     "stopped": True, "forced": False, "error": None}), \
