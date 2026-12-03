@@ -9,7 +9,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.gpu_runtime_evidence import (
-    RuntimeEvidenceExtension, current_cuda_identity, verify_runtime_evidence,
+    RuntimeEvidenceExtension, current_cuda_identity, runtime_evidence_diagnostics,
+    verify_runtime_evidence,
 )
 from src.vllm_engine import LOW_MODEL, MODEL_SPECS
 
@@ -94,6 +95,43 @@ class RuntimeEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             Path(directory, '127.json').write_text(json.dumps(self.record))
             self.assertEqual(self.verify(directory)['pid'], 127)
+
+    def test_runtime_identity_conflict_reports_safe_mismatched_fields(self):
+        diagnostic = runtime_evidence_diagnostics(
+            {**self.record, 'revision': 'unexpected', 'nonce': 'do-not-persist'},
+            self.worker, 'launch-1', 30)
+        self.assertEqual(diagnostic['mismatched_fields'], ['revision'])
+        self.assertFalse(diagnostic['nonce_matches'])
+        self.assertNotIn('do-not-persist', json.dumps(diagnostic))
+        with tempfile.TemporaryDirectory() as directory:
+            Path(directory, '127.json').write_text(json.dumps(
+                {**self.record, 'revision': 'unexpected', 'nonce': 'wrong'}))
+            with self.assertRaisesRegex(RuntimeError, r'fields: revision, nonce'):
+                self.verify(directory)
+
+    def test_vllm_resolved_cache_snapshot_matches_its_pinned_model_id(self):
+        from modal_hf_cache import snapshot_path
+
+        with tempfile.TemporaryDirectory() as directory:
+            cache_root = Path(directory) / 'cache'
+            snapshot = snapshot_path(
+                cache_root, self.worker.model, MODEL_SPECS[self.worker.model]['revision'])
+            snapshot.mkdir(parents=True)
+            evidence_dir = Path(directory) / 'evidence'
+            evidence_dir.mkdir()
+            record = {**self.record, 'model': str(snapshot.resolve())}
+            Path(evidence_dir, '127.json').write_text(json.dumps(record))
+            with patch('modal_hf_cache.HF_HOME', cache_root), \
+                    patch('src.gpu_runtime_evidence.process_start_ticks', return_value=456):
+                diagnostic = runtime_evidence_diagnostics(record, self.worker, 'launch-1', 30)
+                self.assertEqual(diagnostic['mismatched_fields'], [])
+                self.assertEqual(diagnostic['observed']['model'], self.worker.model)
+                self.assertEqual(verify_runtime_evidence(
+                    evidence_dir, self.worker, 'launch-1', 30, self.rows)['pid'], 127)
+
+                wrong = {**record, 'model': str(Path(directory) / 'different-model')}
+                diagnostic = runtime_evidence_diagnostics(wrong, self.worker, 'launch-1', 30)
+                self.assertEqual(diagnostic['mismatched_fields'], ['model'])
 
     def test_rejects_stale_foreign_missing_duplicate_and_malformed_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

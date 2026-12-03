@@ -855,10 +855,26 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             if leader_row is None:
                 raise RuntimeError(f"Worker {worker.id} has no verifiable owned process group.")
             leader = pgid = leader_row["pid"]
-            from src.gpu_runtime_evidence import verify_runtime_evidence
-            runtime = verify_runtime_evidence(
-                run_dir / "gpu-runtime" / worker.id, worker,
-                child_env["INFERENCE_GPU_EVIDENCE_NONCE"], pgid, process_rows)
+            from src.gpu_runtime_evidence import (
+                runtime_evidence_diagnostics, verify_runtime_evidence,
+            )
+            runtime_evidence_dir = run_dir / "gpu-runtime" / worker.id
+            try:
+                runtime = verify_runtime_evidence(
+                    runtime_evidence_dir, worker,
+                    child_env["INFERENCE_GPU_EVIDENCE_NONCE"], pgid, process_rows)
+            except (OSError, ValueError, RuntimeError) as error:
+                evidence_paths = list(runtime_evidence_dir.glob("*.json"))
+                if len(evidence_paths) == 1 and evidence_paths[0].stat().st_size <= 4096:
+                    try:
+                        record = json.loads(evidence_paths[0].read_text(encoding="utf-8"))
+                        summary.setdefault("runtime_identity_diagnostics", {})[worker.id] = (
+                            runtime_evidence_diagnostics(
+                                record, worker, child_env["INFERENCE_GPU_EVIDENCE_NONCE"], pgid))
+                        _checkpoint(run_dir, summary, deadline)
+                    except (OSError, ValueError, RuntimeError):
+                        pass
+                raise error
             raw_gpu_rows = summary["gpu_processes_before_protocol"]
             correlated = [row for row in raw_gpu_rows if process_groups.get(row["pid"]) == pgid]
             if correlated:

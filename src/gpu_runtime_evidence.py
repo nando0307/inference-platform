@@ -70,6 +70,45 @@ class RuntimeEvidenceExtension:
                 temporary.unlink(missing_ok=True)
 
 
+def _runtime_model_matches(observed_model, worker, revision):
+    if observed_model == worker.model:
+        return True
+    if not isinstance(observed_model, str):
+        return False
+    try:
+        from modal_hf_cache import HF_HOME, snapshot_path
+
+        expected_path = snapshot_path(HF_HOME, worker.model, revision).resolve(strict=True)
+        return Path(observed_model).resolve(strict=True) == expected_path
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def runtime_evidence_diagnostics(record, worker, nonce, pgid):
+    """Return bounded, non-secret comparison evidence for a rejected record."""
+    from .vllm_engine import MODEL_SPECS
+
+    expected = {"schema_version": 1, "source": "vllm_initialized_cuda_context",
+                "worker_id": worker.id, "model": worker.model,
+                "revision": MODEL_SPECS[worker.model]["revision"],
+                "pgid": pgid, "visible_device_count": 1,
+                "cuda_ordinal": 0, "gpu_uuid": worker.gpu_uuid}
+    actual_keys = tuple(expected)
+    observed = {key: record.get(key) for key in actual_keys} if isinstance(record, dict) else {}
+    model_matches = isinstance(record, dict) and _runtime_model_matches(
+        record.get("model"), worker, expected["revision"])
+    # Normalize an exact, resolved cache snapshot back to its pinned model ID.
+    # Do not persist arbitrary filesystem paths or Modal volume identifiers.
+    observed["model"] = worker.model if model_matches else "<unrecognized>"
+    mismatches = [key for key, value in expected.items()
+                  if type(observed.get(key)) is not type(value) or observed.get(key) != value]
+    # Deliberately omit the per-run nonce and all arbitrary record fields.
+    return {"worker": worker.id, "mismatched_fields": mismatches,
+            "expected": expected, "observed": observed,
+            "nonce_matches": isinstance(record, dict) and
+            type(record.get("nonce")) is str and record.get("nonce") == nonce}
+
+
 def verify_runtime_evidence(directory, worker, nonce, pgid, process_rows):
     paths = list(Path(directory).glob("*.json"))
     if len(paths) != 1:
@@ -78,15 +117,23 @@ def verify_runtime_evidence(directory, worker, nonce, pgid, process_rows):
     if path.stat().st_size > 4096:
         raise RuntimeError("Runtime GPU evidence record is oversized.")
     record = json.loads(path.read_text())
+    if not isinstance(record, dict):
+        raise RuntimeError("Runtime GPU evidence record must contain a JSON object.")
+    diagnostics = runtime_evidence_diagnostics(record, worker, nonce, pgid)
     required = {"schema_version": 1, "source": "vllm_initialized_cuda_context",
-                "worker_id": worker.id, "model": worker.model,
+                "worker_id": worker.id,
+                "revision": diagnostics["expected"]["revision"],
                 "nonce": nonce, "pgid": pgid, "visible_device_count": 1,
                 "cuda_ordinal": 0, "gpu_uuid": worker.gpu_uuid}
-    from .vllm_engine import MODEL_SPECS
-    required["revision"] = MODEL_SPECS[worker.model]["revision"]
-    if any(type(record.get(key)) is not type(value) or record[key] != value
-           for key, value in required.items()):
-        raise RuntimeError(f"Worker {worker.id} runtime GPU identity conflicts with placement.")
+    fields = list(diagnostics["mismatched_fields"])
+    for key, value in required.items():
+        if type(record.get(key)) is not type(value) or record.get(key) != value:
+            if key not in fields:
+                fields.append(key)
+    if fields:
+        raise RuntimeError(
+            f"Worker {worker.id} runtime GPU identity conflicts with placement "
+            f"(fields: {', '.join(fields) or 'unknown'}).")
     by_pid = {row["pid"]: row for row in process_rows}
     pid = record.get("pid")
     if type(pid) is not int or pid <= 1 or pid not in by_pid:

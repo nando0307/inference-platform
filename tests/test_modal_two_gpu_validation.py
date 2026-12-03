@@ -566,7 +566,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
 
     def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0,
                              post_cleanup_probe_failure=False, provider_alias=False, startup_unavailable=False,
-                             provider_conflict=False):
+                             provider_conflict=False, runtime_model_override=None):
         from src.serving_config import load_config
         config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
         leaders = {row.id: 1001 + index for index, row in enumerate(config.workers)}
@@ -614,7 +614,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                         evidence_dir = Path(env["INFERENCE_GPU_EVIDENCE_ROOT"]) / worker.id
                         evidence_dir.mkdir(parents=True)
                         record = {"schema_version": 1, "source": "vllm_initialized_cuda_context",
-                                  "worker_id": worker.id, "model": worker.model,
+                                  "worker_id": worker.id,
+                                  "model": runtime_model_override or worker.model,
                                   "revision": runner_config_revision(worker.model),
                                   "nonce": env["INFERENCE_GPU_EVIDENCE_NONCE"],
                                   "pid": apps[index]["pid"], "ppid": leaders[worker.id],
@@ -738,6 +739,18 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertEqual(row["provider_pid_mapping"], "unavailable")
             self.assertNotEqual(row["runtime_gpu_evidence"]["pid"], 1)
         self.assertNotIn(1, result["owned_compute_pids"])
+
+    def test_runtime_identity_mismatch_is_checkpointed_without_nonce(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(
+                directory, runtime_model_override="/not-the-pinned-model-snapshot")
+            saved = json.loads((Path(directory) / result["run_id"] / "summary-v1.json").read_text())
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("fields: model", result["error"]["message"])
+        diagnostic = saved["runtime_identity_diagnostics"]["small-0"]
+        self.assertEqual(diagnostic["mismatched_fields"], ["model"])
+        self.assertTrue(diagnostic["nonce_matches"])
+        self.assertNotIn('"nonce"', json.dumps(diagnostic))
 
     def test_provider_correlated_wrong_gpu_is_not_overridden_by_runtime_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
