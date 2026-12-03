@@ -200,6 +200,7 @@ class MultiWorkerManager:
                 "queue_capacity": self.config.queue_capacity_per_worker, "error": w.last_error,
                 "startup_error": w.startup_error,
                 "startup_ms": getattr(w.engine, "metadata", {}).get("startup_ms"),
+                "startup_log": w.engine.startup_log() if hasattr(w.engine, "startup_log") else "",
             } for w in self.workers.values()},
         }
 

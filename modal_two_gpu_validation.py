@@ -660,7 +660,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         token = uuid.uuid4().hex
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python",
-                     "INFERENCE_WORKER_LOG_DIR": str(run_dir / "engine-logs")}
+                     "INFERENCE_WORKER_STARTUP_LOGS": "1"}
         gateway_log = run_dir / "gateway.log"
         _ensure_before_deadline(deadline)
         summary["worker_ownership_complete"] = False
@@ -855,11 +855,12 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             except Exception as ownership_error:
                 summary["worker_ownership_error"] = type(ownership_error).__name__
         _record_failure(summary, error)
-        engine_log_dir = run_dir / "engine-logs"
-        if engine_log_dir.is_dir():
-            summary["engine_logs"] = {
-                path.stem: _tail(path) for path in sorted(engine_log_dir.glob("*.log"))
-            }
+        if gateway is not None and locals().get("token"):
+            try:
+                summary["startup_metrics"] = _gateway_metrics(
+                    token, timeout=max(0.1, min(5, deadline - time.monotonic())))
+            except (OSError, ValueError, urllib.error.URLError):
+                pass
         cleanup_deadline = time.monotonic() + 58
         try:
             _checkpoint(run_dir, summary, min(cleanup_deadline, time.monotonic() + 2))

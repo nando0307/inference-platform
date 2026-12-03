@@ -405,6 +405,13 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 return engine.poll() is not None
             return process_group_gone(pgid)
 
+        cleanup_owned_groups = runner._cleanup_owned_groups
+        def verify_checkpoint_before_cleanup(*args, **kwargs):
+            saved = json.loads(next(Path(directory).glob("*/summary-v1.json")).read_text())
+            self.assertEqual(saved["startup_metrics"]["workers"]["small-0"]["startup_log"],
+                             "worker failed after loading checkpoint")
+            return cleanup_owned_groups(*args, **kwargs)
+
         with tempfile.TemporaryDirectory() as directory, \
              patch.object(runner, "RUN_ROOT", Path(directory)), \
              patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
@@ -414,8 +421,11 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(sys, "stdin", types.SimpleNamespace(isatty=lambda: True)), \
              patch.object(runner, "_gpu_snapshot", side_effect=[(devices, environment),
                                                                    (devices, environment)]), \
+             patch.object(runner, "_gateway_metrics", return_value={"workers": {
+                 "small-0": {"startup_log": "worker failed after loading checkpoint"}}}), \
              patch.object(runner, "_process_table", side_effect=process_rows), \
              patch.object(runner, "_process_group_gone", side_effect=group_gone), \
+             patch.object(runner, "_cleanup_owned_groups", side_effect=verify_checkpoint_before_cleanup), \
              patch.object(runner, "_process_groups", side_effect=lambda timeout=10: (
                  {engine.pid: engine.pid} if engine.poll() is None else {})), \
              patch.object(runner, "_gpu_processes", return_value=[]), \

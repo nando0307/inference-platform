@@ -3,10 +3,11 @@
 import asyncio
 import hashlib
 import os
+import re
 import signal
 import socket
 import subprocess
-from pathlib import Path
+import threading
 from collections import deque
 from importlib.metadata import version
 from time import perf_counter, sleep
@@ -18,6 +19,7 @@ MODEL_SPECS = {
     HIGH_MODEL: {"revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e", "thinking": False},
 }
 ENGINE_VERSION = "0.33.0"
+STARTUP_LOG_BYTES = 16_384
 
 
 def stop_process_group(process, *, terminate_seconds=10, kill_seconds=5):
@@ -82,7 +84,9 @@ class VLLMEngine:
         self.on_spawn = None
         self.events = deque(maxlen=256)
         self.metadata = {}
-        self._log_file = None
+        self._startup_log = bytearray()
+        self._startup_log_lock = threading.Lock()
+        self._log_thread = None
         self._tokenizers = {}
         self._tokenizer_lock = asyncio.Lock()
         self._stop_lock = asyncio.Lock()
@@ -199,14 +203,14 @@ class VLLMEngine:
                 )},
             }
             popen_options = {"start_new_session": True, "env": child_env}
-            log_dir = os.environ.get("INFERENCE_WORKER_LOG_DIR")
-            if self.worker is not None and log_dir:
-                log_path = Path(log_dir) / f"{self.worker.id}.log"
-                log_path.parent.mkdir(parents=True, exist_ok=True)
-                self._log_file = log_path.open("ab", buffering=0)
-                popen_options.update(stdout=self._log_file, stderr=subprocess.STDOUT)
-                self.metadata["log_path"] = str(log_path)
+            capture_logs = self.worker is not None and os.environ.get("INFERENCE_WORKER_STARTUP_LOGS")
+            if capture_logs:
+                popen_options.update(stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.process = subprocess.Popen(command, **popen_options)
+            if capture_logs:
+                self._log_thread = threading.Thread(target=self._drain_startup_log,
+                                                    args=(self.process.stdout,), daemon=True)
+                self._log_thread.start()
             if self.on_spawn is not None:
                 self.on_spawn(self.process)
             auth = {"authorization": f"Bearer {token}"} if token else {}
@@ -239,21 +243,41 @@ class VLLMEngine:
         async with self._stop_lock:
             if self.process is None:
                 self.model = None
-                self._close_log_file()
                 return
             process, model = self.process, self.model
             self._event("unload_started", model=model, pid=process.pid)
             cleanup = await asyncio.to_thread(stop_process_group, process)
             self.metadata["cleanup"] = cleanup
             self._event("unload_finished", model=model, pid=process.pid, **cleanup)
-            self._close_log_file()
+            if self._log_thread is not None:
+                self._log_thread.join(timeout=1)
+                self._log_thread = None
             if cleanup["stopped"]:
                 self.process = None
                 self.model = None
             if not cleanup["stopped"] or cleanup["forced"] or cleanup["error"]:
                 raise RuntimeError("Engine process group did not stop cleanly.")
 
-    def _close_log_file(self):
-        if self._log_file is not None:
-            self._log_file.close()
-            self._log_file = None
+    def startup_log(self):
+        with self._startup_log_lock:
+            return self._startup_log.decode("utf-8", errors="replace")
+
+    def _drain_startup_log(self, pipe):
+        while True:
+            line = pipe.readline(STARTUP_LOG_BYTES + 1)
+            if not line:
+                return
+            if len(line) > STARTUP_LOG_BYTES:
+                while line and not line.endswith(b"\n"):
+                    line = pipe.readline(STARTUP_LOG_BYTES + 1)
+                continue
+            text = line.decode("utf-8", errors="replace")
+            text = re.sub(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", text)
+            text = re.sub(r"(?i)(token|secret|password|api[-_]?key)([=: ]+)[^\s,;]+",
+                          r"\1\2[REDACTED]", text)
+            text = re.sub(r"(?i)(--?(?:api[-_]key|token|secret|password)(?:=|\s+))\S+",
+                          r"\1[REDACTED]", text)
+            encoded = text.encode("utf-8")[-STARTUP_LOG_BYTES:]
+            with self._startup_log_lock:
+                self._startup_log.extend(encoded)
+                del self._startup_log[:-STARTUP_LOG_BYTES]

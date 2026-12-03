@@ -553,7 +553,9 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
     async def test_metrics_deduplicate_physical_device_and_leave_unavailable_unknown(self):
         manager = MultiWorkerManager(self.config("B"), engine_factory=FakeEngine)
         self.addAsyncCleanup(manager.shutdown)
+        manager.workers["small-0"].engine.startup_log = lambda: "worker startup diagnostic"
         metrics = manager.metrics()
+        self.assertEqual(metrics["workers"]["small-0"]["startup_log"], "worker startup diagnostic")
         self.assertEqual(len(metrics["physical_gpus"]), 2)
         self.assertTrue(all(row["utilization_percent"] is None for row in metrics["physical_gpus"]))
         gpu0 = [row for row in metrics["physical_gpus"] if row["physical_gpu_uuid"].endswith("0001")]
