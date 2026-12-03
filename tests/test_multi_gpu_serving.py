@@ -1,5 +1,6 @@
 import asyncio
 import json
+import socket
 import tempfile
 import threading
 import types
@@ -158,6 +159,35 @@ class ProtocolArtifactTests(unittest.TestCase):
 
             self.assertEqual(len(errors), 1)
             self.assertIn(json.loads(path.read_text()), artifacts)
+
+
+class RunnerControlTests(unittest.TestCase):
+    def test_private_runner_action_uses_bounded_json_line_exchange(self):
+        parent, child = socket.socketpair()
+        received = []
+        def reply():
+            received.append(parent.recv(1024))
+            parent.sendall(b'{"ok":true,"exit_status":-15}\n')
+        thread = threading.Thread(target=reply)
+        thread.start()
+        try:
+            result = protocol._runner_action(child.fileno(), "stop_gateway")
+            self.assertEqual(result, {"ok": True, "exit_status": -15})
+            self.assertEqual(json.loads(received[0]), {"action": "stop_gateway"})
+        finally:
+            child.close()
+            parent.close()
+            thread.join(timeout=2)
+
+    def test_legacy_arbitrary_pgid_options_are_rejected(self):
+        with patch("sys.argv", ["multi_gpu_serving", "--url", "http://127.0.0.1:8000",
+                                 "--config", "serving.json", "--small-workload", "small.json",
+                                 "--large-workload", "large.json", "--failure-worker", "small-0",
+                                 "--output", "protocol.json", "--fault-worker-pgid", "123"]), \
+             patch.object(protocol, "load_config") as load_config:
+            with self.assertRaises(SystemExit):
+                protocol.main()
+            load_config.assert_not_called()
 
 
 class FailurePartitionTests(unittest.TestCase):

@@ -347,6 +347,32 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 runner._deadline_sleep(1, 12)
 
+    def test_runner_gateway_action_uses_observed_owned_process_exit(self):
+        gateway = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                   start_new_session=True)
+        try:
+            result = runner._handle_protocol_action(
+                {"action": "stop_gateway"}, "worker", {}, gateway,
+                time.monotonic() + 5)
+            self.assertEqual(result["exit_status"], gateway.returncode)
+            self.assertEqual(result["exit_status"], -runner.signal.SIGTERM)
+        finally:
+            if gateway.poll() is None:
+                runner._stop_group(gateway)
+
+    def test_runner_control_rejects_foreign_worker_and_arbitrary_requests(self):
+        foreign = {"pid": 123, "pgid": 123, "start_ticks": 1,
+                   "owned_members": [], "ownership_status": "unknown"}
+        with patch.object(runner.os, "killpg") as killpg:
+            with self.assertRaisesRegex(RuntimeError, "not verified"):
+                runner._handle_protocol_action(
+                    {"action": "stop_failure_worker"}, "worker", {"worker": foreign},
+                    None, time.monotonic() + 1)
+            killpg.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Malformed protocol control request"):
+            runner._handle_protocol_action({"action": "signal", "pgid": 123}, "worker", {},
+                                           None, time.monotonic() + 1)
+
     def test_worker_port_matching_requires_exact_argument_and_gateway_ancestry(self):
         from src.serving_config import load_config
         config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")

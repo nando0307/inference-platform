@@ -4,7 +4,7 @@ import argparse
 import asyncio
 import json
 import os
-import signal
+import socket
 import sys
 import tempfile
 import uuid
@@ -76,24 +76,36 @@ def _lifecycle(before_metrics, expected_workers, shutdown):
     }
 
 
-async def _shutdown_evidence(config, *, gateway_pgid=None, expected_gateway_exit_status=None):
-    if gateway_pgid is not None:
-        if (type(gateway_pgid) is not int or gateway_pgid <= 0
-                or expected_gateway_exit_status not in GRACEFUL_EXIT_STATUSES):
-            raise ValueError("Gateway process-group handoff is invalid.")
+def _runner_action(control_fd, action):
+    with socket.socket(fileno=os.dup(control_fd)) as channel:
+        channel.settimeout(30)
+        channel.sendall(json.dumps({"action": action}).encode() + b"\n")
+        response = bytearray()
+        while b"\n" not in response and len(response) <= 4096:
+            chunk = channel.recv(4097 - len(response))
+            if not chunk:
+                raise RuntimeError("Runner control channel closed before confirmation.")
+            response.extend(chunk)
+        if len(response) > 4096:
+            raise RuntimeError("Runner control response exceeded its limit.")
+        result = json.loads(response.split(b"\n", 1)[0])
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            raise RuntimeError("Runner rejected the requested process action.")
+        return result
+
+
+async def _shutdown_evidence(config, *, runner_control_fd=None):
+    if runner_control_fd is not None:
         answer = await asyncio.to_thread(input, "Type STOP-GATEWAY to stop the gateway: ")
         if answer.strip() != "STOP-GATEWAY":
             raise RuntimeError("Gateway shutdown was not confirmed.")
-        os.killpg(gateway_pgid, signal.SIGTERM)
-        exit_status = expected_gateway_exit_status
+        result = await asyncio.to_thread(_runner_action, runner_control_fd, "stop_gateway")
+        exit_status = result.get("exit_status")
+        if type(exit_status) is not int:
+            raise RuntimeError("Runner did not provide an observed gateway exit status.")
     else:
         await asyncio.to_thread(input, "Press Enter once the gateway process has exited: ")
-        try:
-            exit_status = int((await asyncio.to_thread(
-                input, "Enter that gateway process exit status (0 means orderly shutdown; "
-                       "-15 is orderly teardown after SIGTERM): ")).strip())
-        except ValueError:
-            exit_status = None
+        exit_status = None
     stopped = {}
     async with httpx.AsyncClient(timeout=5, trust_env=False) as probe:
         for worker in config.workers:
@@ -125,8 +137,7 @@ def _planned_case_names():
 
 
 async def _run_protocol(url, placement, config, small, large, failure_worker, output,
-                       run_id, fault_worker_pgid=None, gateway_pgid=None,
-                       expected_gateway_exit_status=None):
+                       run_id, runner_control_fd=None):
     parsed_url = httpx.URL(url)
     if (parsed_url.scheme not in {"http", "https"} or not parsed_url.host
             or parsed_url.username or parsed_url.password or parsed_url.path not in ("", "/")
@@ -239,13 +250,11 @@ async def _run_protocol(url, placement, config, small, large, failure_worker, ou
         )
 
         print(f"Case 8: stop worker {failure_worker} at {failed_config.endpoint}; do not stop the gateway.")
-        if fault_worker_pgid is not None:
-            if type(fault_worker_pgid) is not int or fault_worker_pgid <= 0:
-                raise ValueError("Fault process group is invalid.")
+        if runner_control_fd is not None:
             answer = await asyncio.to_thread(input, "Type STOP to stop the selected worker: ")
             if answer.strip() != "STOP":
                 raise RuntimeError("Manual fault injection was not confirmed.")
-            os.killpg(fault_worker_pgid, signal.SIGTERM)
+            await asyncio.to_thread(_runner_action, runner_control_fd, "stop_failure_worker")
         else:
             await asyncio.to_thread(input, "Stop the selected worker externally, then press Enter: ")
         unready_deadline = perf_counter() + LIFECYCLE_POLL_TIMEOUT
@@ -286,15 +295,14 @@ async def _run_protocol(url, placement, config, small, large, failure_worker, ou
         artifact["checks"]["case_8_other_model_unaffected"] = bool(unaffected) and all(row["status"] == "success" for row in unaffected)
         artifact["metrics_after"] = (await client.get(url.rstrip("/") + "/metrics")).json()
 
-        if gateway_pgid is not None:
+        if runner_control_fd is not None:
             print("The runner owns the gateway. Confirm STOP-GATEWAY when prompted to terminate it cleanly.")
         else:
             print("Lifecycle: stop the gateway with its configured stop signal now.")
         artifact["lifecycle"] = _lifecycle(
             before_metrics, [worker.id for worker in config.workers],
             await _shutdown_evidence(
-                config, gateway_pgid=gateway_pgid,
-                expected_gateway_exit_status=expected_gateway_exit_status))
+                config, runner_control_fd=runner_control_fd))
         artifact["checks"]["lifecycle_evidence"] = artifact["lifecycle"]["complete"]
 
     artifact["status"] = "completed" if all(artifact["checks"].values()) else "failed"
@@ -303,14 +311,12 @@ async def _run_protocol(url, placement, config, small, large, failure_worker, ou
 
 
 async def run_protocol(url, placement, config, small, large, failure_worker, output,
-                       fault_worker_pgid=None, gateway_pgid=None,
-                       expected_gateway_exit_status=None):
+                       runner_control_fd=None):
     run_id = uuid.uuid4().hex
     try:
         return await _run_protocol(
             url, placement, config, small, large, failure_worker, output, run_id,
-            fault_worker_pgid=fault_worker_pgid, gateway_pgid=gateway_pgid,
-            expected_gateway_exit_status=expected_gateway_exit_status)
+            runner_control_fd=runner_control_fd)
     except BaseException:
         path = Path(output)
         if path.exists():
@@ -330,12 +336,8 @@ def main():
     parser.add_argument("--failure-worker", required=True,
                         help="Configured worker to stop during the explicit case 8 fault confirmation.")
     parser.add_argument("--output", required=True)
-    parser.add_argument("--fault-worker-pgid", type=int,
-                        help="Manual mode: require typing STOP before signaling this selected worker group.")
-    parser.add_argument("--gateway-pgid", type=int,
-                        help="Runner-owned gateway group to stop after explicit STOP-GATEWAY confirmation.")
-    parser.add_argument("--expected-gateway-exit-status", type=int,
-                        help="Expected status recorded after SIGTERM; the runner verifies the observed status.")
+    parser.add_argument("--runner-control-fd", type=int,
+                        help=argparse.SUPPRESS)
     args = parser.parse_args()
     if not sys.stdin.isatty():
         parser.error("Case 8 requires an interactive terminal for manual worker fault injection.")
@@ -345,8 +347,7 @@ def main():
     try:
         result = asyncio.run(run_protocol(args.url, config.placement, config,
             args.small_workload, args.large_workload, args.failure_worker, args.output,
-            fault_worker_pgid=args.fault_worker_pgid, gateway_pgid=args.gateway_pgid,
-            expected_gateway_exit_status=args.expected_gateway_exit_status))
+            runner_control_fd=args.runner_control_fd))
     except (OSError, ValueError, httpx.HTTPError, RuntimeError) as error:
         parser.error(str(error))
     print(json.dumps({"status": result["status"], "placement": result["placement"],

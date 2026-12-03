@@ -8,8 +8,10 @@ import json
 import os
 import re
 import secrets
+import select
 import shlex
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -379,6 +381,43 @@ def _stop_group(process):
     return evidence
 
 
+def _signal_verified_worker(worker, sig):
+    if worker.get("ownership_status") not in {"observed", "verified"}:
+        raise RuntimeError("Worker process-group ownership is not verified.")
+    pgid = worker.get("pgid")
+    if type(pgid) is not int or pgid <= 0:
+        raise RuntimeError("Worker process group is unavailable.")
+    live_rows = _process_table(timeout=2)
+    members = {(row.get("pid"), row.get("pgid"), row.get("start_ticks"))
+               for row in live_rows
+               if type(row.get("pid")) is int and row["pid"] > 0
+               and type(row.get("pgid")) is int
+               and type(row.get("start_ticks")) is int and row["start_ticks"] > 0}
+    if not any(type(item.get("pid")) is int and item["pid"] > 0
+               and item.get("pgid") == pgid
+               and type(item.get("start_ticks")) is int and item["start_ticks"] > 0
+               and (item["pid"], pgid, item["start_ticks"]) in members
+               and _process_start_ticks(item["pid"]) == item["start_ticks"]
+               for item in worker.get("owned_members", [])):
+        raise RuntimeError("No live verified worker-group member remains.")
+    os.killpg(pgid, sig)
+
+
+def _handle_protocol_action(request, failure_worker, worker_processes, gateway, deadline):
+    if not isinstance(request, dict) or set(request) != {"action"}:
+        raise ValueError("Malformed protocol control request.")
+    if request["action"] == "stop_failure_worker":
+        _signal_verified_worker(worker_processes[failure_worker], signal.SIGTERM)
+        return {"ok": True}
+    if request["action"] == "stop_gateway":
+        if gateway is None:
+            raise RuntimeError("No runner-owned gateway is available.")
+        gateway.send_signal(signal.SIGTERM)
+        return {"ok": True, "exit_status": gateway.wait(
+            timeout=max(0.1, min(10, deadline - time.monotonic())))}
+    raise ValueError("Unknown protocol control action.")
+
+
 def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
     """Use one bounded reserve for client, gateway, and all engine process groups."""
     targets = {}
@@ -410,31 +449,18 @@ def _cleanup_owned_groups(protocol, gateway, worker_processes, *, deadline):
         if state(name):
             records[name]["gone"] = True
             return
-        if name.startswith("worker:"):
-            worker_id = name.split(":", 1)[1]
-            row = worker_processes[worker_id]
-            if row.get("ownership_status") not in {"observed", "verified"}:
-                records[name]["ownership_status"] = "unknown"
-                return
-            identities = row.get("owned_members", [])
-            live_rows = _process_table(timeout=2)
-            live_members = {(item.get("pid"), item.get("pgid"), item.get("start_ticks"))
-                            for item in live_rows
-                            if type(item.get("pid")) is int and type(item.get("pgid")) is int
-                            and type(item.get("start_ticks")) is int and item["start_ticks"] > 0}
-            if not any(type(item.get("pid")) is int and item["pid"] > 0
-                       and item.get("pgid") == targets[name]
-                       and type(item.get("start_ticks")) is int and item["start_ticks"] > 0
-                       and (item["pid"], targets[name], item["start_ticks"]) in live_members
-                       and _process_start_ticks(item["pid"]) == item["start_ticks"]
-                       for item in identities):
-                records[name]["ownership_status"] = "unknown"
-                return
         try:
-            os.killpg(targets[name], sig)
+            if name.startswith("worker:"):
+                worker_id = name.split(":", 1)[1]
+                _signal_verified_worker(worker_processes[worker_id], sig)
+            else:
+                os.killpg(targets[name], sig)
             records[name]["term_sent" if sig == signal.SIGTERM else "kill_sent"] = True
         except ProcessLookupError:
             records[name]["gone"] = True
+        except RuntimeError as error:
+            records[name]["ownership_status"] = "unknown"
+            records[name]["error"] = type(error).__name__
         except OSError as error:
             records[name]["error"] = type(error).__name__
 
@@ -702,6 +728,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                "owned_compute_pids": [], "worker_ownership_complete": True,
                "cleanup": {"status": "not_started"}}
     gateway = protocol = None
+    protocol_control_parent = protocol_control_child = None
     cleanup_deadline = None
     deadline = time.monotonic() + APP_BUDGET_SECONDS
     _checkpoint(run_dir, summary, deadline)
@@ -893,22 +920,48 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         protocol_log = run_dir / "protocol.log"
         print("Starting the interactive eight-case protocol; its prompts will be echoed here.", flush=True)
         _ensure_before_deadline(deadline)
+        protocol_control_parent, protocol_control_child = socket.socketpair()
         protocol = subprocess.Popen(
             [sys.executable, "-m", "benchmarks.multi_gpu_serving", "--url", "http://127.0.0.1:8000",
              "--config", str(config_path), "--small-workload", str(workloads["small"]),
              "--large-workload", str(workloads["large"]),
              "--failure-worker", failure_worker,
-             "--fault-worker-pgid", str(summary["worker_processes"][failure_worker]["pgid"]),
-             "--gateway-pgid", str(gateway.pid), "--expected-gateway-exit-status=-15",
+             "--runner-control-fd", str(protocol_control_child.fileno()),
              "--output", str(protocol_path)],
             cwd=PROJECT_ROOT, env=child_env, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            start_new_session=True,
+            start_new_session=True, pass_fds=(protocol_control_child.fileno(),),
         )
+        protocol_control_child.close()
+        protocol_control_child = None
+        protocol_control_parent.settimeout(5)
+        control_buffer = bytearray()
+        control_eof = False
         protocol_log_thread = threading.Thread(target=_drain_output,
                                                args=(protocol.stdout, protocol_log),
                                                kwargs={"echo": True}, daemon=True)
         protocol_log_thread.start()
         while protocol.poll() is None:
+            if control_eof:
+                raise RuntimeError("Protocol runner-control channel closed unexpectedly.")
+            readable, _, _ = select.select([protocol_control_parent], [], [], 0)
+            if readable:
+                chunk = protocol_control_parent.recv(4097)
+                if not chunk:
+                    control_eof = True
+                else:
+                    control_buffer.extend(chunk)
+                    if len(control_buffer) > 4096:
+                        raise RuntimeError("Protocol runner-control request exceeded its limit.")
+                    while b"\n" in control_buffer:
+                        raw_action, _, remainder = control_buffer.partition(b"\n")
+                        control_buffer[:] = remainder
+                        try:
+                            response = _handle_protocol_action(
+                                json.loads(raw_action), failure_worker,
+                                summary["worker_processes"], gateway, deadline)
+                        except Exception as action_error:
+                            response = {"ok": False, "error": type(action_error).__name__}
+                        protocol_control_parent.sendall(json.dumps(response).encode() + b"\n")
             if time.monotonic() >= deadline:
                 raise TimeoutError("The 900-second application deadline expired during protocol.")
             if not any(sample.get("traffic_evidence", {}).get("confirmed")
@@ -978,6 +1031,9 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         except Exception as checkpoint_error:
             summary["failure_checkpoint_error"] = type(checkpoint_error).__name__
     finally:
+        for control_socket in (protocol_control_child, protocol_control_parent):
+            if control_socket is not None:
+                control_socket.close()
         cleanup_deadline = cleanup_deadline or time.monotonic() + 58
         summary["cleanup"]["status"] = "running"
         try:
