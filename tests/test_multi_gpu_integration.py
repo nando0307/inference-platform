@@ -62,7 +62,7 @@ class TwoGpuIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_streaming_preserves_model_identity(self):
         for model in (LOW_MODEL, HIGH_MODEL):
-            async with self.subTest(model=model):
+            with self.subTest(model=model):
                 async with self.client.stream("POST", "/v1/chat/completions", json={
                     "model": model,
                     "messages": [{"role": "user", "content": "Say one word."}],
