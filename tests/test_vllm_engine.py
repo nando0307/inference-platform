@@ -3,7 +3,6 @@ import io
 import json
 import os
 import subprocess
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -80,6 +79,7 @@ class WorkerLaunchTests(unittest.IsolatedAsyncioTestCase):
 
         def fake_popen(command, **kwargs):
             spawned.update(kwargs)
+            spawned["command"] = command
             return FakeProcess()
 
         class ReadyUpstream:
@@ -98,8 +98,9 @@ class WorkerLaunchTests(unittest.IsolatedAsyncioTestCase):
                     return httpx.Response(200, request=request)
                 return httpx.Response(200, json={"data": [{"id": worker.model}]}, request=request)
 
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.dict(os.environ, {"INFERENCE_WORKER_STARTUP_LOGS": "1",
+        with patch.dict(os.environ, {"INFERENCE_WORKER_STARTUP_LOGS": "1",
+                                       "INFERENCE_GPU_EVIDENCE_ROOT": "/tmp/validation-evidence",
+                                       "INFERENCE_GPU_EVIDENCE_NONCE": "launch-123",
                                        worker.service_token_env: "worker-service-secret"}), \
                 patch("src.vllm_engine.subprocess.Popen", fake_popen), \
                 patch("src.vllm_engine.stop_process_group", return_value={
@@ -109,6 +110,10 @@ class WorkerLaunchTests(unittest.IsolatedAsyncioTestCase):
                 patch("httpx.AsyncClient", ReadyUpstream):
             engine = VLLMEngine(worker=worker)
             await engine.start(worker.model)
+            self.assertIn("--worker-extension-cls", spawned["command"])
+            self.assertEqual(spawned["env"]["INFERENCE_GPU_EXPECTED_UUID"], worker.gpu_uuid)
+            self.assertEqual(spawned["env"]["INFERENCE_GPU_WORKER_ID"], worker.id)
+            self.assertEqual(spawned["env"]["INFERENCE_GPU_EVIDENCE_NONCE"], "launch-123")
             self.assertIs(spawned["stdout"], subprocess.PIPE)
             self.assertIs(spawned["stderr"], subprocess.STDOUT)
             await asyncio.to_thread(engine._log_thread.join, 2)

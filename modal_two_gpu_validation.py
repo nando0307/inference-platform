@@ -640,6 +640,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
     _checkpoint(run_dir, summary, deadline)
     try:
         _ensure_before_deadline(deadline)
+        print(f"Placement {placement}: checking cached models and two-T4 runtime.", flush=True)
         summary["cache"] = _prepare_cache()
         _ensure_before_deadline(deadline)
         summary["gateway_dependencies"] = _check_gateway_imports()
@@ -667,6 +668,8 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         child_env = {**os.environ, "MULTI_GPU_CONFIG": str(config_path), "MULTI_GPU_MODE": "local",
                      "INFERENCE_API_TOKEN": token, "ROUTING_BACKEND": "python",
                      "INFERENCE_WORKER_STARTUP_LOGS": "1",
+                     "INFERENCE_GPU_EVIDENCE_ROOT": str(run_dir / "gpu-runtime"),
+                     "INFERENCE_GPU_EVIDENCE_NONCE": uuid.uuid4().hex,
                      **{worker.service_token_env: secrets.token_urlsafe(32)
                         for worker in config.workers}}
         gateway_log = run_dir / "gateway.log"
@@ -686,6 +689,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                                               args=(gateway.stdout, gateway_log), daemon=True)
         gateway_log_thread.start()
         summary["gateway"] = {"pid": gateway.pid, "pgid": gateway.pid, "endpoint": "http://127.0.0.1:8000"}
+        print("Starting model workers; waiting up to 360 seconds for readiness.", flush=True)
         ready_deadline = min(deadline, time.monotonic() + STARTUP_LIMIT_SECONDS)
         while time.monotonic() < ready_deadline:
             if gateway.poll() is not None:
@@ -701,6 +705,11 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                     token, timeout=max(0.1, min(5, deadline - time.monotonic())))
                 summary["startup_metrics"] = candidate_metrics
                 states = candidate_metrics.get("workers", {})
+                failed_workers = [worker_id for worker_id, state in states.items()
+                                  if state.get("state") == "unavailable"]
+                if failed_workers:
+                    raise RuntimeError("Workers failed startup: " + ", ".join(sorted(failed_workers))
+                                       + ". See startup_metrics for redacted diagnostics.")
                 if (set(states) == {row.id for row in config.workers}
                         and all(states[row.id].get("state") == "ready"
                                 for row in config.workers)):
@@ -714,6 +723,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             _deadline_sleep(1, ready_deadline)
         else:
             raise TimeoutError("Every configured worker did not become ready within 360 seconds.")
+        print("Both model workers are ready; verifying runtime GPU ownership.", flush=True)
         summary["checks"]["gateway_ready"] = True
         summary["startup_metrics"] = candidate_metrics
         _ensure_before_deadline(deadline)
@@ -729,16 +739,26 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             if leader_row is None:
                 raise RuntimeError(f"Worker {worker.id} has no verifiable owned process group.")
             leader = pgid = leader_row["pid"]
-            assigned = _verify_worker_gpu_assignment(
-                worker.id, worker.gpu_uuid, pgid,
-                summary["gpu_processes_before_protocol"], process_groups)
-            worker_processes[worker.id] = {"pid": leader, "pgid": pgid,
-                                           "ownership_status": "verified",
-                                           "gpu_compute_processes": assigned,
-                                           "gpu_uuid": worker.gpu_uuid,
-                                           "processes": _worker_process_evidence(
-                                               worker.id, pgid, worker.gpu_uuid, process_rows,
-                                               summary["gpu_processes_before_protocol"])}
+            from src.gpu_runtime_evidence import verify_runtime_evidence
+            runtime = verify_runtime_evidence(
+                run_dir / "gpu-runtime" / worker.id, worker,
+                child_env["INFERENCE_GPU_EVIDENCE_NONCE"], pgid, process_rows)
+            raw_gpu_rows = summary["gpu_processes_before_protocol"]
+            correlated = [row for row in raw_gpu_rows if process_groups.get(row["pid"]) == pgid]
+            if correlated:
+                _verify_worker_gpu_assignment(worker.id, worker.gpu_uuid, pgid,
+                                              raw_gpu_rows, process_groups)
+            assigned = [{"pid": runtime["pid"], "gpu_uuid": runtime["gpu_uuid"],
+                         "source": runtime["source"]}]
+            # PID 1 may alias multiple engine processes in the provider namespace.
+            # Preserve provider rows without claiming they identify local workers.
+            worker_processes[worker.id] = {
+                "pid": leader, "pgid": pgid, "ownership_status": "verified",
+                "gpu_compute_processes": assigned, "gpu_uuid": worker.gpu_uuid,
+                "runtime_gpu_evidence": runtime,
+                "provider_pid_mapping": "correlated" if correlated else "unavailable",
+                "processes": _worker_process_evidence(
+                    worker.id, pgid, worker.gpu_uuid, process_rows, assigned)}
         summary["worker_processes"] = worker_processes
         summary["worker_ownership_complete"] = True
         summary["owned_compute_pids"] = sorted({row["pid"] for worker in worker_processes.values()

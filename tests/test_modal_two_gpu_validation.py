@@ -476,7 +476,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertNotEqual(result["status"], "completed")
 
     def _run_mocked_protocol(self, directory, protocol_status="completed", protocol_exit=0,
-                             post_cleanup_probe_failure=False):
+                             post_cleanup_probe_failure=False, provider_alias=False, startup_unavailable=False,
+                             provider_conflict=False):
         from src.serving_config import load_config
         config = load_config(Path(__file__).parents[1] / "configs/serving-a.json")
         leaders = {row.id: 1001 + index for index, row in enumerate(config.workers)}
@@ -486,6 +487,14 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             "in_flight": 1}
             for index, worker in enumerate(config.workers)}, "uptime_seconds": 2,
             "worker_requests": {worker.id: {"completed": 0} for worker in config.workers}}
+
+        if startup_unavailable:
+            metrics["workers"][config.workers[0].id].update(
+                state="unavailable", startup_error="RuntimeError: startup failed")
+
+        def runner_config_revision(model):
+            from src.vllm_engine import MODEL_SPECS
+            return MODEL_SPECS[model]["revision"]
 
         class Response:
             status = 200
@@ -504,6 +513,19 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                 self.returncode = None if "uvicorn" in args else protocol_exit
                 if "uvicorn" in args:
                     Process.gateway_process = self
+                    for index, worker in enumerate(config.workers):
+                        env = kwargs["env"]
+                        evidence_dir = Path(env["INFERENCE_GPU_EVIDENCE_ROOT"]) / worker.id
+                        evidence_dir.mkdir(parents=True)
+                        record = {"schema_version": 1, "source": "vllm_initialized_cuda_context",
+                                  "worker_id": worker.id, "model": worker.model,
+                                  "revision": runner_config_revision(worker.model),
+                                  "nonce": env["INFERENCE_GPU_EVIDENCE_NONCE"],
+                                  "pid": apps[index]["pid"], "ppid": leaders[worker.id],
+                                  "pgid": leaders[worker.id], "start_ticks": 456,
+                                  "visible_device_count": 1, "cuda_ordinal": 0,
+                                  "gpu_uuid": worker.gpu_uuid}
+                        (evidence_dir / f"{apps[index]['pid']}.json").write_text(json.dumps(record))
                 if "--output" in args:
                     payload = {"status": protocol_status, "cases": [{"name": "partial"}],
                                "checks": {"ok": protocol_status == "completed"},
@@ -522,7 +544,12 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                    "gateway": {"gone": True},
                    "worker_process_groups": {worker.id: {"gone": True} for worker in config.workers},
                    "worker_ownership_complete": True, "elapsed_seconds": 0.01}
-        gpu_rows = [apps, []]
+        provider_apps = ([{"pid": 1, "gpu_uuid": row["gpu_uuid"],
+                           "process_name": "/bin/dumb-init"} for row in apps]
+                         if provider_alias else apps)
+        if provider_conflict:
+            provider_apps = [{**apps[0], "gpu_uuid": apps[1]["gpu_uuid"]}, apps[1]]
+        gpu_rows = [provider_apps, []]
         group_rows = [{}, {}]
         with patch.object(runner, "RUN_ROOT", Path(directory)), \
              patch.object(runner, "PROJECT_ROOT", Path(__file__).parents[1]), \
@@ -536,6 +563,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                                   "GPU-00000000-0000-0000-0000-000000000002, Tesla T4, 1, 16, 2, driver",
                     "image": runner.IMAGE_DIGEST})] * (3 if post_cleanup_probe_failure else 4)
                   + ([RuntimeError("post-cleanup probe failed")] if post_cleanup_probe_failure else []))), \
+             patch("src.gpu_runtime_evidence.process_start_ticks", return_value=456), \
              patch.object(runner, "_gateway_metrics", return_value=metrics), \
              patch.object(runner.urllib.request, "urlopen", return_value=Response()), \
              patch.object(runner, "_gpu_processes", side_effect=gpu_rows), \
@@ -547,7 +575,8 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
                      "command": "python engine-child.py --api-key hidden"}
                     for worker, row in zip(config.workers, apps)])), \
              patch.object(runner, "_process_groups", side_effect=group_rows), \
-             patch.object(runner, "_cleanup_owned_groups", return_value=cleanup), \
+             patch.object(runner, "_cleanup_owned_groups", side_effect=lambda *args, **kwargs:
+                 self._checked_cleanup_checkpoint(directory, cleanup, startup_unavailable)), \
              patch("benchmarks.workloads.build_workload", return_value={"cases": [], "model": "test"}), \
              patch.object(runner.subprocess, "Popen", side_effect=Process), \
              patch.object(runner.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
@@ -555,6 +584,23 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner.result_volume, "commit") as commit:
             commit.aio = AsyncMock()
             return runner.run_placement("A", "mock-sha", "mock-source-sha")
+
+    def _checked_cleanup_checkpoint(self, directory, cleanup, startup_unavailable):
+        if startup_unavailable:
+            saved = json.loads(next(Path(directory).glob("*/summary-v1.json")).read_text())
+            self.assertEqual(saved["status"], "incomplete")
+            self.assertEqual(saved["startup_metrics"]["workers"]["small-0"]["state"], "unavailable")
+            self.assertIn("Workers failed startup", saved["error"]["message"])
+        return cleanup
+
+    def test_unavailable_worker_fails_without_waiting_and_checkpoints_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runner, "_deadline_sleep") as sleep:
+            result = self._run_mocked_protocol(directory, startup_unavailable=True)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertEqual(result["cases"], [])
+        self.assertNotIn("gateway_ready", result["checks"])
+        sleep.assert_not_called()
 
     def test_run_placement_stays_pending_until_provider_finalizer(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -567,6 +613,24 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
             self.assertTrue(result["checks"]["eight_case_protocol"])
             self.assertEqual(saved["repository_sha"], "mock-sha")
             self.assertEqual(len(saved["worker_processes"]), 2)
+
+    def test_provider_pid_one_alias_uses_actual_worker_runtime_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(directory, provider_alias=True)
+        self.assertEqual(result["status"], "pending", result.get("error"))
+        self.assertEqual({row["pid"] for row in result["gpu_processes_before_protocol"]}, {1})
+        for row in result["worker_processes"].values():
+            self.assertEqual(row["ownership_status"], "verified")
+            self.assertEqual(row["provider_pid_mapping"], "unavailable")
+            self.assertNotEqual(row["runtime_gpu_evidence"]["pid"], 1)
+        self.assertNotIn(1, result["owned_compute_pids"])
+
+    def test_provider_correlated_wrong_gpu_is_not_overridden_by_runtime_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self._run_mocked_protocol(directory, provider_conflict=True)
+        self.assertEqual(result["status"], "incomplete")
+        self.assertIn("configured UUID", result["error"]["message"])
+        self.assertEqual(result["cases"], [])
 
     def test_provider_observer_stops_then_confirms_stopped_state(self):
         calls = []

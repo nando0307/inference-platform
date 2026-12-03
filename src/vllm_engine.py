@@ -184,6 +184,16 @@ class VLLMEngine:
                     raise RuntimeError("Worker service credential is not configured.")
                 child_env["VLLM_API_KEY"] = token
                 child_env["CUDA_VISIBLE_DEVICES"] = self.worker.gpu_uuid
+                evidence_root = os.environ.get("INFERENCE_GPU_EVIDENCE_ROOT")
+                if evidence_root:
+                    from pathlib import Path
+                    child_env.update({
+                        "INFERENCE_GPU_EVIDENCE_DIR": str(Path(evidence_root) / self.worker.id),
+                        "INFERENCE_GPU_EXPECTED_UUID": self.worker.gpu_uuid,
+                        "INFERENCE_GPU_WORKER_ID": self.worker.id,
+                    })
+                    command += ["--worker-extension-cls",
+                                "src.gpu_runtime_evidence.RuntimeEvidenceExtension"]
             if model_id == HIGH_MODEL:
                 command += [
                     "--reasoning-parser", "qwen3",
