@@ -9,6 +9,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ServingConfigTests(unittest.TestCase):
+    def test_shared_gpu_templates_leave_memory_headroom(self):
+        for placement in ("b", "c", "d"):
+            config = load_config(ROOT / f"configs/serving-{placement}.json")
+            budgets = {}
+            for worker in config.workers:
+                key = (worker.host, worker.gpu_uuid)
+                budgets[key] = budgets.get(key, 0) + worker.memory_utilization
+            self.assertTrue(all(value <= 0.9 for value in budgets.values()), placement)
+
     def read(self, placement="a"):
         return json.loads((ROOT / f"configs/serving-{placement}.json").read_text())
 

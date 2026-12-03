@@ -64,6 +64,8 @@ Run the CPU suite and lint before a paid retry. The new runtime verifier is cove
 
 The terminal prints the preflight, worker startup, and runtime ownership stages. A permanently unavailable worker fails immediately with its latest redacted metrics checkpointed before cleanup, rather than consuming the entire readiness wait.
 
+Local workers on the same physical GPU initialize sequentially because vLLM profiles device-wide memory during startup. Workers on different GPUs can initialize concurrently. B, C, and D reserve 40% of the shared GPU for the small engine and 50% for the large engine, leaving 10% headroom. These are engine memory budgets, not hardware partitions; successful serving and isolation still require real placement evidence. The 360-second readiness deadline includes both startups on a shared GPU.
+
 ## Evidence and limits
 
 Each run gets a unique directory on the `inference-two-gpu-validation-evidence` Modal Volume and a `summary-v1.json`. The summary includes status, timestamps, repository SHA when supplied, full copied-source bundle hash, selected config hash, environment/package metadata, model revisions, CUDA ordinal-to-UUID mapping, worker membership, per-case protocol rows, bounded sanitized gateway/protocol log tails, cleanup outcome, provider termination state, and remaining GPU process evidence. The protocol JSON is retained beside the summary. A caught exception writes `failed` or `incomplete` evidence before cleanup. A provider-level kill may interrupt the write; such a run has no complete evidence and remains incomplete. Evidence Volume storage may incur charges. Download and review raw artifacts before removing the Volume.

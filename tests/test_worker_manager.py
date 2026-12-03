@@ -52,6 +52,36 @@ class FakeEngine:
 
 
 class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shared_gpu_initialization_is_serial_but_other_gpu_can_progress(self):
+        active = set()
+        entered = set()
+        other_gpu_entered = asyncio.Event()
+
+        class ProfilingEngine(FakeEngine):
+            async def start(engine, model):
+                key = (engine.definition.host, engine.definition.gpu_uuid)
+                if key in active:
+                    raise AssertionError("Concurrent device-wide memory profiling")
+                active.add(key)
+                entered.add(engine.definition.id)
+                try:
+                    if engine.definition.id == "small-0":
+                        await asyncio.wait_for(other_gpu_entered.wait(), 2)
+                        await asyncio.sleep(0)
+                    elif engine.definition.id == "small-1":
+                        other_gpu_entered.set()
+                    await super().start(model)
+                finally:
+                    active.remove(key)
+
+        manager = MultiWorkerManager(self.config("B"), engine_factory=ProfilingEngine)
+        try:
+            await manager.start()
+            self.assertEqual(entered, {"small-0", "large-0", "small-1"})
+            self.assertTrue(all(worker.state == "ready" for worker in manager.workers.values()))
+        finally:
+            await manager.shutdown()
+
     def test_startup_error_diagnostic_redacts_credentials(self):
         message = _safe_startup_error(RuntimeError(
             "token=abc123 --api-key private-key Bearer bearer-secret"))

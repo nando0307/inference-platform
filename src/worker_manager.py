@@ -236,13 +236,25 @@ class MultiWorkerManager:
         if self.closing or (self.mode == "local" and not self.lifecycle.begin_manager()):
             return False
         fail_fast = os.environ.get("INFERENCE_VALIDATION_FAIL_FAST_STARTUP") == "1"
+        startup_locks = {}
+
+        async def start_engine(worker):
+            if self.mode != "local":
+                await worker.engine.start(worker.definition.model)
+                return
+            key = (worker.definition.host, worker.definition.gpu_uuid)
+            lock = startup_locks.setdefault(key, asyncio.Lock())
+            # vLLM profiles device-wide memory during initialization. Another
+            # engine allocating on this GPU would corrupt that measurement.
+            async with lock:
+                await worker.engine.start(worker.definition.model)
 
         async def start_worker(worker):
             try:
                 if self.mode == "local":
                     self.lifecycle.worker_starting(worker)
                 async with asyncio.timeout(worker.definition.startup_timeout_s):
-                    await worker.engine.start(worker.definition.model)
+                    await start_engine(worker)
                 if self.mode == "local":
                     self.lifecycle.worker_started(worker)
                 if self.closing:
