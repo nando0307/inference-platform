@@ -235,19 +235,19 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
         for index in range(count):
             due = index / rate
             delay = epoch + due - perf_counter()
-            if delay > 0:
-                await asyncio.sleep(delay)
+            await asyncio.sleep(max(0, delay))
             row = {"iteration": index + 1, "scheduled_offset_s": due,
                    "offered_at": perf_counter() - epoch, "submit_offset_s": None,
                    "completion_offset_s": None, "offered_to_completion_ms": None,
                    "queue_wait_ms": None, "e2e_ms": None,
                    "http_status": None, "status": "generator_dropped", "error_code": None,
                    "submitted": False, "prompt_tokens": None, "completion_tokens": None}
-            try:
-                queue.put_nowait(row)
-                row["status"] = "pending"
-            except asyncio.QueueFull:
-                pass
+            if row["offered_at"] < duration_s:
+                try:
+                    queue.put_nowait(row)
+                    row["status"] = "pending"
+                except asyncio.QueueFull:
+                    pass
             rows.append(row)
         remaining = epoch + duration_s - perf_counter()
         if remaining > 0:
@@ -395,7 +395,7 @@ def main(argv=None):
             messages=[{"role": "user", "content": args.prompt}],
             warmups=args.warmups,
         ))
-        write_json(args.output, result)
+        write_json(args.output, result, mode=0o600)
     except (OSError, ValueError, httpx.InvalidURL, TimeoutError) as error:
         parser.error(str(error))
     for step in result["steps"]:

@@ -76,10 +76,10 @@ def runtime_metadata(runtime):
     }
 
 
-def write_json(path, data):
+def write_json(path, data, *, mode=0o666):
     """Keep prior experiment evidence rather than overwriting it implicitly."""
     path = Path(path)
     encoded = json.dumps(data, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("x", encoding="utf-8") as output:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8") as output:
         output.write(encoded)

@@ -1,12 +1,17 @@
 import asyncio
+import itertools
+import json
 import math
+import stat
+import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
 from benchmarks.capacity_calibration import (
-    _response_summary, _step, run_calibration, validate_rates, validate_request_budget,
+    _response_summary, _step, main, run_calibration, validate_rates, validate_request_budget,
 )
 
 
@@ -32,6 +37,18 @@ def placement_metrics(worker_ids=("small-0", "large-0")):
 
 
 class CapacityCalibrationTests(unittest.TestCase):
+    def test_evidence_output_is_owner_only(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            output = Path(directory) / "nested" / "evidence.json"
+            evidence = {"complete": True, "steps": [], "workload": {"messages": ["private prompt"]}}
+            with patch("benchmarks.capacity_calibration.run_calibration", new_callable=AsyncMock,
+                       return_value=evidence):
+                self.assertEqual(main(["--url", "http://localhost", "--config", "configs/serving-d.json",
+                                       "--model", "Qwen/Qwen2.5-0.5B-Instruct", "--rate", "1",
+                                       "--output", str(output)]), 0)
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            self.assertEqual(json.loads(output.read_text(encoding="utf-8")), evidence)
+
     def test_rate_validation_is_finite_bounded_and_requires_unique_rates(self):
         self.assertEqual(validate_rates([0.5, 1.0], 10), 15)
         for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000), ([0.1], 601), ([1e308], 600)):
@@ -422,6 +439,49 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(result["rows"][1]["scheduled_offset_s"], 0.01)
         self.assertGreaterEqual(result["rows"][1]["offered_at"], 0.01)
         self.assertTrue(result["complete"])
+
+    def test_overdue_offers_yield_to_workers(self):
+        async def handler(request):
+            return httpx.Response(200, json={"model": "test-model",
+                                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with patch("benchmarks.capacity_calibration.perf_counter",
+                           side_effect=itertools.chain([0], itertools.repeat(0.05))):
+                    return await _step(
+                        client, "http://localhost", "test-model", [{"role": "user", "content": "test"}],
+                        2, 100, 0.1, max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                        temperature=0, top_p=1,
+                    )
+
+        result = asyncio.run(run())
+        self.assertEqual(result["summary"]["offered"], 10)
+        self.assertGreater(sum(row["submitted"] for row in result["rows"][:6]), 2)
+
+    def test_late_offers_do_not_send_after_window(self):
+        posts = []
+
+        async def handler(request):
+            posts.append(request)
+            return httpx.Response(200, json={"model": "test-model",
+                                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                with patch("benchmarks.capacity_calibration.perf_counter",
+                           side_effect=itertools.chain([0, 0, 0], itertools.repeat(0.06))):
+                    return await _step(
+                        client, "http://localhost", "test-model", [{"role": "user", "content": "test"}],
+                        2, 100, 0.04, max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                        temperature=0, top_p=1,
+                    )
+
+        result = asyncio.run(run())
+        self.assertEqual(result["summary"]["offered"], 4)
+        self.assertEqual(result["summary"]["generator_dropped"], 3)
+        self.assertEqual(result["summary"]["submitted"], 1)
+        self.assertEqual(len(posts), 1)
 
     def test_step_observes_full_window_after_last_offer(self):
         async def handler(request):
