@@ -143,6 +143,9 @@ class MultiWorkerManager:
             raise ValueError("Worker mode must be local or remote.")
         if mode == "local" and any(row.host != "local" for row in config.workers):
             raise ValueError("Local worker management requires host ID 'local'.")
+        if (mode == "remote" and initial_workers is not None
+                and set(initial_workers) != {row.id for row in config.workers}):
+            raise ValueError("Remote worker management requires the complete worker set.")
         self.config = config
         self.selector = selector
         self.mode = mode

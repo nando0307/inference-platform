@@ -50,9 +50,11 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             code = process.wait(timeout=max(0.1, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             static._record_failure(summary, TimeoutError("Live experiment envelope expired."))
-            static._checkpoint(run_dir, summary, time.monotonic() + 2)
-            from src.vllm_engine import stop_process_group
-            stop_process_group(process)
+            try:
+                static._checkpoint(run_dir, summary, time.monotonic() + 2)
+            finally:
+                from src.vllm_engine import stop_process_group
+                stop_process_group(process)
             raise
         payload = json.loads((run_dir / "local" / "experiment.json").read_text())
         summary["experiment"] = payload

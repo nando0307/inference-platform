@@ -133,7 +133,7 @@ async def experiment(configs, scenario, budget, output):
                         and journal.get("phase") == "rolled_back"
                         and not adapter._interrupted
                         and "inject-add" not in manager.placement_receipts
-                        and adapter._target_is_fresh("D", {})
+                        and await adapter._target_is_fresh("D", {})
                         and manager.workers["small-1"].state == "stopped")
                 else:
                     summary["operations"].append(await executor.execute_live(

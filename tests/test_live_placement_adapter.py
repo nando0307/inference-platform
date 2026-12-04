@@ -7,11 +7,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
+
 from src.live_placement_adapter import LivePlacementAdapter, PlacementRejected, catalog_config
 from src.live_placement_experiment import preflight
 from src.placement_executor import PlacementExecutor
 from src.serving_config import load_config
-from src.vllm_engine import LOW_MODEL
+from src.vllm_engine import LOW_MODEL, VLLMEngine
 from src.model_router import RoutingRequest
 from src.worker_manager import MultiWorkerManager
 
@@ -82,6 +84,41 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
         self.assertEqual(self.manager.workers["small-1"].state, "stopped")
 
+    async def test_remote_manager_rejects_live_partial_start(self):
+        with self.assertRaisesRegex(ValueError, "complete worker set"):
+            MultiWorkerManager(self.catalog, engine_factory=Engine, mode="remote",
+                initial_workers={worker.id for worker in self.configs["D"].workers})
+
+    async def test_cached_success_requires_fresh_serving_health(self):
+        await self.adapter.transition("B", operation_id="healthy-then-down",
+            deadline=asyncio.get_running_loop().time() + 5)
+        worker = self.manager.workers["small-1"]
+
+        class UnresponsiveVLLM(VLLMEngine):
+            def __init__(self):
+                self.base_url = worker.definition.endpoint
+
+            def is_alive(self):
+                return True
+
+        real_client = httpx.AsyncClient
+
+        def unreachable(*args, **kwargs):
+            return real_client(transport=httpx.MockTransport(
+                lambda request: httpx.Response(503 if request.url.path == "/health" else 200,
+                    json={"data": [{"id": worker.definition.model}]})), **kwargs)
+
+        with patch.object(worker, "engine", UnresponsiveVLLM()), patch.object(
+                self.manager, "_verify_replica_identity"), patch(
+                "src.live_placement_adapter.httpx.AsyncClient", side_effect=unreachable):
+            with self.assertRaisesRegex(PlacementRejected, "unresolved"):
+                await self.adapter.transition("B", operation_id="healthy-then-down",
+                    deadline=asyncio.get_running_loop().time() + 5)
+            with self.assertRaisesRegex(PlacementRejected, "health"):
+                await self.adapter.transition("D", operation_id="unhealthy-source",
+                    deadline=asyncio.get_running_loop().time() + 5)
+        self.assertTrue(worker.engine.is_alive())
+
     async def test_hardware_scope_rejects_non_t4_and_non_linux(self):
         with self.assertRaisesRegex(ValueError, "two verified T4"):
             LivePlacementAdapter(self.manager, self.configs,
@@ -137,7 +174,7 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn((directory.st_dev, directory.st_ino), synced)
             self.assertIn((parent.st_dev, parent.st_ino), synced)
             with self.assertRaisesRegex(PlacementRejected, "recovery is not proven"):
-                self.adapter.acknowledge_reconstructed_layout()
+                await self.adapter.acknowledge_reconstructed_layout()
             await self.manager.shutdown()
             initial = {worker.id for worker in self.configs["D"].workers}
             restarted = MultiWorkerManager(self.catalog, engine_factory=Engine, initial_workers=initial)
@@ -147,7 +184,7 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
                 resource_probe=lambda _uuid: {"name": "Tesla T4"})
             self.assertTrue(adapter._interrupted)
             synced.clear()
-            adapter.acknowledge_reconstructed_layout()
+            await adapter.acknowledge_reconstructed_layout()
             self.assertIn((directory.st_dev, directory.st_ino), synced)
             self.assertFalse(adapter._interrupted)
         self.assertFalse(self.adapter._journal.exists())

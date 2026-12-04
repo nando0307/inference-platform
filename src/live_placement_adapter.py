@@ -11,6 +11,8 @@ from pathlib import Path
 import time
 from dataclasses import replace
 
+import httpx
+
 from .routing import select
 
 
@@ -89,7 +91,7 @@ class LivePlacementAdapter:
         finally:
             Path(name).unlink(missing_ok=True)
 
-    def acknowledge_reconstructed_layout(self):
+    async def acknowledge_reconstructed_layout(self):
         """Clear interruption only after explicit fresh startup and old-group recovery."""
         try:
             record = json.loads(self._journal.read_text())
@@ -101,14 +103,14 @@ class LivePlacementAdapter:
                 or not self.manager.lifecycle._started or self.manager.lifecycle._recovery_required
                 or self.manager.lifecycle._lock_file is None
                 or self.manager.active_placement not in self.configs
-                or not self._target_is_fresh(self.manager.active_placement, {})):
+                or not await self._target_is_fresh(self.manager.active_placement, {})):
             raise PlacementRejected("Layout recovery is not proven.")
         archived = self._journal.with_name(self._journal.stem + "." + str(time.time_ns()) + ".json")
         os.replace(self._journal, archived)
         self._sync_journal_directory()
         self._interrupted = False
 
-    def _target_is_fresh(self, target, result):
+    async def _target_is_fresh(self, target, result):
         expected = {worker.id for worker in self.configs[target].workers}
         if (self.manager.active_placement != target
                 or self.manager.active_worker_ids != expected):
@@ -120,7 +122,16 @@ class LivePlacementAdapter:
                 if isinstance(worker.engine, VLLMEngine):
                     self.manager._verify_replica_identity(worker, worker.generation,
                         self.manager.runtime_launches[(key, worker.generation)])
-        except (RuntimeError, OSError, KeyError, ValueError):
+                    token = os.environ.get(worker.definition.service_token_env, "")
+                    headers = {"authorization": f"Bearer {token}"} if token else {}
+                    async with httpx.AsyncClient(timeout=self.manager.config.health_timeout_s,
+                                                  trust_env=False) as client:
+                        health = await client.get(worker.engine.base_url + "/health", headers=headers)
+                        models = await client.get(worker.engine.base_url + "/v1/models", headers=headers)
+                    if (health.status_code != 200 or models.status_code != 200
+                            or [item["id"] for item in models.json()["data"]] != [worker.definition.model]):
+                        return False
+        except (RuntimeError, OSError, KeyError, ValueError, TypeError, httpx.HTTPError):
             return False
         definitions = {worker.id: worker for worker in self.configs[target].workers}
         if any(self.manager.workers[key].state != "ready"
@@ -178,7 +189,7 @@ class LivePlacementAdapter:
         if prior is not None:
             if prior[0] != target:
                 raise PlacementRejected("Operation ID was already used for another target.")
-            if self._target_is_fresh(target, prior[1]):
+            if await self._target_is_fresh(target, prior[1]):
                 result = dict(prior[1])
                 result["reverified_at"] = time.time()
                 return result
@@ -188,7 +199,7 @@ class LivePlacementAdapter:
             raise PlacementRejected("Source or target placement is not transitionable.")
         if {source, target} != {"B", "D"}:
             raise PlacementRejected("Only the D-to-B and B-to-D transitions are supported.")
-        if not self._target_is_fresh(source, {}):
+        if not await self._target_is_fresh(source, {}):
             raise PlacementRejected("Source runtime identity or health is unavailable.")
         before = {row.id: row for row in self.configs[source].workers}
         after = {row.id: row for row in self.configs[target].workers}
@@ -286,7 +297,7 @@ class LivePlacementAdapter:
                             await self.manager.start_replica(key, expected_generation=worker.generation,
                                 deadline=record["recovery_deadline"],
                                 runtime_evidence_verifier=self.runtime_evidence_verifier)
-                    if not self._target_is_fresh(source, {}):
+                    if not await self._target_is_fresh(source, {}):
                         raise RuntimeError("Original placement restoration is unproven.")
                 record["phase"] = "rolled_back"
             except BaseException:

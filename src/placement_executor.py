@@ -326,7 +326,7 @@ class PlacementExecutor:
                         and record.get("phase") == "rolled_back"
                         and record.get("source") in runtime.configs
                         and operation_id not in runtime.manager.placement_receipts
-                        and runtime._target_is_fresh(record["source"], {}))
+                        and await runtime._target_is_fresh(record["source"], {}))
             return {"mode": "live", "status": "rolled_back" if restored else "degraded",
                     "reason": type(error).__name__, "operation_id": operation_id,
                     "placement": runtime.manager.active_placement if restored else None,

@@ -84,7 +84,7 @@ Placement intent and terminal evidence are atomically written beside the local
 worker lifecycle journals. A new adapter that finds this file blocks further
 operations. After the prior manager is gone, its groups are proven absent, and
 an explicitly chosen layout has freshly started, an operator may invoke
-`acknowledge_reconstructed_layout()` in process to archive the interrupted
+`await acknowledge_reconstructed_layout()` in process to archive the interrupted
 record. This never replays an expired forward action. Uncertain ownership must
 be resolved by operator/provider cleanup rather than signals to an old PGID.
 
