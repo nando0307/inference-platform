@@ -1,0 +1,244 @@
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from src.live_placement_adapter import LivePlacementAdapter, PlacementRejected, catalog_config
+from src.serving_config import load_config
+from src.vllm_engine import LOW_MODEL
+from src.model_router import RoutingRequest
+from src.worker_manager import MultiWorkerManager
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Engine:
+    def __init__(self, worker):
+        self.worker = worker
+        self.model = None
+        self.alive = False
+        self.on_spawn = None
+
+    def is_alive(self):
+        return self.alive
+
+    async def start(self, model):
+        self.model, self.alive = model, True
+
+    async def stop(self):
+        self.model, self.alive = None, False
+
+    async def prepare(self, model, messages, max_tokens):
+        return {"prompt_tokens": 1, "prompt_token_ids": [1], "eos_token_ids": [2],
+                "formatted_prompt_sha256": "p", "chat_template_sha256": "t"}
+
+
+class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json") for key in ("B", "D")}
+        self.catalog, initial = catalog_config(self.configs, "D")
+        self.manager = MultiWorkerManager(self.catalog, engine_factory=Engine, initial_workers=initial)
+        self.assertTrue(await self.manager.start())
+        self.addAsyncCleanup(self.manager.shutdown)
+        self.adapter = LivePlacementAdapter(self.manager, self.configs,
+            resource_probe=lambda _uuid: {"telemetry": "available", "memory_total_bytes": 1000,
+                                           "memory_used_bytes": 100},
+            runtime_evidence_verifier=lambda worker, generation: {
+                "gpu_uuid": worker.gpu_uuid, "cuda_ordinal": 0,
+                "visible_device_count": 1, "pid": 100 + generation,
+                "pgid": 100 + generation, "start_ticks": 10,
+                "source": "test_controlled_engine"})
+
+    async def test_d_to_b_to_d_preserves_gateway_admission_and_replica_membership(self):
+        self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
+        result = await self.adapter.transition("B", operation_id="to-b", deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.manager.active_placement, "B")
+        self.assertEqual(self.manager.snapshot()["placement"], "B")
+        self.assertEqual(self.manager.snapshot()["models"][LOW_MODEL]["ready"], 2)
+        self.assertEqual(result["runtime_identity"]["gpu_uuid"],
+                         self.manager.workers["small-1"].definition.gpu_uuid)
+        lease = self.manager.submit(RoutingRequest(model=LOW_MODEL,
+            messages=[{"role": "user", "content": "hello"}], max_tokens=1), "live-b")
+        self.assertIn(lease.worker.definition.id, {"small-0", "small-1"})
+        self.manager.cancel_waiting(lease)
+        await asyncio.sleep(0)
+        result = await self.adapter.transition("D", operation_id="to-d", deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
+        self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+
+    async def test_verified_replica_stays_out_of_routing_until_manager_commit(self):
+        worker = self.manager.workers["small-1"]
+        await self.manager.start_replica(worker.definition.id,
+            expected_generation=worker.generation,
+            deadline=asyncio.get_running_loop().time() + 5,
+            runtime_evidence_verifier=lambda definition, _generation: {
+                "gpu_uuid": definition.gpu_uuid, "cuda_ordinal": 0,
+                "visible_device_count": 1, "pid": 400, "pgid": 400,
+                "start_ticks": 20, "source": "test_controlled_engine"})
+        self.assertEqual(worker.state, "ready")
+        self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
+        lease = self.manager.submit(RoutingRequest(model=LOW_MODEL,
+            messages=[{"role": "user", "content": "hello"}], max_tokens=1), "before-commit")
+        self.assertEqual(lease.worker.definition.id, "small-0")
+        self.manager.cancel_waiting(lease)
+        await asyncio.sleep(0)
+
+    async def test_add_replica_while_retained_request_is_pinned(self):
+        lease = self.manager.submit(RoutingRequest(model=LOW_MODEL,
+            messages=[{"role": "user", "content": "hello"}], max_tokens=1), "retained")
+        await lease.ready
+        try:
+            result = await self.adapter.transition("B", operation_id="busy-add",
+                deadline=asyncio.get_running_loop().time() + 5)
+            self.assertEqual(result["status"], "succeeded")
+            self.manager.authorize_dispatch(lease)
+            lease.dispatched = True
+        finally:
+            await self.manager.release(lease, True)
+
+    async def test_preaccepted_request_dispatches_during_graceful_drain(self):
+        await self.adapter.transition("B", operation_id="setup-b",
+            deadline=asyncio.get_running_loop().time() + 5)
+        self.manager.selector = lambda candidates, policy, cursor, credits: ("small-1", {})
+        lease = self.manager.submit(RoutingRequest(model=LOW_MODEL,
+            messages=[{"role": "user", "content": "hello"}], max_tokens=1), "drain-request")
+        await lease.ready
+        self.assertEqual(lease.worker.definition.id, "small-1")
+        task = asyncio.create_task(self.adapter.transition("D", operation_id="busy-drain",
+            deadline=asyncio.get_running_loop().time() + 5))
+        await asyncio.sleep(0.01)
+        try:
+            self.assertEqual(lease.worker.state, "draining")
+            self.manager.authorize_dispatch(lease)
+            lease.dispatched = True
+        finally:
+            await self.manager.release(lease, True)
+            await task
+
+    async def test_a_to_c_retained_spec_change_is_rejected_before_mutation(self):
+        configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json") for key in ("A", "C")}
+        with self.assertRaisesRegex(ValueError, "conflicting execution specs"):
+            catalog_config(configs, "A")
+
+    async def test_unknown_resource_telemetry_rejects_replica_start(self):
+        adapter = LivePlacementAdapter(self.manager, self.configs, resource_probe=lambda _uuid: None)
+        with self.assertRaisesRegex(PlacementRejected, "memory evidence"):
+            await adapter.transition("B", operation_id="to-b", deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(self.manager.active_placement, "D")
+        self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+
+    async def test_wrong_runtime_gpu_is_compensated_before_routing(self):
+        adapter = LivePlacementAdapter(self.manager, self.configs,
+            resource_probe=lambda _uuid: {"telemetry": "available", "memory_total_bytes": 1000,
+                                           "memory_used_bytes": 100},
+            runtime_evidence_verifier=lambda _worker, _generation: {
+                "gpu_uuid": "GPU-wrong", "cuda_ordinal": 0, "visible_device_count": 1})
+        with self.assertRaisesRegex(RuntimeError, "runtime GPU identity"):
+            await adapter.transition("B", operation_id="wrong-gpu",
+                                     deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(self.manager.active_placement, "D")
+        self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+
+    async def test_expired_start_uses_bounded_compensation_and_stays_in_d(self):
+        async def never_ready(_model):
+            await asyncio.Event().wait()
+
+        self.manager.workers["small-1"].engine.start = never_ready
+        with self.assertRaises(TimeoutError):
+            await self.adapter.transition("B", operation_id="expired-start",
+                deadline=asyncio.get_running_loop().time() + 0.01)
+        self.assertEqual(self.manager.active_placement, "D")
+        self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
+        self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+
+    async def test_canceled_start_is_compensated_before_transition_returns(self):
+        started = asyncio.Event()
+
+        async def wait_for_cancel(_model):
+            started.set()
+            await asyncio.Event().wait()
+
+        self.manager.workers["small-1"].engine.start = wait_for_cancel
+        task = asyncio.create_task(self.adapter.transition("B", operation_id="cancel-start",
+            deadline=asyncio.get_running_loop().time() + 30))
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.manager.active_placement, "D")
+        self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+        self.assertFalse(self.manager.placement_tasks)
+
+    async def test_same_operation_revalidates_current_generation_before_cached_success(self):
+        result = await self.adapter.transition("B", operation_id="repeatable",
+            deadline=asyncio.get_running_loop().time() + 5)
+        self.adapter._operations.pop("repeatable")
+        repeated = await self.adapter.transition("B", operation_id="repeatable",
+            deadline=asyncio.get_running_loop().time() + 5)
+        self.assertIn("reverified_at", repeated)
+        self.assertEqual(repeated["runtime_identity"], result["runtime_identity"])
+        self.manager.workers["small-1"].generation += 1
+        with self.assertRaisesRegex(PlacementRejected, "unresolved"):
+            await self.adapter.transition("B", operation_id="repeatable",
+                deadline=asyncio.get_running_loop().time() + 5)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
+    async def test_http_request_finishes_after_its_replica_is_unrouted(self):
+        import httpx
+        from src.model_router import create_app
+        from tests.test_multi_worker_gateway import FakeWorkerEngine
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "XDG_STATE_HOME": directory, "INFERENCE_API_TOKEN": "test-client"}):
+            configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json")
+                       for key in ("B", "D")}
+            for worker in configs["B"].workers:
+                os.environ[worker.service_token_env] = "test-worker"
+            app = create_app(config=configs["B"], worker_engine_factory=FakeWorkerEngine,
+                             placement_configs=configs)
+            async with app.router.lifespan_context(app):
+                manager = app.state.manager
+                manager.selector = lambda *args: ("small-1", {})
+                entered, finish = asyncio.Event(), asyncio.Event()
+
+                async def upstream(request):
+                    entered.set()
+                    await finish.wait()
+                    return httpx.Response(200, json={"id": "chatcmpl-" + request.headers["x-request-id"], "object": "chat.completion",
+                        "model": LOW_MODEL, "created": 1, "prompt_token_ids": [10, 11, 12],
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
+                                     "finish_reason": "length", "token_ids": [13]}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}})
+
+                await app.state.client.aclose()
+                async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as upstream_client:
+                    app.state.client = upstream_client
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                            base_url="http://gateway", headers={"authorization": "Bearer test-client"}) as client:
+                        request = asyncio.create_task(client.post("/v1/chat/completions", json={
+                            "model": LOW_MODEL, "messages": [{"role": "user", "content": "hello"}],
+                            "max_tokens": 1}))
+                        await asyncio.wait_for(entered.wait(), 1)
+                        removal = asyncio.create_task(app.state.placement_adapter.transition(
+                            "D", operation_id="http-drain", deadline=asyncio.get_running_loop().time() + 5))
+                        await asyncio.sleep(0.01)
+                        self.assertEqual(manager.workers["small-1"].state, "draining")
+                        self.assertFalse(removal.done())
+                        finish.set()
+                        self.assertEqual((await request).status_code, 200)
+                        self.assertEqual((await removal)["status"], "succeeded")
+                        self.assertEqual(manager.workers["small-1"].requests["completed"], 1)

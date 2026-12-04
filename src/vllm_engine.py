@@ -141,7 +141,7 @@ class VLLMEngine:
         async with self._tokenizer_lock:
             return await asyncio.to_thread(prepare_cached)
 
-    async def start(self, model_id):
+    async def start(self, model_id, *, runtime_evidence=None):
         if model_id not in MODEL_SPECS:
             raise ValueError("Unsupported model.")
         if self.worker is not None and self.worker.model != model_id:
@@ -185,18 +185,29 @@ class VLLMEngine:
             child_env.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
                               "TOKENIZERS_PARALLELISM": "false", "VLLM_NO_USAGE_STATS": "1"})
             if self.worker is not None:
+                for name in ("INFERENCE_GPU_EVIDENCE_DIR", "INFERENCE_GPU_EXPECTED_UUID",
+                             "INFERENCE_GPU_WORKER_ID", "INFERENCE_GPU_EVIDENCE_NONCE"):
+                    child_env.pop(name, None)
                 token = os.environ.get(self.worker.service_token_env)
                 if not token:
                     raise RuntimeError("Worker service credential is not configured.")
                 child_env["VLLM_API_KEY"] = token
                 child_env["CUDA_VISIBLE_DEVICES"] = self.worker.gpu_uuid
-                evidence_root = os.environ.get("INFERENCE_GPU_EVIDENCE_ROOT")
-                if evidence_root:
+                evidence = runtime_evidence
+                if evidence is None and os.environ.get("INFERENCE_GPU_EVIDENCE_ROOT"):
                     from pathlib import Path
+                    evidence = {
+                        "directory": Path(os.environ["INFERENCE_GPU_EVIDENCE_ROOT"]) / self.worker.id,
+                        "nonce": os.environ.get("INFERENCE_GPU_EVIDENCE_NONCE"),
+                    }
+                    if not evidence["nonce"]:
+                        raise RuntimeError("GPU runtime evidence nonce is not configured.")
+                if evidence is not None:
                     child_env.update({
-                        "INFERENCE_GPU_EVIDENCE_DIR": str(Path(evidence_root) / self.worker.id),
+                        "INFERENCE_GPU_EVIDENCE_DIR": str(evidence["directory"]),
                         "INFERENCE_GPU_EXPECTED_UUID": self.worker.gpu_uuid,
                         "INFERENCE_GPU_WORKER_ID": self.worker.id,
+                        "INFERENCE_GPU_EVIDENCE_NONCE": evidence["nonce"],
                     })
                     command += ["--worker-extension-cls",
                                 "src.gpu_runtime_evidence.RuntimeEvidenceExtension"]

@@ -303,6 +303,27 @@ class PlacementExecutor:
             raise ValueError("transition target mismatch")
         return frozenset(original)
 
+    async def execute_live(self, target, runtime, *, operation_id, deadline):
+        """Explicit operator execution; simulated recommendations are never live inputs."""
+        from .live_placement_adapter import LivePlacementAdapter, PlacementRejected
+
+        if not isinstance(runtime, LivePlacementAdapter) or runtime.configs != self.configs:
+            raise ValueError("Live execution requires the matching manager-owned adapter.")
+        try:
+            return await runtime.transition(target, operation_id=operation_id, deadline=deadline)
+        except asyncio.CancelledError:
+            raise
+        except PlacementRejected as error:
+            return {"mode": "live", "status": "rejected", "reason": str(error),
+                    "operation_id": operation_id, "placement": runtime.manager.active_placement}
+        except Exception as error:
+            record = json.loads(runtime._journal.read_text()) if runtime._journal.exists() else {}
+            status = record.get("phase", "degraded")
+            return {"mode": "live", "status": status if status in {"rolled_back", "degraded"} else "degraded",
+                    "reason": type(error).__name__, "operation_id": operation_id,
+                    "placement": runtime.manager.active_placement if status == "rolled_back" else None,
+                    "last_verified": runtime.manager.active_placement}
+
     async def execute(self, recommendation: Recommendation, runtime):
         try:
             key = self._validate(recommendation)

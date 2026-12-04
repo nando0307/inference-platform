@@ -290,6 +290,11 @@ class WorkerLifecycle:
         return (not self.manager.closing and worker.state == "ready"
                 and worker_id not in self.draining and worker_id not in self.quarantined)
 
+    def _can_finish(self, worker_id, worker):
+        # Placement draining fences new pins, while accepted pins retain authority.
+        return (not self.manager.closing and worker.state in {"ready", "draining"}
+                and worker_id not in self.draining and worker_id not in self.quarantined)
+
     def acquire(self, instance_id, *, native=False):
         if self.manager.mode != "local":
             raise LifecycleError("Lifecycle ownership requires co-located managed workers.")
@@ -363,7 +368,7 @@ class WorkerLifecycle:
         worker = self._worker(worker_id)
         if (pin is None or pin.owner is not lease or pin.generation != generation
                 or pin.preparing or pin.prepared is not None
-                or worker.generation != generation or not self._ready(worker_id, worker)):
+                or worker.generation != generation or not self._can_finish(worker_id, worker)):
             raise LifecycleError("Request pin is not preparable.")
         pin.preparing = True
         try:
@@ -380,7 +385,7 @@ class WorkerLifecycle:
             self._remove_unexecuted_pin((worker_id, request_id), pin)
             raise
         if (self.pins.get((worker_id, request_id)) is not pin
-                or worker.generation != generation or not self._ready(worker_id, worker)):
+                or worker.generation != generation or not self._can_finish(worker_id, worker)):
             self._remove_unexecuted_pin((worker_id, request_id), pin)
             raise LifecycleError("Worker changed during preparation.")
         pin.prepared = prepared
@@ -392,7 +397,7 @@ class WorkerLifecycle:
         pin = self.pins.get((worker_id, request_id))
         if (pin is None or pin.owner is not lease or pin.generation != generation
                 or pin.prepared is None or pin.possible_dispatch or worker.generation != generation
-                or not self._ready(worker_id, worker)):
+                or not self._can_finish(worker_id, worker)):
             raise LifecycleError("Dispatch authorization is not current.")
         # Record possible execution synchronously before granting permission.
         pin.possible_dispatch = True

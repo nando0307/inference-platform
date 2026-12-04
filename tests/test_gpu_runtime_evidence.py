@@ -141,7 +141,8 @@ class RuntimeEvidenceTests(unittest.TestCase):
             for field, value in [('nonce', 'old-run'), ('gpu_uuid', 'GPU-wrong'),
                                  ('pgid', 32), ('start_ticks', 1), ('pid', 1),
                                  ('ppid', 99), ('visible_device_count', 2),
-                                 ('cuda_ordinal', 1), ('revision', 'wrong')]:
+                                 ('cuda_ordinal', 1), ('revision', 'wrong'),
+                                 ('model', 'foreign/model')]:
                 wrong = {**self.record, field: value}
                 path.write_text(json.dumps(wrong))
                 with self.subTest(field=field), self.assertRaises(RuntimeError):

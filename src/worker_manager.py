@@ -5,8 +5,10 @@ import logging
 import math
 import os
 import re
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 from time import perf_counter
 
 import httpx
@@ -22,6 +24,7 @@ from .worker_lifecycle import WorkerLifecycle
 _nvml_initialized = False
 
 logger = logging.getLogger("inference.workers")
+PLACEMENT_COMPENSATION_TIMEOUT_S = 30
 
 
 def _safe_startup_error(error):
@@ -134,7 +137,8 @@ class RemoteWorkerEngine:
 
 class MultiWorkerManager:
     """Static workers, exact-model dispatch and per-worker bounded waiting."""
-    def __init__(self, config: ServingConfig, *, engine_factory=None, mode="local", selector=select):
+    def __init__(self, config: ServingConfig, *, engine_factory=None, mode="local", selector=select,
+                 initial_workers=None):
         if mode not in {"local", "remote"}:
             raise ValueError("Worker mode must be local or remote.")
         if mode == "local" and any(row.host != "local" for row in config.workers):
@@ -148,7 +152,27 @@ class MultiWorkerManager:
             engine_factory = (lambda definition: VLLMEngine(
                 worker=definition, credential_env_names=credential_env_names)) if mode == "local" else RemoteWorkerEngine
         self.workers = {row.id: Worker(row, engine_factory(row)) for row in config.workers}
+        selected_workers = set(self.workers if initial_workers is None else initial_workers)
+        self.initial_workers = tuple(row.id for row in config.workers if row.id in selected_workers)
+        if (not self.initial_workers or selected_workers != set(self.initial_workers)
+                or initial_workers is not None and any(
+                    not any(self.workers[key].definition.model == model.id for key in self.initial_workers)
+                    for model in config.models.values())):
+            raise ValueError("Initial workers must cover every configured model in the worker catalog.")
+        for worker_id, worker in self.workers.items():
+            if worker_id not in self.initial_workers:
+                worker.state = "stopped"
         self.lifecycle = WorkerLifecycle(self)
+        self._placement_lock = asyncio.Lock()
+        self.placement_operation_lock = asyncio.Lock()
+        self.placement_revision = 0
+        self._placement_gpu_locks = {}
+        self.active_placement = config.placement
+        self.active_worker_ids = set(self.initial_workers)
+        self.runtime_identity = {}
+        self.runtime_launches = {}
+        self.placement_receipts = {}
+        self.placement_tasks = set()
         self.gateway_owner = None
         if mode == "local":
             for worker in self.workers.values():
@@ -185,13 +209,14 @@ class MultiWorkerManager:
     def snapshot(self):
         models = {}
         for model in self.config.models.values():
-            replicas = [w for w in self.workers.values() if w.definition.model == model.id]
+            replicas = [self.workers[key] for key in self.active_worker_ids
+                        if self.workers[key].definition.model == model.id]
             ready = sum(w.state == "ready" for w in replicas)
             models[model.id] = {"ready": ready, "configured": len(replicas),
                                 "status": "ready" if ready == len(replicas) else "degraded" if ready else "unavailable"}
         return {
             "ready": self.accepting and all(row["ready"] > 0 for row in models.values()),
-            "placement": self.config.placement, "models": models,
+            "placement": self.active_placement, "models": models,
             "workers": {w.definition.id: {
                 "state": w.state, "model": w.definition.model,
                 "revision": self._revision(w.definition.model), "host": w.definition.host,
@@ -247,7 +272,15 @@ class MultiWorkerManager:
             # vLLM profiles device-wide memory during initialization. Another
             # engine allocating on this GPU would corrupt that measurement.
             async with lock:
-                await worker.engine.start(worker.definition.model)
+                if getattr(self, "require_runtime_identity", False) and isinstance(worker.engine, VLLMEngine):
+                    nonce = uuid.uuid4().hex
+                    directory = self.lifecycle._state_dir / "runtime-evidence" / nonce
+                    directory.mkdir(mode=0o700, parents=True)
+                    launch = {"directory": directory, "nonce": nonce}
+                    await worker.engine.start(worker.definition.model, runtime_evidence=launch)
+                    self._verify_replica_identity(worker, worker.generation, launch)
+                else:
+                    await worker.engine.start(worker.definition.model)
 
         async def start_worker(worker):
             try:
@@ -282,7 +315,8 @@ class MultiWorkerManager:
                     except Exception:
                         worker.last_error = "cleanup_failed"
 
-        self.startup_tasks = {asyncio.create_task(start_worker(w)) for w in self.workers.values()}
+        self.startup_tasks = {asyncio.create_task(start_worker(self.workers[worker_id]))
+                              for worker_id in self.initial_workers}
         try:
             if fail_fast:
                 pending = set(self.startup_tasks)
@@ -306,6 +340,170 @@ class MultiWorkerManager:
         self.metrics_task = asyncio.create_task(self._metrics_loop(), name="vllm-metrics-poll")
         self.accepting = not self.lifecycle.transferred
         return any(w.state == "ready" for w in self.workers.values())
+
+    async def start_replica(self, worker_id, *, expected_generation, deadline,
+                            runtime_evidence_verifier=None):
+        """Start a pre-registered local replica without taking gateway ownership."""
+        if self.mode != "local" or self.closing or self.lifecycle.transferred or self.lifecycle._lock_file is None:
+            raise RuntimeError("Live replica changes require an active local manager.")
+        async with self._placement_lock:
+            worker = self.workers.get(worker_id)
+            if worker is None or worker.generation != expected_generation or worker.state != "stopped":
+                raise RuntimeError("Replica state or generation changed before startup.")
+            if any(pin.worker_id == worker_id for pin in self.lifecycle.pins.values()) or worker.active or worker.queue:
+                raise RuntimeError("Replica has outstanding lifecycle work.")
+            lock = self._placement_gpu_locks.setdefault(
+                (worker.definition.host, worker.definition.gpu_uuid), asyncio.Lock())
+            lifecycle_armed = False
+            try:
+                self.lifecycle.worker_starting(worker)
+                lifecycle_armed = True
+                worker.state = "starting"
+                async with asyncio.timeout_at(deadline):
+                    async with lock:
+                        evidence_launch = None
+                        if isinstance(worker.engine, VLLMEngine):
+                            nonce = uuid.uuid4().hex
+                            evidence_dir = (self.lifecycle._state_dir / "runtime-evidence" /
+                                            f"{worker_id}-{expected_generation}-{nonce}")
+                            evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+                            evidence_launch = {"directory": evidence_dir, "nonce": nonce}
+                            await worker.engine.start(worker.definition.model,
+                                                      runtime_evidence=evidence_launch)
+                        else:
+                            if runtime_evidence_verifier is None:
+                                raise RuntimeError(
+                                    "Live replica startup requires a vLLM engine with runtime GPU evidence.")
+                            await worker.engine.start(worker.definition.model)
+                    self.lifecycle.worker_started(worker)
+                    if self.closing or worker.generation != expected_generation:
+                        raise RuntimeError("Replica generation changed during startup.")
+                    if worker.engine.model != worker.definition.model or not worker.engine.is_alive():
+                        raise RuntimeError("Replica failed model readiness verification.")
+                    self._verify_replica_identity(worker, expected_generation, evidence_launch,
+                                                  runtime_evidence_verifier)
+                    worker.state = "ready"
+                    worker.ready_at = perf_counter()
+                    self.emit("ready", worker, placement_operation="start_replica")
+            except BaseException:
+                worker.state = "unavailable"
+                worker.last_error = "placement_start_failed"
+                self.runtime_identity.pop((worker_id, expected_generation), None)
+                if lifecycle_armed:
+                    try:
+                        async with asyncio.timeout(PLACEMENT_COMPENSATION_TIMEOUT_S):
+                            await asyncio.shield(self.lifecycle.drain(worker_id))
+                        worker.state = "stopped"
+                    except BaseException:
+                        worker.state = "cleanup_failed"
+                else:
+                    worker.state = "stopped"
+                raise
+            return worker.generation
+
+    def _verify_replica_identity(self, worker, generation, evidence_launch, verifier=None):
+        worker_id = worker.definition.id
+        if isinstance(worker.engine, VLLMEngine):
+            self.runtime_launches[(worker_id, generation)] = evidence_launch
+            process = worker.engine.process
+            if process is None or process.pid <= 1:
+                raise RuntimeError("Replica process identity is unavailable.")
+            from .gpu_runtime_evidence import verify_runtime_evidence
+            runtime_evidence = verify_runtime_evidence(
+                evidence_launch["directory"], worker.definition,
+                evidence_launch["nonce"], process.pid, self._process_rows())
+        else:
+            runtime_evidence = verifier(
+                worker.definition, generation)
+            if not isinstance(runtime_evidence, dict) or any(
+                    runtime_evidence.get(key) != worker.definition.gpu_uuid
+                    for key in ("gpu_uuid",)):
+                raise RuntimeError("Replica runtime GPU identity conflicts with placement.")
+        self.runtime_identity[(worker_id, generation)] = {
+            "worker": worker_id, "generation": generation,
+            "gpu_uuid": runtime_evidence["gpu_uuid"],
+            "cuda_ordinal": runtime_evidence["cuda_ordinal"],
+            "visible_device_count": runtime_evidence["visible_device_count"],
+            "pid": runtime_evidence["pid"], "pgid": runtime_evidence["pgid"],
+            "start_ticks": runtime_evidence["start_ticks"],
+            "evidence_source": runtime_evidence["source"],
+        }
+
+    @staticmethod
+    def _process_rows():
+        """Read a fresh Linux process ancestry snapshot for runtime identity checks."""
+        rows = []
+        try:
+            entries = list(Path("/proc").iterdir())
+        except OSError as error:
+            raise RuntimeError("Linux process evidence is unavailable.") from error
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+                rows.append({"pid": int(entry.name), "ppid": int(fields[1]),
+                             "pgid": int(fields[2])})
+            except (OSError, ValueError, IndexError):
+                continue
+        return rows
+
+    async def drain_replica(self, worker_id, *, expected_generation, deadline):
+        """Stop new routing, wait for accepted work, then retire this generation."""
+        if self.mode != "local" or self.closing:
+            raise RuntimeError("Live replica removal requires an active local manager.")
+        async with self._placement_lock:
+            worker = self.workers.get(worker_id)
+            if worker is None or worker.generation != expected_generation or worker.state != "ready":
+                raise RuntimeError("Replica state or generation changed before drain.")
+            if sum(w.state == "ready" and w.definition.model == worker.definition.model
+                   for w in self.workers.values()) <= 1:
+                raise RuntimeError("Cannot drain the last ready replica of a model.")
+            worker.state = "draining"
+            try:
+                async with asyncio.timeout_at(deadline):
+                    while worker.inflight or any(
+                            pin.worker_id == worker_id and pin.generation == expected_generation
+                            for pin in self.lifecycle.pins.values()):
+                        await asyncio.sleep(0.01)
+                    await self.lifecycle.drain(worker_id)
+            except BaseException:
+                worker.last_error = "placement_drain_incomplete"
+                raise
+            return worker.generation
+
+    async def commit_placement(self, target, worker_ids, *, expected_placement,
+                               expected_worker_ids, operation_id, receipt):
+        """Atomically publish a verified membership at the manager routing boundary."""
+        if self.mode != "local" or self.closing or self.lifecycle.transferred or self.lifecycle._lock_file is None:
+            raise RuntimeError("Placement commit requires an active local manager.")
+        worker_ids = set(worker_ids)
+        async with self._placement_lock:
+            prior = self.placement_receipts.get(operation_id)
+            if prior is not None:
+                if prior.get("placement") != target or set(prior.get("workers", ())) != worker_ids:
+                    raise RuntimeError("Placement operation ID conflicts with a committed receipt.")
+                return dict(prior)
+            if (self.active_placement != expected_placement
+                    or self.active_worker_ids != set(expected_worker_ids)):
+                raise RuntimeError("Placement source changed before activation.")
+            if not worker_ids or any(key not in self.workers for key in worker_ids):
+                raise RuntimeError("Target membership is not present in the worker catalog.")
+            if any(self.workers[key].state != "ready" for key in worker_ids):
+                raise RuntimeError("Every target replica must be ready before activation.")
+            for model in self.config.models.values():
+                if not any(self.workers[key].definition.model == model.id for key in worker_ids):
+                    raise RuntimeError("Target placement removes the last replica of a model.")
+            for key in worker_ids:
+                worker = self.workers[key]
+                if isinstance(worker.engine, VLLMEngine):
+                    self._verify_replica_identity(worker, worker.generation,
+                        self.runtime_launches[(key, worker.generation)])
+            self.active_worker_ids = worker_ids
+            self.active_placement = target
+            self.placement_revision += 1
+            self.placement_receipts[operation_id] = dict(receipt)
+            return dict(receipt)
 
     @staticmethod
     def _quarantined(worker):
@@ -423,12 +621,14 @@ class MultiWorkerManager:
             self.routing_outcomes["not_ready"] += 1
             raise RouterError()
         candidates = {w.definition.id: w for w in self.workers.values()
-            if w.definition.model == body.model and w.state == "ready"
+            if w.definition.id in self.active_worker_ids
+            and w.definition.model == body.model and w.state == "ready"
             and (len(w.active) < w.definition.max_sequences
                  or len(w.queue) < self.config.queue_capacity_per_worker)}
         if not candidates:
             ready = [w for w in self.workers.values()
-                     if w.definition.model == body.model and w.state == "ready"]
+                     if w.definition.id in self.active_worker_ids
+                     and w.definition.model == body.model and w.state == "ready"]
             if ready:
                 rejected = min(ready, key=lambda w: (w.inflight, w.definition.id))
                 rejected.requests["rejected"] += 1
@@ -500,7 +700,7 @@ class MultiWorkerManager:
                 if lease not in worker.queue:
                     break
                 await worker.available.wait()
-            if worker.generation != lease.worker_generation or worker.state != "ready":
+            if worker.generation != lease.worker_generation or worker.state not in {"ready", "draining"}:
                 raise RouterError(503, "not_ready", "The selected worker became unavailable.")
             if lease not in worker.active:
                 raise RouterError(503, "not_ready", "The selected worker lost its admission slot.")
@@ -668,12 +868,14 @@ class MultiWorkerManager:
         } for w in self.workers.values()}
         models = {}
         for model in self.config.models.values():
-            members = [w for w in self.workers.values() if w.definition.model == model.id]
+            members = [self.workers[key] for key in self.active_worker_ids
+                       if self.workers[key].definition.model == model.id]
+            historical = [w for w in self.workers.values() if w.definition.model == model.id]
             models[model.id] = {"ready": sum(w.state == "ready" for w in members),
-                "requests": {key: sum(w.requests[key] for w in members)
+                "requests": {key: sum(w.requests[key] for w in historical)
                              for key in ("completed", "failed", "canceled", "timeout", "rejected")},
-                "tokens": {"prompt": sum(w.tokens["prompt"] for w in members),
-                           "completion": sum(w.tokens["completion"] for w in members)},
+                "tokens": {"prompt": sum(w.tokens["prompt"] for w in historical),
+                           "completion": sum(w.tokens["completion"] for w in historical)},
                 "http": self.model_http[model.id].snapshot(uptime)}
         devices = {}
         for host_id, host in self.config.hosts.items():
@@ -725,6 +927,16 @@ class MultiWorkerManager:
 
     async def _shutdown(self):
         self.cleanup_pending = False
+        placement_tasks = [task for task in self.placement_tasks
+                           if task is not asyncio.current_task() and not task.done()]
+        for task in placement_tasks:
+            task.cancel()
+        if placement_tasks:
+            done, pending = await asyncio.wait(placement_tasks, timeout=DRAIN_TIMEOUT)
+            await asyncio.gather(*done, return_exceptions=True)
+            if pending:
+                self.shutdown_incomplete = True
+                self.cleanup_pending = True
         for task in self.startup_tasks:
             task.cancel()
         if self.startup_tasks:
@@ -766,12 +978,14 @@ class MultiWorkerManager:
         except TimeoutError:
             self.shutdown_incomplete = True
             self.cleanup_pending = True
+        active = [worker for worker in self.workers.values()
+                  if worker.engine.is_alive() or worker.state not in {"stopped", "starting"}]
         if self.mode == "local" and self.lifecycle._lock_file is not None:
             stopped = await asyncio.gather(*(self.lifecycle.drain(worker.definition.id)
-                                            for worker in self.workers.values()), return_exceptions=True)
+                                            for worker in active), return_exceptions=True)
         else:
             stopped = await asyncio.gather(*(self._stop_worker(worker)
-                                            for worker in self.workers.values()), return_exceptions=True)
+                                            for worker in active), return_exceptions=True)
         if any(isinstance(result, BaseException) for result in stopped):
             self.cleanup_pending = True
         if (self.mode == "local" and self.lifecycle._lock_file is not None
