@@ -885,6 +885,8 @@ class MultiWorkerManager:
                 if sample is not None:
                     devices[key].update(sample)
         return {"uptime_seconds": round(uptime, 3),
+                "placement": self.active_placement,
+                "active_worker_ids": sorted(self.active_worker_ids),
                 "workers": workers, "worker_requests": worker_counts,
                 "models": models, "physical_gpus": list(devices.values()),
                 "http": self.http.snapshot(uptime),
