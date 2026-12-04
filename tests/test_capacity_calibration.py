@@ -56,6 +56,41 @@ class CapacityCalibrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must use HTTPS"):
             asyncio.run(run())
 
+    def test_rejects_localhost_suffix_over_http(self):
+        async def run():
+            return await run_calibration(
+                url="http://gateway.localhost", config_path="configs/serving-d.json",
+                model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=0.01,
+                max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                slo_ms=1000, messages=[{"role": "user", "content": "test"}],
+            )
+
+        with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+            asyncio.run(run())
+
+    def test_allows_literal_loopback_http(self):
+        async def handler(request):
+            if request.url.path == "/metrics":
+                return httpx.Response(200, json=placement_metrics())
+            if request.method == "POST":
+                return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                                                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+            return httpx.Response(200, json={"status": "ready"})
+
+        async def run(url):
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
+                return await run_calibration(
+                    url=url, config_path="configs/serving-d.json",
+                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=0.01,
+                    max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                    slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
+                )
+
+        for url in ("http://localhost", "http://127.0.0.1", "http://[::1]"):
+            with self.subTest(url=url):
+                self.assertTrue(asyncio.run(run(url))["complete"])
+
     def test_rejects_url_credentials_before_sending_requests(self):
         async def run():
             return await run_calibration(
@@ -94,6 +129,44 @@ class CapacityCalibrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "placement does not match"):
             asyncio.run(run())
         self.assertEqual(posts, [])
+
+    def test_step_snapshots_require_gateway_health_and_readiness(self):
+        async def run(failed_snapshot, failed_path):
+            snapshots = 0
+            posts = 0
+
+            async def handler(request):
+                nonlocal snapshots, posts
+                if request.url.path == "/health":
+                    snapshots += 1
+                if request.url.path == failed_path and snapshots == failed_snapshot:
+                    return httpx.Response(503, json={"status": "not_ready"})
+                if request.url.path == "/metrics":
+                    return httpx.Response(200, json=placement_metrics())
+                if request.method == "POST":
+                    posts += 1
+                    return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                                                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+                return httpx.Response(200, json={"status": "ready"})
+
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
+                try:
+                    await run_calibration(
+                        url="https://calibration.invalid", config_path="configs/serving-d.json",
+                        model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=0.01,
+                        max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                        slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
+                    )
+                finally:
+                    self.assertEqual(posts, 1 if failed_snapshot == 2 else 2)
+
+        for snapshot in (2, 3):
+            for path in ("/health", "/ready"):
+                with self.subTest(snapshot=snapshot, path=path), self.assertRaisesRegex(
+                    ValueError, "health preflight failed" if path == "/health" else "not ready"
+                ):
+                    asyncio.run(run(snapshot, path))
 
     def test_warmup_transport_failure_is_a_calibration_error(self):
         posts = []
@@ -258,6 +331,27 @@ class CapacityCalibrationTests(unittest.TestCase):
         rows = asyncio.run(asyncio.wait_for(run(), 1))["rows"]
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(row["error_code"] == "invalid_response_identity_or_usage" for row in rows))
+
+    def test_non_object_response_is_recorded_without_stalling_queue(self):
+        async def run(payload):
+            async def handler(request):
+                return httpx.Response(200, json=payload)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await _step(
+                    client, "http://calibration.invalid", "test-model",
+                    [{"role": "user", "content": "test"}], 2, 100, 0.02,
+                    max_inflight=1, max_pending=2, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+
+        for payload in ([], None):
+            with self.subTest(payload=payload):
+                result = asyncio.run(asyncio.wait_for(run(payload), 1))
+                self.assertEqual(result["summary"]["offered"], 2)
+                self.assertEqual(result["summary"]["failed"], 2)
+                self.assertTrue(all(row["error_code"] == "invalid_response_identity_or_usage"
+                                    for row in result["rows"]))
 
     def test_inflight_is_bounded_before_worker_creation(self):
         async def run():

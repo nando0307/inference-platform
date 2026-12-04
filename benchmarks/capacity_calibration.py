@@ -113,6 +113,10 @@ async def _snapshot(client, base_url):
 
 
 def _check_placement(snapshot, config):
+    if snapshot.get("health", {}).get("http_status") != 200:
+        raise ValueError("Serving endpoint health preflight failed")
+    if snapshot.get("ready", {}).get("http_status") != 200:
+        raise ValueError("Serving endpoint is not ready")
     metrics = snapshot.get("metrics", {})
     body = metrics.get("body")
     if metrics.get("http_status") != 200 or not isinstance(body, dict):
@@ -200,7 +204,7 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                     prompt = usage.get("prompt_tokens")
                     completion = usage.get("completion_tokens")
                     if (type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0
-                            or body.get("model") != model):
+                            or not isinstance(body, dict) or body.get("model") != model):
                         row["status"] = "error"
                         row["error_code"] = "invalid_response_identity_or_usage"
                     else:
@@ -296,7 +300,7 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
         try:
             loopback = ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
         except ValueError:
-            loopback = host == "localhost" or host.endswith(".localhost")
+            loopback = host == "localhost"
         if not loopback:
             raise ValueError("Remote serving URLs must use HTTPS; HTTP is allowed only for loopback hosts")
     if not isinstance(messages, list) or not messages or any(
@@ -334,10 +338,6 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
             async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
                                          trust_env=False) as client:
                 result["preflight"] = await _snapshot(client, str(target))
-                if result["preflight"].get("health", {}).get("http_status") != 200:
-                    raise ValueError("Serving endpoint health preflight failed")
-                if result["preflight"].get("ready", {}).get("http_status") != 200:
-                    raise ValueError("Serving endpoint is not ready")
                 _check_placement(result["preflight"], config)
                 await _warmup(client, str(target), model, messages, max_tokens,
                               warmups, timeout_s, temperature, top_p, result["warmups"])
