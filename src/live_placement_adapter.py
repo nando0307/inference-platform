@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 from pathlib import Path
 import time
@@ -40,10 +41,19 @@ class LivePlacementAdapter:
         if (manager.mode != "local" or not isinstance(configs, dict) or not configs
                 or not 0 <= memory_reserve < 1):
             raise ValueError("Live placement requires local manager and validated configs.")
+        self.resource_probe = resource_probe or manager._nvml_sample
+        uuids = {uuid for config in configs.values() for host in config.hosts.values()
+                 for uuid in host.gpu_uuids}
+        if (sys.platform != "linux" or set(manager.config.hosts) != {"local"}
+                or any(set(config.hosts) != {"local"} for config in configs.values())
+                or len(uuids) != 2 or any(set(config.hosts["local"].gpu_uuids) != uuids
+                                          for config in configs.values())
+                or any((sample := self.resource_probe(uuid)) is None
+                       or sample.get("name") not in {"Tesla T4", "NVIDIA T4"} for uuid in uuids)):
+            raise ValueError("Live placement requires local Linux and two verified T4 GPUs.")
         self.manager, self.configs = manager, dict(configs)
         manager.require_runtime_identity = True
         self.memory_reserve = memory_reserve
-        self.resource_probe = resource_probe or manager._nvml_sample
         self.runtime_evidence_verifier = runtime_evidence_verifier
         self._lock = manager.placement_operation_lock
         self._journal = manager.lifecycle._state_dir / "placement-operations" / ("placement-" + hashlib.sha256(

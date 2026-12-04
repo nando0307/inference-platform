@@ -2,11 +2,13 @@
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import secrets
 import time
 from pathlib import Path
+from dataclasses import asdict
 
 import httpx
 import uvicorn
@@ -24,7 +26,11 @@ def preflight(configs, scenario, budget):
     required = 720 + 360 + 90 + 180 + 30 + 30 + 58
     if budget < required or budget > 1800:
         raise ValueError(f"Experiment budget must be between {required} and 1800 seconds.")
+    config_hashes = {name: hashlib.sha256(json.dumps(asdict(config), sort_keys=True,
+        separators=(",", ":")).encode()).hexdigest() for name, config in configs.items()}
     return catalog, initial, {"mode": "live", "scenario": scenario, "source": "D",
+        "routing_policy": catalog.policy, "routing_policy_source": "D",
+        "config_semantic_sha256": config_hashes,
         "sequence": ["D", "B", "D"], "budget_seconds": budget,
         "gpu_count": 2, "added_worker": "small-1", "memory_reserve": 0.1,
         "startup_capacity_policy": "experimental-declared-budget-on-idle-gpu",
@@ -96,7 +102,15 @@ async def experiment(configs, scenario, budget, output):
                     original = manager.commit_placement
 
                     async def fail_activation(*args, **kwargs):
-                        raise RuntimeError("Operator-selected activation failure injection.")
+                        error = RuntimeError("Operator-selected activation failure injection.")
+                        summary["failure_evidence"] = {
+                            "type": type(error).__name__,
+                            "phase": "post_readiness_activation",
+                            "operation_id": "inject-add",
+                            "message": str(error)[:256],
+                        }
+                        checkpoint()
+                        raise error
 
                     manager.commit_placement = fail_activation
                     try:
@@ -105,13 +119,6 @@ async def experiment(configs, scenario, budget, output):
                     except RuntimeError as error:
                         if "failure injection" not in str(error):
                             raise
-                        summary["failure_evidence"] = {
-                            "type": type(error).__name__,
-                            "phase": "post_readiness_activation",
-                            "operation_id": "inject-add",
-                            "message": str(error)[:256],
-                        }
-                        checkpoint()
                     finally:
                         manager.commit_placement = original
                     summary["checks"]["compensation"] = (

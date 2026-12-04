@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from src.live_placement_adapter import LivePlacementAdapter, PlacementRejected, catalog_config
+from src.live_placement_experiment import preflight
 from src.serving_config import load_config
 from src.vllm_engine import LOW_MODEL
 from src.model_router import RoutingRequest
@@ -37,6 +38,9 @@ class Engine:
 
 class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        platform = patch("src.live_placement_adapter.sys.platform", "linux")
+        platform.start()
+        self.addCleanup(platform.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.env = patch.dict(os.environ, {"XDG_STATE_HOME": self.tmp.name})
         self.env.start()
@@ -48,8 +52,8 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.manager.start())
         self.addAsyncCleanup(self.manager.shutdown)
         self.adapter = LivePlacementAdapter(self.manager, self.configs,
-            resource_probe=lambda _uuid: {"telemetry": "available", "memory_total_bytes": 1000,
-                                           "memory_used_bytes": 100},
+            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available",
+                                           "memory_total_bytes": 1000, "memory_used_bytes": 100},
             runtime_evidence_verifier=lambda worker, generation: {
                 "gpu_uuid": worker.gpu_uuid, "cuda_ordinal": 0,
                 "visible_device_count": 1, "pid": 100 + generation,
@@ -74,6 +78,35 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "succeeded")
         self.assertEqual(self.manager.active_worker_ids, {"small-0", "large-0"})
         self.assertEqual(self.manager.workers["small-1"].state, "stopped")
+
+    async def test_hardware_scope_rejects_non_t4_and_non_linux(self):
+        with self.assertRaisesRegex(ValueError, "two verified T4"):
+            LivePlacementAdapter(self.manager, self.configs,
+                resource_probe=lambda _uuid: {"name": "NVIDIA A100"})
+        with patch("src.live_placement_adapter.sys.platform", "darwin"):
+            with self.assertRaisesRegex(ValueError, "local Linux"):
+                LivePlacementAdapter(self.manager, self.configs,
+                    resource_probe=lambda _uuid: {"name": "Tesla T4"})
+
+    async def test_experiment_packet_records_effective_policy_and_config(self):
+        _, _, packet = preflight(self.configs, "round-trip", 1568)
+        self.assertEqual(packet["routing_policy"], "least-inflight")
+        self.assertEqual(packet["routing_policy_source"], "D")
+        self.assertEqual(set(packet["config_semantic_sha256"]), {"B", "D"})
+        self.assertTrue(all(len(digest) == 64 for digest in packet["config_semantic_sha256"].values()))
+
+    async def test_repeated_round_trip_retires_each_generation(self):
+        worker = self.manager.workers["small-1"]
+        for round_number in range(2):
+            generation = worker.generation
+            await self.adapter.transition("B", operation_id=f"add-{round_number}",
+                deadline=asyncio.get_running_loop().time() + 5)
+            self.assertTrue(worker.engine.is_alive())
+            await self.adapter.transition("D", operation_id=f"remove-{round_number}",
+                deadline=asyncio.get_running_loop().time() + 5)
+            self.assertFalse(worker.engine.is_alive())
+            self.assertEqual(worker.generation, generation + 1)
+            self.assertNotIn(worker.definition.id, self.manager.active_worker_ids)
 
     async def test_verified_replica_stays_out_of_routing_until_manager_commit(self):
         worker = self.manager.workers["small-1"]
@@ -130,7 +163,8 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
             catalog_config(configs, "A")
 
     async def test_unknown_resource_telemetry_rejects_replica_start(self):
-        adapter = LivePlacementAdapter(self.manager, self.configs, resource_probe=lambda _uuid: None)
+        adapter = LivePlacementAdapter(self.manager, self.configs,
+            resource_probe=lambda _uuid: {"name": "Tesla T4"})
         with self.assertRaisesRegex(PlacementRejected, "memory evidence"):
             await adapter.transition("B", operation_id="to-b", deadline=asyncio.get_running_loop().time() + 5)
         self.assertEqual(self.manager.active_placement, "D")
@@ -138,8 +172,8 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wrong_runtime_gpu_is_compensated_before_routing(self):
         adapter = LivePlacementAdapter(self.manager, self.configs,
-            resource_probe=lambda _uuid: {"telemetry": "available", "memory_total_bytes": 1000,
-                                           "memory_used_bytes": 100},
+            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available",
+                                           "memory_total_bytes": 1000, "memory_used_bytes": 100},
             runtime_evidence_verifier=lambda _worker, _generation: {
                 "gpu_uuid": "GPU-wrong", "cuda_ordinal": 0, "visible_device_count": 1})
         with self.assertRaisesRegex(RuntimeError, "runtime GPU identity"):
@@ -210,6 +244,12 @@ class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
                 os.environ[worker.service_token_env] = "test-worker"
             app = create_app(config=configs["B"], worker_engine_factory=FakeWorkerEngine,
                              placement_configs=configs)
+            platform = patch("src.live_placement_adapter.sys.platform", "linux")
+            nvml = patch.object(MultiWorkerManager, "_nvml_sample", return_value={"name": "Tesla T4"})
+            platform.start()
+            nvml.start()
+            self.addCleanup(platform.stop)
+            self.addCleanup(nvml.stop)
             async with app.router.lifespan_context(app):
                 manager = app.state.manager
                 manager.selector = lambda *args: ("small-1", {})
