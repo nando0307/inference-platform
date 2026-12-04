@@ -139,7 +139,7 @@ fatal. The following is the complete v1 operation set:
 
 | Operation | Arguments beyond request identity | Successful result and effect |
 | --- | --- | --- |
-| `pin` | None | Creates Python pin after Rust reservation; returns `pinned`. |
+| `pin` | None | Creates Python pin after Rust reservation; returns `pinned`; an already-live request ID returns `request_conflict`. |
 | `prepare` | Exact `model`, validated `messages`, `max_tokens` | Returns `prepared` with preparation record described below and loopback worker endpoint from config. |
 | `authorize_dispatch` | None | Returns `authorized` after synchronously recording possible execution. |
 | `release_unexecuted` | Outcome: `failed`, `canceled`, or `timeout` | Removes only a never-authorized pin; returns `released`. |
@@ -157,7 +157,10 @@ length equal to prompt_tokens), `formatted_prompt_sha256` and
 array of nonnegative integer IDs). Each token ID fits unsigned 32 bits. Counts
 are JSON integers bounded by 2,048; large protocol counters remain strings.
 
-Rust builds the worker POST `/v1/chat/completions` from the validated original
+Python validates the configured worker endpoint as a numeric loopback origin
+before returning it in `prepare`; hostname-based origins (including `localhost`),
+non-loopback IPs, credentials, paths, queries and fragments are rejected. Rust
+builds the worker POST `/v1/chat/completions` from the validated original
 chat request and the existing gateway's fixed generation parameters: `n=1`,
 `seed=0`, `top_k=-1`, `min_p=0`, presence/frequency penalties zero,
 `repetition_penalty=1`, `ignore_eos=false`, `min_tokens=0`,
@@ -263,9 +266,11 @@ V1 forbids command retries and op reuse, even with identical arguments. Duplicat
 or decreasing op is fatal; no replay cache is required. Request IDs may never be
 reused. To enforce this with bounded memory, cap a session at 1,000,000 successful
 pins, retain settled request IDs until orderly rotation, stop new admission at
-the cap and rotate only after all ownership settles. Duplicate pin with a new op
-for the same currently live identity returns `pinned` without creating ownership;
-conflicting identity returns `request_conflict`. Repeated release/complete with
+the cap and rotate only after all ownership settles. A pin for a request ID
+that is already live returns `request_conflict`, even if the identity matches;
+conflicting identity also returns `request_conflict`. The failed pin creates no
+ownership, so its caller releases the unexecuted Rust reservation. Retries are
+forbidden, so duplicate pins are never successful. Repeated release/complete with
 a new op for an already settled matching identity returns `released` without
 another capacity/counter change, using retained tombstones. Conflicting settled
 identity/evidence returns `request_conflict`. Duplicate authorization returns
@@ -320,8 +325,10 @@ without GPUs. Unit state tests alone do not satisfy the gate:
   at each await; counters and reservations settle once and never exceed capacity.
 - Admission close preserves accepted queued work, while health loss revokes it;
   concurrent pin/close ordering and late preparation cannot regain authority.
-- Redirect responses never send a second request or credentials to a target;
-  configured HTTP(S)_PROXY/ALL_PROXY variables never intercept worker traffic.
+- Non-numeric-loopback or otherwise invalid configured endpoints are rejected
+  before Python returns them; numeric loopback endpoints are accepted. Redirect
+  responses never send a second request or credentials to a target; configured
+  HTTP(S)_PROXY/ALL_PROXY variables never intercept worker traffic.
 - Lost authorization reply, rejected/duplicate authorization, worker disconnect, client
   disconnect, request timeout and gateway death never replay or release uncertain
   work. Rejected authorization never rolls back possible-dispatch ownership.
