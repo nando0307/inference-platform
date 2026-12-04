@@ -8,6 +8,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import hashlib
+import ipaddress
 import math
 import os
 import platform
@@ -60,6 +61,16 @@ def validate_rates(rates, duration_s):
     return count
 
 
+def validate_request_budget(rates, duration_s, warmups):
+    scheduled = validate_rates(rates, duration_s)
+    if type(warmups) is not int or warmups < 1:
+        raise ValueError("warmups must be an integer of at least one")
+    total = scheduled + warmups
+    if total > MAX_REQUESTS_PER_STEP:
+        raise ValueError(f"Calibration would send {total} requests including warmups; limit is {MAX_REQUESTS_PER_STEP}")
+    return total
+
+
 def _response_summary(rows, elapsed_s, slo_ms):
     successes = [r for r in rows if r["status"] == "success"]
     latencies = [r["e2e_ms"] for r in successes]
@@ -109,19 +120,28 @@ def _check_placement(snapshot, config):
     workers = body.get("workers")
     expected = {w.id: (w.model, next(m.revision for m in config.models.values() if m.id == w.model),
                        w.gpu_uuid) for w in config.workers}
-    if (not isinstance(workers, dict) or set(workers) != set(expected)
+    if (body.get("placement") != config.placement
+            or not isinstance(body.get("active_worker_ids"), list)
+            or set(body["active_worker_ids"]) != set(expected)
+            or not isinstance(workers, dict) or not set(expected) <= set(workers)
             or not isinstance(body.get("models"), dict)
             or set(body["models"]) != {m.id for m in config.models.values()}):
         raise ValueError("Serving endpoint placement does not match configuration")
     for worker_id, (model, revision, gpu_uuid) in expected.items():
         row = workers[worker_id]
         if (not isinstance(row, dict) or (row.get("model"), row.get("revision"),
-                row.get("physical_gpu_uuid")) != (model, revision, gpu_uuid)):
+                row.get("physical_gpu_uuid"), row.get("state"))
+                != (model, revision, gpu_uuid, "ready")):
+            raise ValueError("Serving endpoint placement does not match configuration")
+    for model_id, model_row in body["models"].items():
+        expected_ready = sum(item[0] == model_id for item in expected.values())
+        if (not isinstance(model_row, dict) or model_row.get("ready") != expected_ready
+                or model_row.get("configured") != expected_ready or model_row.get("status") != "ready"):
             raise ValueError("Serving endpoint placement does not match configuration")
 
 
-async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_s, temperature, top_p):
-    samples = []
+async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_s, temperature, top_p,
+                 samples):
     for iteration in range(1, count + 1):
         started = perf_counter()
         response = await client.post(base_url.rstrip("/") + "/v1/chat/completions", json={
@@ -160,7 +180,6 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             row["submitted"] = True
             row["submit_offset_s"] = now - epoch
             row["queue_wait_ms"] = max(0, (now - epoch - row["offered_at"]) * 1000)
-            started = now
             payload = {"model": model, "messages": messages, "max_tokens": max_tokens,
                        "temperature": temperature, "top_p": top_p, "stream": False}
             try:
@@ -187,6 +206,9 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                         row.update(status="success", prompt_tokens=prompt, completion_tokens=completion)
             except httpx.TimeoutException:
                 row.update(status="error", error_code="timeout")
+            except asyncio.CancelledError:
+                row.update(status="incomplete", error_code="cancelled")
+                raise
             except (httpx.HTTPError, ValueError):
                 row.update(status="error", error_code="transport_or_json_error")
             finally:
@@ -217,6 +239,9 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             except asyncio.QueueFull:
                 pass
             rows.append(row) if row["status"] == "generator_dropped" else None
+        remaining = epoch + duration_s - perf_counter()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
         await queue.join()
         for _ in workers:
             await queue.put(None)
@@ -227,7 +252,9 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             if not task.done():
                 task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-        rows[:] = [row for row in rows if row["status"] != "pending"]
+        for row in rows:
+            if row["status"] == "pending":
+                row.update(status="incomplete", error_code="cancelled_before_submission")
         rows.sort(key=lambda row: row["iteration"])
         elapsed = perf_counter() - epoch
         step.update(offered_rate_rps=rate, rows=rows,
@@ -252,21 +279,27 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
         raise ValueError("Selected model is not declared by the serving configuration")
     if not any(w.model == model for w in config.workers):
         raise ValueError("Selected model has no worker in the serving configuration")
-    validate_rates(rates, duration_s)
+    validate_request_budget(rates, duration_s, warmups)
     for name, value in (("max_tokens", max_tokens), ("timeout_s", timeout_s), ("slo_ms", slo_ms)):
         _positive(value, name)
     _bounded_inflight(max_inflight)
     if timeout_s > MAX_REQUEST_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_s must not exceed {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
     _positive(max_pending, "max_pending")
-    if type(warmups) is not int or warmups < 1:
-        raise ValueError("warmups must be an integer of at least one")
     if max_tokens > model_spec.context_tokens:
         raise ValueError("max_tokens exceeds the configured model context limit")
     target = httpx.URL(url)
     if (target.scheme not in ("http", "https") or not target.host or target.query or target.fragment
             or target.username or target.password):
         raise ValueError("URL must be an HTTP(S) base URL without credentials, query or fragment")
+    if target.scheme == "http":
+        host = target.host.lower().rstrip(".")
+        try:
+            loopback = ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
+        except ValueError:
+            loopback = host == "localhost" or host.endswith(".localhost")
+        if not loopback:
+            raise ValueError("Remote serving URLs must use HTTPS; HTTP is allowed only for loopback hosts")
     if not isinstance(messages, list) or not messages or any(
         not isinstance(m, dict) or set(m) != {"role", "content"}
         or m["role"] not in {"user", "system", "assistant"}
@@ -307,8 +340,8 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                 if result["preflight"].get("ready", {}).get("http_status") != 200:
                     raise ValueError("Serving endpoint is not ready")
                 _check_placement(result["preflight"], config)
-                result["warmups"] = await _warmup(client, str(target), model, messages, max_tokens,
-                                                  warmups, timeout_s, temperature, top_p)
+                await _warmup(client, str(target), model, messages, max_tokens,
+                              warmups, timeout_s, temperature, top_p, result["warmups"])
                 for rate in rates:
                     before = await _snapshot(client, str(target))
                     _check_placement(before, config)
@@ -319,6 +352,7 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                                 timeout_s=timeout_s, slo_ms=slo_ms,
                                 temperature=temperature, top_p=top_p, step=step)
                     step["snapshot_after"] = await _snapshot(client, str(target))
+                    _check_placement(step["snapshot_after"], config)
                 result["postflight"] = await _snapshot(client, str(target))
     except TimeoutError:
         result.update(complete=False, incomplete_reason="deadline_exceeded")

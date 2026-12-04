@@ -600,6 +600,8 @@ class WorkerManagerTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(manager.shutdown)
         await manager.start()
         metrics = manager.metrics()
+        self.assertEqual(metrics["placement"], "D")
+        self.assertEqual(metrics["active_worker_ids"], ["large-0", "small-0"])
         self.assertEqual(
             [row["physical_gpu_uuid"] for row in metrics["physical_gpus"]],
             ["GPU-00000000-0000-0000-0000-000000000001",

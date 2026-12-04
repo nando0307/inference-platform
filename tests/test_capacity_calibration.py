@@ -4,7 +4,30 @@ from unittest.mock import patch
 
 import httpx
 
-from benchmarks.capacity_calibration import _response_summary, _step, run_calibration, validate_rates
+from benchmarks.capacity_calibration import (
+    _response_summary, _step, run_calibration, validate_rates, validate_request_budget,
+)
+
+
+def placement_metrics(worker_ids=("small-0", "large-0")):
+    worker_models = {
+        "small-0": ("Qwen/Qwen2.5-0.5B-Instruct", "7ae557604adf67be50417f59c2c2f167def9a775",
+                    "GPU-00000000-0000-0000-0000-000000000001"),
+        "large-0": ("Qwen/Qwen3-1.7B", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+                    "GPU-00000000-0000-0000-0000-000000000001"),
+    }
+    return {
+        "placement": "D", "active_worker_ids": list(worker_ids),
+        "models": {
+            "Qwen/Qwen2.5-0.5B-Instruct": {"ready": 1, "configured": 1, "status": "ready"},
+            "Qwen/Qwen3-1.7B": {"ready": 1, "configured": 1, "status": "ready"},
+        },
+        "workers": {
+            worker_id: {"model": worker_models[worker_id][0], "revision": worker_models[worker_id][1],
+                       "physical_gpu_uuid": worker_models[worker_id][2], "state": "ready"}
+            for worker_id in worker_ids
+        },
+    }
 
 
 class CapacityCalibrationTests(unittest.TestCase):
@@ -13,6 +36,24 @@ class CapacityCalibrationTests(unittest.TestCase):
         for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000), ([0.1], 601), ([1e308], 600)):
             with self.subTest(rates=rates, duration=duration), self.assertRaises(ValueError):
                 validate_rates(rates, duration)
+
+    def test_warmups_count_toward_fixed_request_ceiling(self):
+        self.assertEqual(validate_request_budget([1], 2, 3), 5)
+        with self.assertRaisesRegex(ValueError, "including warmups"):
+            validate_request_budget([100_000], 1, 1)
+
+    def test_rejects_remote_http_before_sending_requests(self):
+        async def run():
+            with patch.dict("os.environ", {"INFERENCE_API_TOKEN": "test-secret"}):
+                return await run_calibration(
+                    url="http://calibration.example", config_path="configs/serving-d.json",
+                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[0.1], duration_s=1,
+                    max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                    slo_ms=1000, messages=[{"role": "user", "content": "test"}],
+                )
+
+        with self.assertRaisesRegex(ValueError, "must use HTTPS"):
+            asyncio.run(run())
 
     def test_rejects_url_credentials_before_sending_requests(self):
         async def run():
@@ -32,16 +73,9 @@ class CapacityCalibrationTests(unittest.TestCase):
 
         async def handler(request):
             if request.url.path == "/metrics":
-                return httpx.Response(200, json={"models": {
-                    "Qwen/Qwen2.5-0.5B-Instruct": {}, "Qwen/Qwen3-1.7B": {},
-                }, "workers": {
-                    "small-0": {"model": "Qwen/Qwen2.5-0.5B-Instruct",
-                                "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
-                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
-                    "large-1": {"model": "Qwen/Qwen3-1.7B",
-                                "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
-                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000002"},
-                }})
+                metrics = placement_metrics()
+                metrics["active_worker_ids"] = ["small-0", "large-1"]
+                return httpx.Response(200, json=metrics)
             if request.method == "POST":
                 posts.append(request)
             return httpx.Response(200, json={"status": "ready"})
@@ -50,7 +84,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
             with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
                 return await run_calibration(
-                        url="http://calibration.invalid", config_path="configs/serving-d.json",
+                        url="https://calibration.invalid", config_path="configs/serving-d.json",
                         model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=1,
                         max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
                         slo_ms=1000, messages=[{"role": "user", "content": "test"}],
@@ -66,16 +100,7 @@ class CapacityCalibrationTests(unittest.TestCase):
         async def handler(request):
             nonlocal posts
             if request.url.path == "/metrics":
-                return httpx.Response(200, json={"models": {
-                    "Qwen/Qwen2.5-0.5B-Instruct": {}, "Qwen/Qwen3-1.7B": {},
-                }, "workers": {
-                    "small-0": {"model": "Qwen/Qwen2.5-0.5B-Instruct",
-                                "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
-                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
-                    "large-0": {"model": "Qwen/Qwen3-1.7B",
-                                "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
-                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
-                }})
+                return httpx.Response(200, json=placement_metrics())
             if request.method == "GET":
                 return httpx.Response(200, json={"status": "ready"})
             posts += 1
@@ -89,7 +114,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client), \
                     patch("benchmarks.capacity_calibration.MAX_RUN_SECONDS", 0.15):
                 return await run_calibration(
-                    url="http://calibration.invalid", config_path="configs/serving-d.json",
+                    url="https://calibration.invalid", config_path="configs/serving-d.json",
                     model="Qwen/Qwen2.5-0.5B-Instruct", rates=[50, 100], duration_s=0.02,
                     max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
                     slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
@@ -101,6 +126,7 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(len(result["steps"]), 2)
         self.assertTrue(result["steps"][0]["complete"])
         self.assertFalse(result["steps"][1]["complete"])
+        self.assertEqual(len(result["warmups"]), 1)
         self.assertEqual(result["steps"][1]["summary"]["completed"], 1)
         self.assertEqual(result["steps"][1]["rows"][0]["prompt_tokens"], 2)
 
@@ -131,18 +157,22 @@ class CapacityCalibrationTests(unittest.TestCase):
                     active -= 1
                 return httpx.Response(200)
 
+            step_evidence = {}
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 step = asyncio.create_task(_step(
                     client, "http://calibration.invalid", "test-model",
                     [{"role": "user", "content": "test"}], 2, rate, duration,
                     max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
-                    temperature=0, top_p=1,
+                    temperature=0, top_p=1, step=step_evidence,
                 ))
                 await asyncio.wait_for(started.wait(), 1)
                 step.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(step, 1)
                 self.assertEqual(active, 0)
+                self.assertFalse(step_evidence["complete"])
+                self.assertTrue(step_evidence["rows"])
+                self.assertTrue(all(row["status"] != "pending" for row in step_evidence["rows"]))
 
         asyncio.run(run(2, 1))
         asyncio.run(run(1, 0.1))
@@ -239,6 +269,29 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(result["rows"][1]["scheduled_offset_s"], 0.01)
         self.assertGreaterEqual(result["rows"][1]["offered_at"], 0.01)
         self.assertTrue(result["complete"])
+
+    def test_step_observes_full_window_after_last_offer(self):
+        async def handler(request):
+            return httpx.Response(200, json={
+                "model": "test-model", "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            })
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                started = asyncio.get_running_loop().time()
+                result = await _step(
+                    client, "http://calibration.invalid", "test-model",
+                    [{"role": "user", "content": "test"}], 2, 10, 0.2,
+                    max_inflight=1, max_pending=2, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+                elapsed = asyncio.get_running_loop().time() - started
+                return result, elapsed
+
+        result, elapsed = asyncio.run(run())
+        self.assertTrue(result["complete"])
+        self.assertGreaterEqual(elapsed, 0.2)
+        self.assertEqual(result["summary"]["measurement_seconds"], 0.2)
 
 
 if __name__ == "__main__":
