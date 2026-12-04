@@ -317,11 +317,19 @@ class PlacementExecutor:
             return {"mode": "live", "status": "rejected", "reason": str(error),
                     "operation_id": operation_id, "placement": runtime.manager.active_placement}
         except Exception as error:
-            record = json.loads(runtime._journal.read_text()) if runtime._journal.exists() else {}
-            status = record.get("phase", "degraded")
-            return {"mode": "live", "status": status if status in {"rolled_back", "degraded"} else "degraded",
+            try:
+                record = json.loads(runtime._journal.read_text())
+            except (OSError, ValueError):
+                record = {}
+            restored = (isinstance(record, dict) and not runtime._interrupted
+                        and record.get("operation_id") == operation_id
+                        and record.get("phase") == "rolled_back"
+                        and record.get("source") in runtime.configs
+                        and operation_id not in runtime.manager.placement_receipts
+                        and runtime._target_is_fresh(record["source"], {}))
+            return {"mode": "live", "status": "rolled_back" if restored else "degraded",
                     "reason": type(error).__name__, "operation_id": operation_id,
-                    "placement": runtime.manager.active_placement if status == "rolled_back" else None,
+                    "placement": runtime.manager.active_placement if restored else None,
                     "last_verified": runtime.manager.active_placement}
 
     async def execute(self, recommendation: Recommendation, runtime):

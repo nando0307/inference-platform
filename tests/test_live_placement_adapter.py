@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from src.live_placement_adapter import LivePlacementAdapter, PlacementRejected, catalog_config
 from src.live_placement_experiment import preflight
+from src.placement_executor import PlacementExecutor
 from src.serving_config import load_config
 from src.vllm_engine import LOW_MODEL
 from src.model_router import RoutingRequest
@@ -89,6 +90,13 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ValueError, "local Linux"):
                 LivePlacementAdapter(self.manager, self.configs,
                     resource_probe=lambda _uuid: {"name": "Tesla T4"})
+        with patch.object(self.manager, "selector", lambda *_args: ("small-0", {})):
+            with self.assertRaisesRegex(ValueError, "Python routing"):
+                LivePlacementAdapter(self.manager, self.configs,
+                    resource_probe=lambda _uuid: {"name": "Tesla T4"})
+            with self.assertRaisesRegex(PlacementRejected, "Python routing"):
+                await self.adapter.transition("B", operation_id="wrong-selector",
+                    deadline=asyncio.get_running_loop().time() + 5)
 
     async def test_experiment_packet_records_effective_policy_and_config(self):
         _, _, packet = preflight(self.configs, "round-trip", 1568)
@@ -121,10 +129,80 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
             parent = journal_dir.parent.stat()
             self.assertIn((directory.st_dev, directory.st_ino), synced)
             self.assertIn((parent.st_dev, parent.st_ino), synced)
+            with self.assertRaisesRegex(PlacementRejected, "recovery is not proven"):
+                self.adapter.acknowledge_reconstructed_layout()
+            await self.manager.shutdown()
+            initial = {worker.id for worker in self.configs["D"].workers}
+            restarted = MultiWorkerManager(self.catalog, engine_factory=Engine, initial_workers=initial)
+            self.assertTrue(await restarted.start())
+            self.addAsyncCleanup(restarted.shutdown)
+            adapter = LivePlacementAdapter(restarted, self.configs,
+                resource_probe=lambda _uuid: {"name": "Tesla T4"})
+            self.assertTrue(adapter._interrupted)
             synced.clear()
-            self.adapter.acknowledge_reconstructed_layout()
+            adapter.acknowledge_reconstructed_layout()
             self.assertIn((directory.st_dev, directory.st_ino), synced)
+            self.assertFalse(adapter._interrupted)
         self.assertFalse(self.adapter._journal.exists())
+
+    async def test_checkpoint_failure_during_compensation_still_stops_new_replica(self):
+        persist = self.adapter._persist
+
+        def fail_checkpoint(record):
+            if record["phase"] == "compensating":
+                raise OSError("journal full")
+            persist(record)
+
+        with patch.object(self.adapter, "_persist", side_effect=fail_checkpoint), patch.object(
+                self.manager, "commit_placement", side_effect=RuntimeError("activation failed")):
+            outcome = await PlacementExecutor(self.configs).execute_live("B", self.adapter,
+                operation_id="failed-checkpoint", deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(outcome["status"], "degraded")
+        self.assertEqual(self.manager.active_placement, "D")
+        self.assertFalse(self.manager.workers["small-1"].engine.is_alive())
+        self.assertTrue(self.adapter._interrupted)
+
+    async def test_success_checkpoint_failure_keeps_committed_replica(self):
+        persist = self.adapter._persist
+
+        def fail_checkpoint(record):
+            if record["phase"] == "succeeded":
+                raise OSError("journal full")
+            persist(record)
+
+        with patch.object(self.adapter, "_persist", side_effect=fail_checkpoint):
+            outcome = await PlacementExecutor(self.configs).execute_live("B", self.adapter,
+                operation_id="committed-checkpoint", deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(outcome["status"], "degraded")
+        self.assertEqual(outcome["last_verified"], "B")
+        self.assertEqual(self.manager.active_placement, "B")
+        self.assertTrue(self.manager.workers["small-1"].engine.is_alive())
+        self.assertTrue(self.adapter._interrupted)
+
+    async def test_cancelled_drain_retires_and_restarts_before_reporting_rollback(self):
+        await self.adapter.transition("B", operation_id="start-before-cancel",
+            deadline=asyncio.get_running_loop().time() + 5)
+        worker = self.manager.workers["small-1"]
+        generation = worker.generation
+        stopping, resume = asyncio.Event(), asyncio.Event()
+
+        async def slow_stop():
+            stopping.set()
+            await resume.wait()
+            await Engine.stop(worker.engine)
+
+        worker.engine.stop = slow_stop
+        task = asyncio.create_task(self.adapter.transition("D", operation_id="cancel-drain",
+            deadline=asyncio.get_running_loop().time() + 5))
+        await asyncio.wait_for(stopping.wait(), 1)
+        task.cancel()
+        resume.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.manager.active_placement, "B")
+        self.assertEqual(worker.state, "ready")
+        self.assertTrue(worker.engine.is_alive())
+        self.assertEqual(worker.generation, generation + 1)
 
     async def test_repeated_round_trip_retires_each_generation(self):
         worker = self.manager.workers["small-1"]
@@ -172,7 +250,9 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_preaccepted_request_dispatches_during_graceful_drain(self):
         await self.adapter.transition("B", operation_id="setup-b",
             deadline=asyncio.get_running_loop().time() + 5)
-        self.manager.selector = lambda candidates, policy, cursor, credits: ("small-1", {})
+        busy = self.manager.submit(RoutingRequest(model=LOW_MODEL,
+            messages=[{"role": "user", "content": "hello"}], max_tokens=1), "busy-original")
+        await busy.ready
         lease = self.manager.submit(RoutingRequest(model=LOW_MODEL,
             messages=[{"role": "user", "content": "hello"}], max_tokens=1), "drain-request")
         await lease.ready
@@ -186,6 +266,7 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
             lease.dispatched = True
         finally:
             await self.manager.release(lease, True)
+            await self.manager.release(busy, True)
             await task
 
     async def test_a_to_c_retained_spec_change_is_rejected_before_mutation(self):
@@ -283,7 +364,9 @@ class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(nvml.stop)
             async with app.router.lifespan_context(app):
                 manager = app.state.manager
-                manager.selector = lambda *args: ("small-1", {})
+                busy = manager.submit(RoutingRequest(model=LOW_MODEL,
+                    messages=[{"role": "user", "content": "hello"}], max_tokens=1), "busy-http")
+                await busy.ready
                 entered, finish = asyncio.Event(), asyncio.Event()
 
                 async def upstream(request):
@@ -313,3 +396,4 @@ class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual((await request).status_code, 200)
                         self.assertEqual((await removal)["status"], "succeeded")
                         self.assertEqual(manager.workers["small-1"].requests["completed"], 1)
+                        await manager.release(busy, True)

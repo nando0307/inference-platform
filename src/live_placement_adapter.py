@@ -11,6 +11,8 @@ from pathlib import Path
 import time
 from dataclasses import replace
 
+from .routing import select
+
 
 class PlacementRejected(RuntimeError):
     """A requested placement is outside the adapter's proved safety boundary."""
@@ -41,6 +43,8 @@ class LivePlacementAdapter:
         if (manager.mode != "local" or not isinstance(configs, dict) or not configs
                 or not 0 <= memory_reserve < 1):
             raise ValueError("Live placement requires local manager and validated configs.")
+        if manager.selector is not select:
+            raise ValueError("Live placement requires Python routing.")
         self.resource_probe = resource_probe or manager._nvml_sample
         uuids = {uuid for config in configs.values() for host in config.hosts.values()
                  for uuid in host.gpu_uuids}
@@ -87,14 +91,21 @@ class LivePlacementAdapter:
 
     def acknowledge_reconstructed_layout(self):
         """Clear interruption only after explicit fresh startup and old-group recovery."""
-        if (not self.manager.lifecycle._started or self.manager.lifecycle._recovery_required
-                or not all(self.manager.workers[key].state == "ready"
-                           for key in self.manager.active_worker_ids)):
+        try:
+            record = json.loads(self._journal.read_text())
+        except (OSError, ValueError) as error:
+            raise PlacementRejected("Prior placement journal is unavailable.") from error
+        if (not isinstance(record, dict) or record.get("schema_version") != 1
+                or not isinstance(record.get("epoch"), str)
+                or record["epoch"] == self.manager.lifecycle.epoch
+                or not self.manager.lifecycle._started or self.manager.lifecycle._recovery_required
+                or self.manager.lifecycle._lock_file is None
+                or self.manager.active_placement not in self.configs
+                or not self._target_is_fresh(self.manager.active_placement, {})):
             raise PlacementRejected("Layout recovery is not proven.")
-        if self._journal.exists():
-            archived = self._journal.with_name(self._journal.stem + "." + str(time.time_ns()) + ".json")
-            os.replace(self._journal, archived)
-            self._sync_journal_directory()
+        archived = self._journal.with_name(self._journal.stem + "." + str(time.time_ns()) + ".json")
+        os.replace(self._journal, archived)
+        self._sync_journal_directory()
         self._interrupted = False
 
     def _target_is_fresh(self, target, result):
@@ -140,6 +151,8 @@ class LivePlacementAdapter:
             async with asyncio.timeout(remaining):
                 await self._lock.acquire()
             try:
+                if self.manager.selector is not select:
+                    raise PlacementRejected("Live placement requires Python routing.")
                 if self._interrupted:
                     raise PlacementRejected("Interrupted operation requires explicit layout recovery.")
                 async with asyncio.timeout_at(deadline):
@@ -216,7 +229,11 @@ class LivePlacementAdapter:
                   "operation_id": operation_id, "source": source, "target": target,
                   "generation": worker.generation, "worker": key, "phase": "intent",
                   "forward_deadline": deadline, "started_at": time.time()}
-        self._persist(record)
+        try:
+            self._persist(record)
+        except BaseException:
+            self._interrupted = True
+            raise
         try:
             if added:
                 await self.manager.start_replica(
@@ -239,15 +256,17 @@ class LivePlacementAdapter:
                 operation_id=operation_id, receipt=result)
             result = committed
             result["generations"] = {key: self.manager.workers[key].generation for key in after}
-            self._operations[operation_id] = (target, result)
-            record.update(phase="succeeded", result=result)
-            self._persist(record)
-            return result
         except BaseException:
+            if operation_id in self.manager.placement_receipts:
+                self._interrupted = True
+                raise
             self._failed_operations.add(operation_id)
             record["phase"] = "compensating"
             record["recovery_deadline"] = asyncio.get_running_loop().time() + 30
-            self._persist(record)
+            try:
+                self._persist(record)
+            except BaseException:
+                self._interrupted = True
             try:
                 async with asyncio.timeout_at(record["recovery_deadline"]):
                     if added and worker.state != "stopped":
@@ -269,5 +288,16 @@ class LivePlacementAdapter:
             except BaseException:
                 record["phase"] = "degraded"
                 self._interrupted = True
-            self._persist(record)
+            try:
+                self._persist(record)
+            except BaseException:
+                self._interrupted = True
             raise
+        self._operations[operation_id] = (target, result)
+        record.update(phase="succeeded", result=result)
+        try:
+            self._persist(record)
+        except BaseException:
+            self._interrupted = True
+            raise
+        return result
