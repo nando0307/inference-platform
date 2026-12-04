@@ -35,6 +35,12 @@ def _bounded_inflight(value):
     return value
 
 
+def _positive_integer(value, label):
+    if type(value) is not int or value < 1:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
 def _positive(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{label} must be finite")
@@ -167,7 +173,8 @@ async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_
 async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                 *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p, step=None):
     _bounded_inflight(max_inflight)
-    capacity = max(1, max_pending)
+    _positive_integer(max_tokens, "max_tokens")
+    capacity = _positive_integer(max_pending, "max_pending")
     count = validate_rates([rate], duration_s)
     step = {} if step is None else step
     queue = asyncio.Queue(maxsize=capacity)
@@ -283,12 +290,13 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     if not any(w.model == model for w in config.workers):
         raise ValueError("Selected model has no worker in the serving configuration")
     validate_request_budget(rates, duration_s, warmups)
-    for name, value in (("max_tokens", max_tokens), ("timeout_s", timeout_s), ("slo_ms", slo_ms)):
+    for name, value in (("timeout_s", timeout_s), ("slo_ms", slo_ms)):
         _positive(value, name)
+    _positive_integer(max_tokens, "max_tokens")
+    _positive_integer(max_pending, "max_pending")
     _bounded_inflight(max_inflight)
     if timeout_s > MAX_REQUEST_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_s must not exceed {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
-    _positive(max_pending, "max_pending")
     if max_tokens > model_spec.context_tokens:
         raise ValueError("max_tokens exceeds the configured model context limit")
     target = httpx.URL(url)

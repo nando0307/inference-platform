@@ -38,6 +38,33 @@ class CapacityCalibrationTests(unittest.TestCase):
             with self.subTest(rates=rates, duration=duration), self.assertRaises(ValueError):
                 validate_rates(rates, duration)
 
+    def test_integer_workload_bounds_before_any_traffic(self):
+        async def run(max_tokens, max_pending):
+            return await run_calibration(
+                url="https://calibration.invalid", config_path="configs/serving-d.json",
+                model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=0.01,
+                max_tokens=max_tokens, max_inflight=1, max_pending=max_pending, timeout_s=1,
+                slo_ms=1000, messages=[{"role": "user", "content": "test"}],
+            )
+
+        async def step(max_tokens, max_pending):
+            return await _step(
+                None, "https://calibration.invalid", "test-model",
+                [{"role": "user", "content": "test"}], max_tokens, 1, 0.01,
+                max_inflight=1, max_pending=max_pending, timeout_s=1,
+                slo_ms=1000, temperature=0, top_p=1,
+            )
+
+        for label, max_tokens, max_pending in (("max_tokens", 1.5, 1),
+                                               ("max_pending", 1, 1.5),
+                                               ("max_tokens", True, 1),
+                                               ("max_pending", 1, 0)):
+            with self.subTest(label=label, max_tokens=max_tokens, max_pending=max_pending):
+                with self.assertRaisesRegex(ValueError, f"{label} must be a positive integer"):
+                    asyncio.run(run(max_tokens, max_pending))
+                with self.assertRaisesRegex(ValueError, f"{label} must be a positive integer"):
+                    asyncio.run(step(max_tokens, max_pending))
+
     def test_warmups_count_toward_fixed_request_ceiling(self):
         self.assertEqual(validate_request_budget([1], 2, 3), 5)
         with self.assertRaisesRegex(ValueError, "including warmups"):
