@@ -86,7 +86,8 @@ def main(scenario: str = "round-trip", approved_cost: str = ""):
         result["provider_termination"] = static._observe_provider_termination(time.monotonic() + 58)
     finally:
         static.app = prior_app
-    if (result.get("status") == "pending" and result["provider_termination"].get("status") == "confirmed"
+    if (result.get("status") == "pending" and result.get("evidence_commit") == "committed"
+            and result["provider_termination"].get("status") == "confirmed"
             and result.get("cleanup", {}).get("status") == "complete"
             and result.get("checks") and all(result["checks"].values())):
         result["status"] = "completed"

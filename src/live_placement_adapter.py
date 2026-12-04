@@ -62,8 +62,18 @@ class LivePlacementAdapter:
         self._operations = {}
         self._failed_operations = set()
 
+    def _sync_journal_directory(self):
+        fd = os.open(self._journal.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
     def _persist(self, record):
+        created = not self._journal.parent.exists()
         self._journal.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if created:
+            self.manager.lifecycle._sync_directory()
         fd, name = tempfile.mkstemp(dir=self._journal.parent, prefix=".placement-")
         try:
             with os.fdopen(fd, "w") as stream:
@@ -71,7 +81,7 @@ class LivePlacementAdapter:
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(name, self._journal)
-            self.manager.lifecycle._sync_directory()
+            self._sync_journal_directory()
         finally:
             Path(name).unlink(missing_ok=True)
 
@@ -84,21 +94,8 @@ class LivePlacementAdapter:
         if self._journal.exists():
             archived = self._journal.with_name(self._journal.stem + "." + str(time.time_ns()) + ".json")
             os.replace(self._journal, archived)
-            self.manager.lifecycle._sync_directory()
+            self._sync_journal_directory()
         self._interrupted = False
-
-    @staticmethod
-    def _spec(worker):
-        return hashlib.sha256(json.dumps({
-            "id": worker.id, "model": worker.model, "host": worker.host,
-            "gpu_uuid": worker.gpu_uuid, "cuda_device": worker.cuda_device,
-            "endpoint": worker.endpoint, "memory_utilization": worker.memory_utilization,
-            "max_sequences": worker.max_sequences,
-            "capacity_weight": worker.capacity_weight,
-            "startup_timeout_s": worker.startup_timeout_s,
-            "request_timeout_s": worker.request_timeout_s,
-            "service_token_env": worker.service_token_env,
-        }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def _target_is_fresh(self, target, result):
         expected = {worker.id for worker in self.configs[target].workers}
@@ -116,7 +113,7 @@ class LivePlacementAdapter:
             return False
         definitions = {worker.id: worker for worker in self.configs[target].workers}
         if any(self.manager.workers[key].state != "ready"
-               or self._spec(self.manager.workers[key].definition) != self._spec(definitions[key])
+               or self.manager.workers[key].definition != definitions[key]
                or not self.manager.workers[key].engine.is_alive()
                for key in expected):
             return False
@@ -183,7 +180,7 @@ class LivePlacementAdapter:
         before = {row.id: row for row in self.configs[source].workers}
         after = {row.id: row for row in self.configs[target].workers}
         common = before.keys() & after.keys()
-        if any(self._spec(before[key]) != self._spec(after[key]) for key in common):
+        if any(before[key] != after[key] for key in common):
             raise PlacementRejected("Retained workers have different execution specs.")
         added, removed = after.keys() - before.keys(), before.keys() - after.keys()
         if len(added) + len(removed) != 1 or len(added) > 1 or len(removed) > 1:

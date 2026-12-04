@@ -76,13 +76,15 @@ async def experiment(configs, scenario, budget, output):
             async with httpx.AsyncClient(base_url="http://127.0.0.1:8000",
                     headers={"authorization": f"Bearer {token}"}, timeout=180) as client:
                 async def sample(label):
-                    for model in configs["D"].models.values():
-                        response = await client.post("/v1/chat/completions", json={
+                    for name, model in configs["D"].models.items():
+                        responses = await asyncio.gather(*(client.post("/v1/chat/completions", json={
                             "model": model.id, "messages": [{"role": "user", "content": "Say hello"}],
                             "max_tokens": 8, "temperature": 0})
-                        response.raise_for_status()
-                        if response.json().get("model") != model.id:
-                            raise RuntimeError("Serving returned the wrong model.")
+                            for _ in range(2 if label == "B-attribution" and name == "small" else 1)))
+                        for response in responses:
+                            response.raise_for_status()
+                            if response.json().get("model") != model.id:
+                                raise RuntimeError("Serving returned the wrong model.")
                     summary["observations"].append({"phase": label, "at": time.time(),
                         "snapshot": manager.snapshot(), "requests": manager.metrics()["worker_requests"]})
                     checkpoint()

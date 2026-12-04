@@ -1,7 +1,9 @@
 import asyncio
 import os
+import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -94,6 +96,35 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet["routing_policy_source"], "D")
         self.assertEqual(set(packet["config_semantic_sha256"]), {"B", "D"})
         self.assertTrue(all(len(digest) == 64 for digest in packet["config_semantic_sha256"].values()))
+        changed = dict(self.configs)
+        changed["D"] = replace(changed["D"], policy="round-robin")
+        _, _, revised = preflight(changed, "round-trip", 1568)
+        self.assertEqual(revised["routing_policy"], "round-robin")
+        self.assertNotEqual(revised["config_semantic_sha256"]["D"], packet["config_semantic_sha256"]["D"])
+        self.assertEqual(revised["config_semantic_sha256"]["B"], packet["config_semantic_sha256"]["B"])
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux directory fsync required")
+    async def test_placement_journal_syncs_new_directory_and_archive(self):
+        synced = []
+        real_fsync = os.fsync
+
+        def record(fd):
+            stat = os.fstat(fd)
+            synced.append((stat.st_dev, stat.st_ino))
+            real_fsync(fd)
+
+        journal_dir = self.adapter._journal.parent
+        self.assertFalse(journal_dir.exists())
+        with patch("src.live_placement_adapter.os.fsync", side_effect=record):
+            await self.adapter.transition("B", operation_id="durable", deadline=asyncio.get_running_loop().time() + 5)
+            directory = journal_dir.stat()
+            parent = journal_dir.parent.stat()
+            self.assertIn((directory.st_dev, directory.st_ino), synced)
+            self.assertIn((parent.st_dev, parent.st_ino), synced)
+            synced.clear()
+            self.adapter.acknowledge_reconstructed_layout()
+            self.assertIn((directory.st_dev, directory.st_ino), synced)
+        self.assertFalse(self.adapter._journal.exists())
 
     async def test_repeated_round_trip_retires_each_generation(self):
         worker = self.manager.workers["small-1"]

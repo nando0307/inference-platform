@@ -165,7 +165,6 @@ class MultiWorkerManager:
         self.lifecycle = WorkerLifecycle(self)
         self._placement_lock = asyncio.Lock()
         self.placement_operation_lock = asyncio.Lock()
-        self._placement_gpu_locks = {}
         self.active_placement = config.placement
         self.active_worker_ids = set(self.initial_workers)
         self.runtime_identity = {}
@@ -351,29 +350,26 @@ class MultiWorkerManager:
                 raise RuntimeError("Replica state or generation changed before startup.")
             if any(pin.worker_id == worker_id for pin in self.lifecycle.pins.values()) or worker.active or worker.queue:
                 raise RuntimeError("Replica has outstanding lifecycle work.")
-            lock = self._placement_gpu_locks.setdefault(
-                (worker.definition.host, worker.definition.gpu_uuid), asyncio.Lock())
             lifecycle_armed = False
             try:
                 self.lifecycle.worker_starting(worker)
                 lifecycle_armed = True
                 worker.state = "starting"
                 async with asyncio.timeout_at(deadline):
-                    async with lock:
-                        evidence_launch = None
-                        if isinstance(worker.engine, VLLMEngine):
-                            nonce = uuid.uuid4().hex
-                            evidence_dir = (self.lifecycle._state_dir / "runtime-evidence" /
-                                            f"{worker_id}-{expected_generation}-{nonce}")
-                            evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
-                            evidence_launch = {"directory": evidence_dir, "nonce": nonce}
-                            await worker.engine.start(worker.definition.model,
-                                                      runtime_evidence=evidence_launch)
-                        else:
-                            if runtime_evidence_verifier is None:
-                                raise RuntimeError(
-                                    "Live replica startup requires a vLLM engine with runtime GPU evidence.")
-                            await worker.engine.start(worker.definition.model)
+                    evidence_launch = None
+                    if isinstance(worker.engine, VLLMEngine):
+                        nonce = uuid.uuid4().hex
+                        evidence_dir = (self.lifecycle._state_dir / "runtime-evidence" /
+                                        f"{worker_id}-{expected_generation}-{nonce}")
+                        evidence_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+                        evidence_launch = {"directory": evidence_dir, "nonce": nonce}
+                        await worker.engine.start(worker.definition.model,
+                                                  runtime_evidence=evidence_launch)
+                    else:
+                        if runtime_evidence_verifier is None:
+                            raise RuntimeError(
+                                "Live replica startup requires a vLLM engine with runtime GPU evidence.")
+                        await worker.engine.start(worker.definition.model)
                     self.lifecycle.worker_started(worker)
                     if self.closing or worker.generation != expected_generation:
                         raise RuntimeError("Replica generation changed during startup.")
