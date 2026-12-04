@@ -981,7 +981,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown", 
                                                  "confirmed": record["complete"] and total_completed > 0},
                         })
                 summary["calibrations"][label] = record
-                _checkpoint(run_dir, summary, deadline)
+                _checkpoint(run_dir, summary, deadline - CLEANUP_RESERVE_SECONDS)
                 if completed.returncode != 0 or not record.get("complete"):
                     raise RuntimeError(f"Capacity calibration for {label} did not complete.")
             summary["checks"]["both_model_calibrations"] = True

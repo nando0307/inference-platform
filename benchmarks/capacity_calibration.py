@@ -368,6 +368,7 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                     step["snapshot_after"] = await _snapshot(client, str(target))
                     _check_placement(step["snapshot_after"], config)
                 result["postflight"] = await _snapshot(client, str(target))
+                _check_placement(result["postflight"], config)
     except TimeoutError:
         result.update(complete=False, incomplete_reason="deadline_exceeded")
     except (ValueError, httpx.HTTPError) as error:
