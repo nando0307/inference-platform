@@ -25,6 +25,13 @@ MAX_REQUESTS_PER_STEP = 100_000
 MAX_STEP_SECONDS = 600
 MAX_REQUEST_TIMEOUT_SECONDS = 120
 MAX_RUN_SECONDS = 3600
+MAX_INFLIGHT = 128
+
+
+def _bounded_inflight(value):
+    if type(value) is not int or not 1 <= value <= MAX_INFLIGHT:
+        raise ValueError(f"max_inflight must be an integer from 1 to {MAX_INFLIGHT}")
+    return value
 
 
 def _positive(value, label):
@@ -56,7 +63,8 @@ def validate_rates(rates, duration_s):
 def _response_summary(rows, elapsed_s, slo_ms):
     successes = [r for r in rows if r["status"] == "success"]
     latencies = [r["e2e_ms"] for r in successes]
-    good = [r for r in successes if r["e2e_ms"] <= slo_ms]
+    good = [r for r in successes if r["offered_to_completion_ms"] <= slo_ms
+            and r["completion_offset_s"] <= elapsed_s]
     offered = len(rows)
     return {
         "offered": offered,
@@ -79,8 +87,7 @@ def _response_summary(rows, elapsed_s, slo_ms):
 
 async def _snapshot(client, base_url):
     result = {}
-    for name, path in (("health", "/health"), ("ready", "/ready"),
-                       ("models", "/v1/models"), ("metrics", "/metrics")):
+    for name, path in (("health", "/health"), ("ready", "/ready"), ("metrics", "/metrics")):
         try:
             response = await client.get(base_url.rstrip("/") + path)
             result[name] = {"http_status": response.status_code}
@@ -92,6 +99,25 @@ async def _snapshot(client, base_url):
         except httpx.HTTPError as error:
             result[name] = {"error": type(error).__name__}
     return result
+
+
+def _check_placement(snapshot, config):
+    metrics = snapshot.get("metrics", {})
+    body = metrics.get("body")
+    if metrics.get("http_status") != 200 or not isinstance(body, dict):
+        raise ValueError("Serving endpoint placement metrics unavailable")
+    workers = body.get("workers")
+    expected = {w.id: (w.model, next(m.revision for m in config.models.values() if m.id == w.model),
+                       w.gpu_uuid) for w in config.workers}
+    if (not isinstance(workers, dict) or set(workers) != set(expected)
+            or not isinstance(body.get("models"), dict)
+            or set(body["models"]) != {m.id for m in config.models.values()}):
+        raise ValueError("Serving endpoint placement does not match configuration")
+    for worker_id, (model, revision, gpu_uuid) in expected.items():
+        row = workers[worker_id]
+        if (not isinstance(row, dict) or (row.get("model"), row.get("revision"),
+                row.get("physical_gpu_uuid")) != (model, revision, gpu_uuid)):
+            raise ValueError("Serving endpoint placement does not match configuration")
 
 
 async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_s, temperature, top_p):
@@ -113,9 +139,11 @@ async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_
 
 
 async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
-                *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p):
+                *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p, step=None):
+    _bounded_inflight(max_inflight)
     capacity = max(1, max_pending)
     count = validate_rates([rate], duration_s)
+    step = {} if step is None else step
     queue = asyncio.Queue(maxsize=capacity)
     rows = []
     rows_lock = asyncio.Lock()
@@ -147,7 +175,8 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                     row["error_code"] = f"http_{response.status_code}"
                 else:
                     body = response.json()
-                    usage = body.get("usage", {}) if isinstance(body, dict) else {}
+                    usage = body.get("usage") if isinstance(body, dict) else None
+                    usage = usage if isinstance(usage, dict) else {}
                     prompt = usage.get("prompt_tokens")
                     completion = usage.get("completion_tokens")
                     if (type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0
@@ -161,20 +190,25 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             except (httpx.HTTPError, ValueError):
                 row.update(status="error", error_code="transport_or_json_error")
             finally:
-                row["e2e_ms"] = (perf_counter() - started) * 1000
+                row["completion_offset_s"] = perf_counter() - epoch
+                row["e2e_ms"] = (row["completion_offset_s"] - row["submit_offset_s"]) * 1000
+                row["offered_to_completion_ms"] = (row["completion_offset_s"] - row["offered_at"]) * 1000
                 async with rows_lock:
                     rows.append(row)
                 queue.task_done()
 
-    workers = [asyncio.create_task(worker()) for _ in range(max_inflight)]
+    workers = [asyncio.create_task(worker()) for _ in range(min(max_inflight, count))]
+    finished = False
     try:
         for index in range(count):
             due = index / rate
             delay = epoch + due - perf_counter()
             if delay > 0:
                 await asyncio.sleep(delay)
-            row = {"iteration": index + 1, "offered_at": perf_counter() - epoch,
-                   "submit_offset_s": None, "queue_wait_ms": None, "e2e_ms": None,
+            row = {"iteration": index + 1, "scheduled_offset_s": due,
+                   "offered_at": perf_counter() - epoch, "submit_offset_s": None,
+                   "completion_offset_s": None, "offered_to_completion_ms": None,
+                   "queue_wait_ms": None, "e2e_ms": None,
                    "http_status": None, "status": "generator_dropped", "error_code": None,
                    "submitted": False, "prompt_tokens": None, "completion_tokens": None}
             try:
@@ -187,15 +221,19 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
         for _ in workers:
             await queue.put(None)
         await asyncio.gather(*workers)
+        finished = True
     finally:
         for task in workers:
             if not task.done():
                 task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
-    rows.sort(key=lambda row: row["iteration"])
-    return {"offered_rate_rps": rate, "rows": rows,
-            "summary": _response_summary(rows, duration_s, slo_ms),
-            "actual_elapsed_seconds": perf_counter() - epoch}
+        rows[:] = [row for row in rows if row["status"] != "pending"]
+        rows.sort(key=lambda row: row["iteration"])
+        elapsed = perf_counter() - epoch
+        step.update(offered_rate_rps=rate, rows=rows,
+                    summary=_response_summary(rows, duration_s if finished else min(elapsed, duration_s), slo_ms),
+                    actual_elapsed_seconds=elapsed, complete=finished)
+    return step
 
 
 def _revision():
@@ -215,8 +253,9 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     if not any(w.model == model for w in config.workers):
         raise ValueError("Selected model has no worker in the serving configuration")
     validate_rates(rates, duration_s)
-    for name, value in (("max_tokens", max_tokens), ("max_inflight", max_inflight), ("timeout_s", timeout_s), ("slo_ms", slo_ms)):
+    for name, value in (("max_tokens", max_tokens), ("timeout_s", timeout_s), ("slo_ms", slo_ms)):
         _positive(value, name)
+    _bounded_inflight(max_inflight)
     if timeout_s > MAX_REQUEST_TIMEOUT_SECONDS:
         raise ValueError(f"timeout_s must not exceed {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
     _positive(max_pending, "max_pending")
@@ -253,30 +292,36 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                      "request_timeout_seconds": timeout_s, "slo_ms": slo_ms,
                      "arrival_process": "constant_open_loop"},
         "warmups": [], "preflight": {}, "postflight": {}, "steps": [],
+        "complete": True, "incomplete_reason": None,
     }
     limits = httpx.Limits(max_connections=max_inflight, max_keepalive_connections=max_inflight)
     token = os.environ.get("INFERENCE_API_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else None
-    async with asyncio.timeout(MAX_RUN_SECONDS):
-        async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
-                                     trust_env=False) as client:
-            result["preflight"] = await _snapshot(client, str(target))
-            if result["preflight"].get("health", {}).get("http_status") != 200:
-                raise ValueError("Serving endpoint health preflight failed")
-            if result["preflight"].get("ready", {}).get("http_status") != 200:
-                raise ValueError("Serving endpoint is not ready")
-            result["warmups"] = await _warmup(client, str(target), model, messages, max_tokens,
-                                              warmups, timeout_s, temperature, top_p)
-            for rate in rates:
-                before = await _snapshot(client, str(target))
-                step = await _step(client, str(target), model, messages, max_tokens, rate, duration_s,
-                                   max_inflight=max_inflight, max_pending=max_pending,
-                                   timeout_s=timeout_s, slo_ms=slo_ms,
-                                   temperature=temperature, top_p=top_p)
-                step["snapshot_before"] = before
-                step["snapshot_after"] = await _snapshot(client, str(target))
-                result["steps"].append(step)
-            result["postflight"] = await _snapshot(client, str(target))
+    try:
+        async with asyncio.timeout(MAX_RUN_SECONDS):
+            async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
+                                         trust_env=False) as client:
+                result["preflight"] = await _snapshot(client, str(target))
+                if result["preflight"].get("health", {}).get("http_status") != 200:
+                    raise ValueError("Serving endpoint health preflight failed")
+                if result["preflight"].get("ready", {}).get("http_status") != 200:
+                    raise ValueError("Serving endpoint is not ready")
+                _check_placement(result["preflight"], config)
+                result["warmups"] = await _warmup(client, str(target), model, messages, max_tokens,
+                                                  warmups, timeout_s, temperature, top_p)
+                for rate in rates:
+                    before = await _snapshot(client, str(target))
+                    _check_placement(before, config)
+                    step = {"snapshot_before": before}
+                    result["steps"].append(step)
+                    await _step(client, str(target), model, messages, max_tokens, rate, duration_s,
+                                max_inflight=max_inflight, max_pending=max_pending,
+                                timeout_s=timeout_s, slo_ms=slo_ms,
+                                temperature=temperature, top_p=top_p, step=step)
+                    step["snapshot_after"] = await _snapshot(client, str(target))
+                result["postflight"] = await _snapshot(client, str(target))
+    except TimeoutError:
+        result.update(complete=False, incomplete_reason="deadline_exceeded")
     return result
 
 
@@ -318,8 +363,8 @@ def main(argv=None):
         print(f"{step['offered_rate_rps']:g} rps: offered={summary['offered']} completed={summary['completed']} "
               f"goodput={summary['slo_goodput_rps']:.3f} rps p95={latency['p95']} ms "
               f"rejected={summary['rejected']} failed={summary['failed']} generator_dropped={summary['generator_dropped']}")
-    print(f"Saved {args.output}")
-    return 0
+    print(f"Saved {args.output}" + (" (incomplete: deadline_exceeded)" if not result["complete"] else ""))
+    return 0 if result["complete"] else 1
 
 
 if __name__ == "__main__":

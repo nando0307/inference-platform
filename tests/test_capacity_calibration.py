@@ -1,5 +1,6 @@
 import asyncio
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -25,6 +26,83 @@ class CapacityCalibrationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "without credentials"):
             asyncio.run(run())
+
+    def test_preflight_rejects_wrong_placement_without_measuring(self):
+        posts = []
+
+        async def handler(request):
+            if request.url.path == "/metrics":
+                return httpx.Response(200, json={"models": {
+                    "Qwen/Qwen2.5-0.5B-Instruct": {}, "Qwen/Qwen3-1.7B": {},
+                }, "workers": {
+                    "small-0": {"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                                "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+                    "large-1": {"model": "Qwen/Qwen3-1.7B",
+                                "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000002"},
+                }})
+            if request.method == "POST":
+                posts.append(request)
+            return httpx.Response(200, json={"status": "ready"})
+
+        async def run():
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
+                return await run_calibration(
+                        url="http://calibration.invalid", config_path="configs/serving-d.json",
+                        model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=1,
+                        max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                        slo_ms=1000, messages=[{"role": "user", "content": "test"}],
+                    )
+
+        with self.assertRaisesRegex(ValueError, "placement does not match"):
+            asyncio.run(run())
+        self.assertEqual(posts, [])
+
+    def test_deadline_returns_completed_raw_samples_as_incomplete(self):
+        posts = 0
+
+        async def handler(request):
+            nonlocal posts
+            if request.url.path == "/metrics":
+                return httpx.Response(200, json={"models": {
+                    "Qwen/Qwen2.5-0.5B-Instruct": {}, "Qwen/Qwen3-1.7B": {},
+                }, "workers": {
+                    "small-0": {"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                                "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+                    "large-0": {"model": "Qwen/Qwen3-1.7B",
+                                "revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+                                "physical_gpu_uuid": "GPU-00000000-0000-0000-0000-000000000001"},
+                }})
+            if request.method == "GET":
+                return httpx.Response(200, json={"status": "ready"})
+            posts += 1
+            if posts == 4:
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                                             "usage": {"prompt_tokens": 2, "completion_tokens": 1}})
+
+        async def run():
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client), \
+                    patch("benchmarks.capacity_calibration.MAX_RUN_SECONDS", 0.15):
+                return await run_calibration(
+                    url="http://calibration.invalid", config_path="configs/serving-d.json",
+                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[50, 100], duration_s=0.02,
+                    max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                    slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
+                )
+
+        result = asyncio.run(run())
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["incomplete_reason"], "deadline_exceeded")
+        self.assertEqual(len(result["steps"]), 2)
+        self.assertTrue(result["steps"][0]["complete"])
+        self.assertFalse(result["steps"][1]["complete"])
+        self.assertEqual(result["steps"][1]["summary"]["completed"], 1)
+        self.assertEqual(result["steps"][1]["rows"][0]["prompt_tokens"], 2)
 
     def test_step_rejects_overflow_before_scheduling(self):
         async def run():
@@ -71,9 +149,11 @@ class CapacityCalibrationTests(unittest.TestCase):
 
     def test_summary_separates_slo_goodput_and_generator_drops(self):
         rows = [
-            {"status": "success", "e2e_ms": 80, "submitted": True,
+            {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 80,
+             "completion_offset_s": 0.08, "submitted": True,
              "queue_wait_ms": 1, "prompt_tokens": 12, "completion_tokens": 5},
-            {"status": "success", "e2e_ms": 120, "submitted": True,
+            {"status": "success", "e2e_ms": 120, "offered_to_completion_ms": 120,
+             "completion_offset_s": 0.12, "submitted": True,
              "queue_wait_ms": 2, "prompt_tokens": 12, "completion_tokens": 5},
             {"status": "rejected", "e2e_ms": 3, "submitted": True,
              "queue_wait_ms": 0, "prompt_tokens": None, "completion_tokens": None},
@@ -85,6 +165,49 @@ class CapacityCalibrationTests(unittest.TestCase):
                           summary["generator_dropped"]), (4, 2, 1, 1))
         self.assertEqual(summary["slo_goodput_rps"], 1)
         self.assertEqual(summary["prompt_tokens"], 24)
+
+    def test_slo_goodput_excludes_queue_wait_and_post_window_completions(self):
+        rows = [
+            {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 580,
+             "completion_offset_s": 0.8, "submitted": True, "queue_wait_ms": 500,
+             "prompt_tokens": 2, "completion_tokens": 2},
+            {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 80,
+             "completion_offset_s": 1.1, "submitted": True, "queue_wait_ms": 0,
+             "prompt_tokens": 2, "completion_tokens": 2},
+        ]
+        summary = _response_summary(rows, 1, 100)
+        self.assertEqual(summary["completed"], 2)
+        self.assertEqual(summary["slo_goodput_rps"], 0)
+        self.assertEqual(summary["goodput_fraction"], 0)
+
+    def test_malformed_usage_is_recorded_without_stalling_queue(self):
+        async def handler(request):
+            return httpx.Response(200, json={"model": "test-model", "usage": None})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await _step(
+                    client, "http://calibration.invalid", "test-model",
+                    [{"role": "user", "content": "test"}], 2, 100, 0.02,
+                    max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+
+        rows = asyncio.run(asyncio.wait_for(run(), 1))["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row["error_code"] == "invalid_response_identity_or_usage" for row in rows))
+
+    def test_inflight_is_bounded_before_worker_creation(self):
+        async def run():
+            return await _step(
+                None, "http://calibration.invalid", "test-model",
+                [{"role": "user", "content": "test"}], 2, 1, 1,
+                max_inflight=100_000_000, max_pending=1, timeout_s=1, slo_ms=1000,
+                temperature=0, top_p=1,
+            )
+
+        with self.assertRaisesRegex(ValueError, "max_inflight"):
+            asyncio.run(run())
 
     def test_open_loop_step_bounds_pending_queue_and_records_drops(self):
         async def handler(request):
@@ -113,6 +236,9 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(len(result["rows"]), 10)
         self.assertTrue(all(row["status"] in {"success", "generator_dropped"}
                             for row in result["rows"]))
+        self.assertEqual(result["rows"][1]["scheduled_offset_s"], 0.01)
+        self.assertGreaterEqual(result["rows"][1]["offered_at"], 0.01)
+        self.assertTrue(result["complete"])
 
 
 if __name__ == "__main__":
