@@ -143,10 +143,13 @@ async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_
                  samples):
     for iteration in range(1, count + 1):
         started = perf_counter()
-        response = await client.post(base_url.rstrip("/") + "/v1/chat/completions", json={
-            "model": model, "messages": messages, "max_tokens": max_tokens,
-            "temperature": temperature, "top_p": top_p, "stream": False,
-        }, timeout=timeout_s)
+        try:
+            response = await client.post(base_url.rstrip("/") + "/v1/chat/completions", json={
+                "model": model, "messages": messages, "max_tokens": max_tokens,
+                "temperature": temperature, "top_p": top_p, "stream": False,
+            }, timeout=timeout_s)
+        except httpx.HTTPError as error:
+            raise ValueError(f"Warmup request {iteration} failed: {type(error).__name__}") from error
         elapsed_ms = (perf_counter() - started) * 1000
         if response.status_code != 200:
             raise ValueError(f"Warmup request {iteration} failed with HTTP {response.status_code}")

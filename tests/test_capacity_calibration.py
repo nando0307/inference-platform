@@ -95,6 +95,31 @@ class CapacityCalibrationTests(unittest.TestCase):
             asyncio.run(run())
         self.assertEqual(posts, [])
 
+    def test_warmup_transport_failure_is_a_calibration_error(self):
+        posts = []
+
+        async def handler(request):
+            if request.url.path == "/metrics":
+                return httpx.Response(200, json=placement_metrics())
+            if request.method == "POST":
+                posts.append(request)
+                raise httpx.ReadTimeout("warmup timed out")
+            return httpx.Response(200, json={"status": "ready"})
+
+        async def run():
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
+                return await run_calibration(
+                    url="https://calibration.invalid", config_path="configs/serving-d.json",
+                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[1], duration_s=1,
+                    max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                    slo_ms=1000, messages=[{"role": "user", "content": "test"}],
+                )
+
+        with self.assertRaisesRegex(ValueError, "Warmup request 1 failed: ReadTimeout"):
+            asyncio.run(run())
+        self.assertEqual(len(posts), 1)
+
     def test_deadline_returns_completed_raw_samples_as_incomplete(self):
         posts = 0
 
@@ -144,7 +169,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             asyncio.run(run())
 
     def test_cancelled_step_stops_requests_during_offer_and_drain(self):
-        async def run(rate, duration):
+        async def run(rate, duration, max_pending, drain=False):
             started = asyncio.Event()
             active = 0
 
@@ -163,20 +188,26 @@ class CapacityCalibrationTests(unittest.TestCase):
                 step = asyncio.create_task(_step(
                     client, "http://calibration.invalid", "test-model",
                     [{"role": "user", "content": "test"}], 2, rate, duration,
-                    max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                    max_inflight=1, max_pending=max_pending, timeout_s=1, slo_ms=1000,
                     temperature=0, top_p=1, step=step_evidence,
                 ))
                 await asyncio.wait_for(started.wait(), 1)
+                if drain:
+                    await asyncio.sleep(duration + 0.02)
                 step.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await asyncio.wait_for(step, 1)
                 self.assertEqual(active, 0)
                 self.assertFalse(step_evidence["complete"])
-                self.assertEqual(len(step_evidence["rows"]), math.ceil(rate * duration))
+                self.assertEqual(len(step_evidence["rows"]), math.ceil(rate * duration) if drain else 1)
                 self.assertTrue(all(row["status"] != "pending" for row in step_evidence["rows"]))
+                if max_pending > 1:
+                    self.assertEqual(sum(row["error_code"] == "cancelled_before_submission"
+                                         for row in step_evidence["rows"]), 3)
 
-        asyncio.run(run(2, 1))
-        asyncio.run(run(1, 0.1))
+        asyncio.run(run(2, 1, 1))
+        asyncio.run(run(1, 0.1, 1, drain=True))
+        asyncio.run(run(100, 0.04, 8, drain=True))
 
     def test_summary_separates_slo_goodput_and_generator_drops(self):
         rows = [
