@@ -105,6 +105,13 @@ async def experiment(configs, scenario, budget, output):
                     except RuntimeError as error:
                         if "failure injection" not in str(error):
                             raise
+                        summary["failure_evidence"] = {
+                            "type": type(error).__name__,
+                            "phase": "post_readiness_activation",
+                            "operation_id": "inject-add",
+                            "message": str(error)[:256],
+                        }
+                        checkpoint()
                     finally:
                         manager.commit_placement = original
                     summary["checks"]["compensation"] = (

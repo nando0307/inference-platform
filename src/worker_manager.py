@@ -165,7 +165,6 @@ class MultiWorkerManager:
         self.lifecycle = WorkerLifecycle(self)
         self._placement_lock = asyncio.Lock()
         self.placement_operation_lock = asyncio.Lock()
-        self.placement_revision = 0
         self._placement_gpu_locks = {}
         self.active_placement = config.placement
         self.active_worker_ids = set(self.initial_workers)
@@ -501,7 +500,6 @@ class MultiWorkerManager:
                         self.runtime_launches[(key, worker.generation)])
             self.active_worker_ids = worker_ids
             self.active_placement = target
-            self.placement_revision += 1
             self.placement_receipts[operation_id] = dict(receipt)
             return dict(receipt)
 

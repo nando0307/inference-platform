@@ -247,9 +247,11 @@ class LivePlacementAdapter:
                         await self.manager.lifecycle.drain(key)
                         worker.state = "stopped"
                     elif removed and worker.state == "draining":
-                        if not worker.engine.is_alive():
-                            raise RuntimeError("Removed generation is no longer alive.")
-                        worker.state = "ready"
+                        await self.manager.lifecycle.drain(key)
+                        worker.state = "stopped"
+                        await self.manager.start_replica(key, expected_generation=worker.generation,
+                            deadline=record["recovery_deadline"],
+                            runtime_evidence_verifier=self.runtime_evidence_verifier)
                     elif removed and worker.state == "stopped":
                         await self.manager.start_replica(key, expected_generation=worker.generation,
                             deadline=record["recovery_deadline"],

@@ -694,6 +694,8 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None,
                                          selector=selector, initial_workers=initial_workers)
             app.state.placement_adapter = None
             if placement_configs is not None:
+                if backend != "python":
+                    raise RuntimeError("Live placement requires Python routing.")
                 from .live_placement_adapter import LivePlacementAdapter
                 app.state.placement_adapter = LivePlacementAdapter(manager, placement_configs)
         app.state.manager = manager

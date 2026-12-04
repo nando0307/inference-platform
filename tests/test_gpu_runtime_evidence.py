@@ -13,6 +13,7 @@ from src.gpu_runtime_evidence import (
     verify_runtime_evidence,
 )
 from src.vllm_engine import LOW_MODEL, MODEL_SPECS
+from src.worker_manager import MultiWorkerManager
 
 GPU = 'GPU-00000000-0000-0000-0000-000000000001'
 
@@ -34,6 +35,11 @@ class Driver:
 
 
 class RuntimeEvidenceTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "Linux /proc required")
+    def test_process_rows_reports_current_process_ancestry(self):
+        row = next(row for row in MultiWorkerManager._process_rows() if row["pid"] == os.getpid())
+        self.assertEqual(row, {"pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp()})
+
     def setUp(self):
         self.worker = SimpleNamespace(id='small-0', model=LOW_MODEL, gpu_uuid=GPU)
         self.rows = [{'pid': 30, 'ppid': 12, 'pgid': 30},
