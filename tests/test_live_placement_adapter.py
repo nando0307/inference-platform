@@ -103,7 +103,10 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(packet["routing_policy"], "least-inflight")
         self.assertEqual(packet["routing_policy_source"], "D")
         self.assertEqual(set(packet["config_semantic_sha256"]), {"B", "D"})
-        self.assertTrue(all(len(digest) == 64 for digest in packet["config_semantic_sha256"].values()))
+        self.assertEqual(packet["config_semantic_sha256"], {
+            "B": "b251c3a048e72c037ab6423d6b93df2b73df4ac3cc8d9856c1323bcbb1db4b95",
+            "D": "3e3958cacad514e2053bb098dec5a58b792e32c5b9ea32d3fb7738a427212b75",
+        })
         changed = dict(self.configs)
         changed["D"] = replace(changed["D"], policy="round-robin")
         _, _, revised = preflight(changed, "round-trip", 1568)
@@ -207,6 +210,27 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker.state, "ready")
         self.assertTrue(worker.engine.is_alive())
         self.assertEqual(worker.generation, generation + 1)
+
+    async def test_cancel_after_retirement_restarts_advanced_generation(self):
+        await self.adapter.transition("B", operation_id="start-before-retirement",
+            deadline=asyncio.get_running_loop().time() + 5)
+        worker = self.manager.workers["small-1"]
+        generation = worker.generation
+
+        async def cancel_before_commit(*args, **kwargs):
+            self.assertEqual(worker.generation, generation + 1)
+            self.assertEqual(worker.state, "stopped")
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+
+        with patch.object(self.manager, "commit_placement", side_effect=cancel_before_commit):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.adapter.transition("D", operation_id="cancel-after-retirement",
+                    deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(worker.generation, generation + 1)
+        self.assertEqual(worker.state, "ready")
+        self.assertTrue(worker.engine.is_alive())
+        self.assertEqual(self.manager.active_placement, "B")
 
     async def test_repeated_round_trip_retires_each_generation(self):
         worker = self.manager.workers["small-1"]

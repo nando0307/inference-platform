@@ -126,8 +126,15 @@ async def experiment(configs, scenario, budget, output):
                     finally:
                         manager.commit_placement = original
                     summary["observed_placements"].append(manager.active_placement)
+                    journal = json.loads(adapter._journal.read_text())
                     summary["checks"]["compensation"] = (
-                        manager.active_placement == "D" and manager.workers["small-1"].state == "stopped")
+                        journal.get("epoch") == manager.lifecycle.epoch
+                        and journal.get("operation_id") == "inject-add"
+                        and journal.get("phase") == "rolled_back"
+                        and not adapter._interrupted
+                        and "inject-add" not in manager.placement_receipts
+                        and adapter._target_is_fresh("D", {})
+                        and manager.workers["small-1"].state == "stopped")
                 else:
                     summary["operations"].append(await executor.execute_live(
                         "B", adapter, operation_id="add-small-1", deadline=min(deadline, asyncio.get_running_loop().time() + 390)))
@@ -144,6 +151,8 @@ async def experiment(configs, scenario, budget, output):
                     summary["operations"].append(await executor.execute_live(
                         "D", adapter, operation_id="remove-small-1", deadline=min(deadline, asyncio.get_running_loop().time() + 210)))
                     summary["observed_placements"].append(manager.active_placement)
+                    if summary["operations"][-1]["status"] != "succeeded":
+                        raise RuntimeError("Removal did not succeed.")
                 stop_traffic.set()
                 await traffic
                 traffic = None

@@ -274,11 +274,12 @@ class LivePlacementAdapter:
                         worker.state = "stopped"
                     elif removed and worker.state in {"draining", "stopped"}:
                         entry = self.manager.lifecycle._drain_tasks.get(key)
-                        if entry is not None and entry[0] == record["generation"]:
+                        if (entry is not None and entry[0] == record["generation"]
+                                and worker.generation == record["generation"]):
                             await self.manager.lifecycle.drain(key)
                             worker.state = "stopped"
                         if worker.state == "draining":
-                            if not worker.engine.is_alive():
+                            if worker.generation != record["generation"] or not worker.engine.is_alive():
                                 raise RuntimeError("Removed generation is no longer alive.")
                             worker.state = "ready"
                         else:
