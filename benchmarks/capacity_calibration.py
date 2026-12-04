@@ -34,7 +34,7 @@ def _positive(value, label):
         raise ValueError(f"{label} must be positive")
 
 
-def validate_rates(rates, duration_s, max_requests=MAX_REQUESTS_PER_STEP):
+def validate_rates(rates, duration_s):
     if not rates or len(set(rates)) != len(rates):
         raise ValueError("Provide one or more unique offered rates")
     for rate in rates:
@@ -42,9 +42,14 @@ def validate_rates(rates, duration_s, max_requests=MAX_REQUESTS_PER_STEP):
     _positive(duration_s, "duration_s")
     if duration_s > MAX_STEP_SECONDS:
         raise ValueError(f"duration_s must not exceed {MAX_STEP_SECONDS} seconds")
-    count = sum(math.ceil(rate * duration_s) for rate in rates)
-    if count > max_requests:
-        raise ValueError(f"Calibration would schedule {count} requests; limit is {max_requests}")
+    count = 0
+    for rate in rates:
+        scheduled = rate * duration_s
+        if not math.isfinite(scheduled):
+            raise ValueError("rate times duration_s must be finite")
+        count += math.ceil(scheduled)
+    if count > MAX_REQUESTS_PER_STEP:
+        raise ValueError(f"Calibration would schedule {count} requests; limit is {MAX_REQUESTS_PER_STEP}")
     return count
 
 
@@ -110,9 +115,7 @@ async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_
 async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                 *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p):
     capacity = max(1, max_pending)
-    count = math.ceil(rate * duration_s)
-    if count > MAX_REQUESTS_PER_STEP:
-        raise ValueError(f"Rate step exceeds {MAX_REQUESTS_PER_STEP} scheduled requests")
+    count = validate_rates([rate], duration_s)
     queue = asyncio.Queue(maxsize=capacity)
     rows = []
     rows_lock = asyncio.Lock()
@@ -164,25 +167,31 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                 queue.task_done()
 
     workers = [asyncio.create_task(worker()) for _ in range(max_inflight)]
-    for index in range(count):
-        due = index / rate
-        delay = epoch + due - perf_counter()
-        if delay > 0:
-            await asyncio.sleep(delay)
-        row = {"iteration": index + 1, "offered_at": perf_counter() - epoch,
-               "submit_offset_s": None, "queue_wait_ms": None, "e2e_ms": None,
-               "http_status": None, "status": "generator_dropped", "error_code": None,
-               "submitted": False, "prompt_tokens": None, "completion_tokens": None}
-        try:
-            queue.put_nowait(row)
-            row["status"] = "pending"
-        except asyncio.QueueFull:
-            pass
-        rows.append(row) if row["status"] == "generator_dropped" else None
-    await queue.join()
-    for _ in workers:
-        await queue.put(None)
-    await asyncio.gather(*workers)
+    try:
+        for index in range(count):
+            due = index / rate
+            delay = epoch + due - perf_counter()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            row = {"iteration": index + 1, "offered_at": perf_counter() - epoch,
+                   "submit_offset_s": None, "queue_wait_ms": None, "e2e_ms": None,
+                   "http_status": None, "status": "generator_dropped", "error_code": None,
+                   "submitted": False, "prompt_tokens": None, "completion_tokens": None}
+            try:
+                queue.put_nowait(row)
+                row["status"] = "pending"
+            except asyncio.QueueFull:
+                pass
+            rows.append(row) if row["status"] == "generator_dropped" else None
+        await queue.join()
+        for _ in workers:
+            await queue.put(None)
+        await asyncio.gather(*workers)
+    finally:
+        for task in workers:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
     rows.sort(key=lambda row: row["iteration"])
     return {"offered_rate_rps": rate, "rows": rows,
             "summary": _response_summary(rows, duration_s, slo_ms),
@@ -216,8 +225,9 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     if max_tokens > model_spec.context_tokens:
         raise ValueError("max_tokens exceeds the configured model context limit")
     target = httpx.URL(url)
-    if target.scheme not in ("http", "https") or not target.host or target.query or target.fragment:
-        raise ValueError("URL must be an HTTP(S) base URL without query or fragment")
+    if (target.scheme not in ("http", "https") or not target.host or target.query or target.fragment
+            or target.username or target.password):
+        raise ValueError("URL must be an HTTP(S) base URL without credentials, query or fragment")
     if not isinstance(messages, list) or not messages or any(
         not isinstance(m, dict) or set(m) != {"role", "content"}
         or m["role"] not in {"user", "system", "assistant"}

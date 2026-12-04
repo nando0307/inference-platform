@@ -3,15 +3,71 @@ import unittest
 
 import httpx
 
-from benchmarks.capacity_calibration import _response_summary, _step, validate_rates
+from benchmarks.capacity_calibration import _response_summary, _step, run_calibration, validate_rates
 
 
 class CapacityCalibrationTests(unittest.TestCase):
     def test_rate_validation_is_finite_bounded_and_requires_unique_rates(self):
         self.assertEqual(validate_rates([0.5, 1.0], 10), 15)
-        for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000), ([0.1], 601)):
+        for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000), ([0.1], 601), ([1e308], 600)):
             with self.subTest(rates=rates, duration=duration), self.assertRaises(ValueError):
                 validate_rates(rates, duration)
+
+    def test_rejects_url_credentials_before_sending_requests(self):
+        async def run():
+            return await run_calibration(
+                url="http://operator:secret@calibration.invalid",
+                config_path="configs/serving-d.json", model="Qwen/Qwen2.5-0.5B-Instruct",
+                rates=[0.1], duration_s=1, max_tokens=2, max_inflight=1,
+                max_pending=1, timeout_s=1, slo_ms=1000,
+                messages=[{"role": "user", "content": "test"}],
+            )
+
+        with self.assertRaisesRegex(ValueError, "without credentials"):
+            asyncio.run(run())
+
+    def test_step_rejects_overflow_before_scheduling(self):
+        async def run():
+            return await _step(
+                None, "http://calibration.invalid", "test-model",
+                [{"role": "user", "content": "test"}], 2, 1e308, 600,
+                max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                temperature=0, top_p=1,
+            )
+
+        with self.assertRaisesRegex(ValueError, "finite"):
+            asyncio.run(run())
+
+    def test_cancelled_step_stops_requests_during_offer_and_drain(self):
+        async def run(rate, duration):
+            started = asyncio.Event()
+            active = 0
+
+            async def handler(request):
+                nonlocal active
+                active += 1
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    active -= 1
+                return httpx.Response(200)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                step = asyncio.create_task(_step(
+                    client, "http://calibration.invalid", "test-model",
+                    [{"role": "user", "content": "test"}], 2, rate, duration,
+                    max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                ))
+                await asyncio.wait_for(started.wait(), 1)
+                step.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await asyncio.wait_for(step, 1)
+                self.assertEqual(active, 0)
+
+        asyncio.run(run(2, 1))
+        asyncio.run(run(1, 0.1))
 
     def test_summary_separates_slo_goodput_and_generator_drops(self):
         rows = [
