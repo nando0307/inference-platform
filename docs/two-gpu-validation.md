@@ -22,6 +22,18 @@ modal run -i modal_two_gpu_validation.py --probe-interactive-stdin
 
 It should display a prompt and return `interactive_stdin_verified` after Enter. If it fails, stop here. Do not run the placement protocol. The probe is a 60-second CPU-only remote invocation; its estimated compute charge is about $0.00023 using the dated rates below. It has not been run as part of implementation.
 
+## D placement capacity calibration
+
+The optional calibration mode starts the same verified D gateway and measures both configured models sequentially before cleanup. It uses 0.1, 0.2, and 0.4 requests/s for 30 seconds per rate, three warmups, four in-flight requests, eight pending requests, a 20-second request timeout, and a 10-second SLO. This is an initial bounded profile, not a capacity or production SLO claim. The app deadline remains 900 seconds.
+
+After reviewing current rates, workspace budget, cache state, and the exact allocation packet printed by the command, run:
+
+```bash
+modal run -i modal_two_gpu_validation.py --placement D --calibrate-capacity
+```
+
+Type `RUN-CALIBRATION` only to approve that specific two-T4 allocation. The runner verifies gateway readiness and worker/GPU identity before measurement; the calibrator repeats placement and worker identity checks around each rate step. The finalized local summary is written under `two-gpu-validation-results/<run_id>/summary-v1.json`; per-model owner-only calibration JSON and logs are retained on the result Volume. Any failed/incomplete model run keeps partial evidence, cleans up owned processes, and makes the overall run incomplete. The runner confirms provider termination before marking the local summary completed. This mode does not run fault injection or leave a serving endpoint available.
+
 ## Per-command review checklist
 
 Before each invocation, review the specific command and confirm all of these from the active Modal workspace:

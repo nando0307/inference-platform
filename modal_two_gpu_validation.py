@@ -683,6 +683,18 @@ def _telemetry_complete(samples):
             and active_traffic)
 
 
+def _calibration_telemetry_complete(summary):
+    samples = summary.get("gpu_samples", [])
+    phases = {sample.get("phase") for sample in samples if _has_device_telemetry(sample)}
+    active_calibration = any(
+        sample.get("phase") == "during_calibration"
+        and _has_device_telemetry(sample)
+        and sample.get("traffic_evidence", {}).get("confirmed") is True
+        for sample in samples)
+    return ({"before_load", "after_load_before_traffic", "after_cleanup"} <= phases
+            and active_calibration)
+
+
 def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
     group_apps = [row for row in gpu_processes if pid_groups.get(row["pid"]) == pgid]
     if not group_apps or any(row.get("gpu_uuid") != expected_uuid for row in group_apps):
@@ -727,16 +739,18 @@ def _capture_startup_worker_groups(summary, config, process_rows):
         for worker in config.workers)
 
 
-def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
+def run_placement(placement, repository_sha="unknown", source_sha256="unknown", mode="protocol"):
     """Run a single interactive A-D protocol and persist partial evidence on errors."""
     modal.interact()
     if placement not in {"A", "B", "C", "D"}:
         raise ValueError("placement must be A, B, C, or D.")
+    if mode not in {"protocol", "calibration"} or (mode == "calibration" and placement != "D"):
+        raise ValueError("Calibration mode supports placement D only.")
     run_id = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:8]}"
     run_dir = RUN_ROOT / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     summary = {"schema_version": 1, "run_id": run_id, "status": "running",
-               "placement": placement, "started_at": datetime.now(timezone.utc).isoformat(),
+               "placement": placement, "mode": mode, "started_at": datetime.now(timezone.utc).isoformat(),
                "repository_sha": repository_sha, "source_bundle_sha256": source_sha256,
                "provider_termination": {"status": "unknown", "evidence": None},
                "checks": {}, "cases": [], "gpu_samples": [], "worker_processes": {},
@@ -770,7 +784,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                                 "endpoint": row.endpoint} for row in config.workers]
         _checkpoint(run_dir, summary, deadline)
         _ensure_before_deadline(deadline)
-        if not sys.stdin.isatty():
+        if mode == "protocol" and not sys.stdin.isatty():
             raise RuntimeError("The eight-case protocol requires an interactive terminal; no gateway started.")
 
         token = uuid.uuid4().hex
@@ -782,6 +796,9 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
                      "INFERENCE_GPU_EVIDENCE_NONCE": uuid.uuid4().hex,
                      **{worker.service_token_env: secrets.token_urlsafe(32)
                         for worker in config.workers}}
+        worker_token_names = {worker.service_token_env for worker in config.workers}
+        validation_child_env = {name: value for name, value in child_env.items()
+                                if name not in worker_token_names}
         gateway_log = run_dir / "gateway.log"
         _ensure_before_deadline(deadline)
         summary["worker_ownership_complete"] = False
@@ -913,6 +930,53 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
             "nvidia_smi": _gpu_snapshot(timeout=max(0.1, min(10, deadline - time.monotonic())))[1]["nvidia_smi"]})
         _checkpoint(run_dir, summary, deadline)
         _ensure_before_deadline(deadline)
+
+        if mode == "calibration":
+            calibration_dir = run_dir / "capacity-calibration"
+            calibration_dir.mkdir(mode=0o700)
+            summary["calibrations"] = {}
+            summary["checks"]["gateway_ready"] = True
+            for label, model in (("small", "Qwen/Qwen2.5-0.5B-Instruct"),
+                                 ("large", "Qwen/Qwen3-1.7B")):
+                _ensure_before_deadline(deadline)
+                output_path = calibration_dir / f"{label}.json"
+                command = [sys.executable, "-m", "benchmarks.capacity_calibration",
+                           "--url", "http://127.0.0.1:8000", "--config", str(config_path),
+                           "--model", model, "--rate", "0.1", "--rate", "0.2", "--rate", "0.4",
+                           "--duration", "30", "--max-inflight", "4", "--max-pending", "8",
+                           "--warmups", "3", "--timeout", "20", "--slo-ms", "10000",
+                           "--output", str(output_path)]
+                remaining = deadline - time.monotonic() - CLEANUP_RESERVE_SECONDS - FINAL_SUMMARY_RESERVE_SECONDS
+                if remaining <= 0:
+                    raise TimeoutError("Insufficient application budget for capacity calibration.")
+                completed = subprocess.run(command, cwd=PROJECT_ROOT, env=validation_child_env,
+                                           capture_output=True, text=True, timeout=remaining, check=False)
+                log_path = calibration_dir / f"{label}.log"
+                log_path.write_bytes(_sanitize_log((completed.stdout + completed.stderr).encode()))
+                record = {"model": model, "exit_code": completed.returncode,
+                          "output": str(output_path), "log_tail": _tail(log_path)}
+                if output_path.exists():
+                    calibration_payload = json.loads(output_path.read_text())
+                    record["complete"] = calibration_payload.get("complete") is True
+                    total_completed = sum(step.get("summary", {}).get("completed", 0)
+                                          for step in calibration_payload.get("steps", []))
+                    remaining = deadline - time.monotonic()
+                    if remaining > 0:
+                        _, gpu_environment = _gpu_snapshot(timeout=min(10, remaining))
+                        summary["gpu_samples"].append({
+                            "phase": "during_calibration",
+                            "recorded_at": datetime.now(timezone.utc).isoformat(),
+                            "nvidia_smi": gpu_environment["nvidia_smi"],
+                            "traffic_evidence": {"model": model, "completed_requests": total_completed,
+                                                 "confirmed": record["complete"] and total_completed > 0},
+                        })
+                summary["calibrations"][label] = record
+                _checkpoint(run_dir, summary, deadline)
+                if completed.returncode != 0 or not record.get("complete"):
+                    raise RuntimeError(f"Capacity calibration for {label} did not complete.")
+            summary["checks"]["both_model_calibrations"] = True
+            summary["status"] = "completed"
+            return summary
 
         from src.workload_spec import build_workload
         workloads = {}
@@ -1142,7 +1206,9 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown"):
         except Exception as error:
             summary["gpu_samples"].append({"phase": "after_cleanup", "status": "unknown",
                 "reason": type(error).__name__, "recorded_at": datetime.now(timezone.utc).isoformat()})
-        if summary["status"] in {"running", "completed"} and not _telemetry_complete(summary["gpu_samples"]):
+        telemetry_complete = (_calibration_telemetry_complete(summary) if mode == "calibration"
+                             else _telemetry_complete(summary["gpu_samples"]))
+        if summary["status"] in {"running", "completed"} and not telemetry_complete:
             summary["status"] = "failed"
             summary.setdefault("error", {"type": "TelemetryIncomplete",
                                           "message": "Required per-device GPU telemetry is incomplete."})
@@ -1168,8 +1234,8 @@ def interactive_stdin_probe():
               min_containers=0, scaledown_window=2, timeout=PROVIDER_TIMEOUT_SECONDS,
               retries=0, volumes={"/opt/huggingface": cache_volume,
                                   "/opt/validation-runs": result_volume})
-def validate(placement: str, repository_sha: str, source_sha256: str):
-    return run_placement(placement, repository_sha, source_sha256)
+def validate(placement: str, repository_sha: str, source_sha256: str, mode: str):
+    return run_placement(placement, repository_sha, source_sha256, mode)
 
 
 def _observe_provider_termination(deadline):
@@ -1287,17 +1353,29 @@ def _finalize_provider_run(summary, deadline, local_path=None):
 
 
 @app.local_entrypoint()
-def main(placement: str = None, probe_interactive_stdin: bool = False):
+def main(placement: str = None, probe_interactive_stdin: bool = False,
+         calibrate_capacity: bool = False):
     if probe_interactive_stdin:
         print(json.dumps(interactive_stdin_probe.remote(), indent=2))
         return
     if placement not in {"A", "B", "C", "D"}:
         raise ValueError("Hardware validation requires placement A, B, C, or D.")
+    mode = "calibration" if calibrate_capacity else "protocol"
+    if mode == "calibration" and placement != "D":
+        raise ValueError("Capacity calibration currently supports placement D only.")
     try:
         repository_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, timeout=5).strip()
     except (subprocess.SubprocessError, OSError):
         repository_sha = "unknown"
-    result = validate.remote(placement, repository_sha, source_bundle_hash())
+    if mode == "calibration":
+        print(json.dumps({"placement": "D", "mode": mode, "gpu": "T4:2",
+                          "rates_rps": [0.1, 0.2, 0.4], "seconds_per_rate": 30,
+                          "models": ["Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-1.7B"],
+                          "application_deadline_seconds": APP_BUDGET_SECONDS,
+                          "emergency_stop": "modal app stop <app-id printed at initialization>"}, indent=2))
+        if input("Type RUN-CALIBRATION to approve this exact allocation: ") != "RUN-CALIBRATION":
+            raise ValueError("Allocation not confirmed.")
+    result = validate.remote(placement, repository_sha, source_bundle_hash(), mode)
     result = _finalize_provider_run(result, time.monotonic() + 58)
     print(json.dumps({"run_id": result["run_id"], "status": result["status"],
                       "placement": result["placement"], "checks": result["checks"],
