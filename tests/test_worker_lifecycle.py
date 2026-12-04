@@ -181,7 +181,7 @@ class WorkerLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(lifecycle.release(owner, worker.definition.id, "dispatched", completed=True))
 
     async def test_drain_blocks_pin_and_authorization_then_retires_generation(self):
-        entered, finish = asyncio.Event(), asyncio.Event()
+        finish = asyncio.Event()
         manager = await self.manager(stop_gate=finish)
         lifecycle = manager.lifecycle
         worker = self.ready_worker(manager)

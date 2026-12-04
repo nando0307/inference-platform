@@ -978,6 +978,11 @@ class MultiWorkerManager:
         active = [worker for worker in self.workers.values()
                   if worker.engine.is_alive() or worker.state not in {"stopped", "starting"}]
         if self.mode == "local" and self.lifecycle._lock_file is not None:
+            # Health failure can already have retired this worker's generation
+            # while retaining its unavailable state for diagnostics. Do not try
+            # to drain the newly advanced, never-started generation at shutdown.
+            active = [worker for worker in active
+                      if worker.definition.id in self.lifecycle._current_generations]
             stopped = await asyncio.gather(*(self.lifecycle.drain(worker.definition.id)
                                             for worker in active), return_exceptions=True)
         else:
