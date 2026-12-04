@@ -686,13 +686,14 @@ def _telemetry_complete(samples):
 def _calibration_telemetry_complete(summary):
     samples = summary.get("gpu_samples", [])
     phases = {sample.get("phase") for sample in samples if _has_device_telemetry(sample)}
-    active_calibration = any(
-        sample.get("phase") == "during_calibration"
+    calibrated_models = {
+        sample.get("traffic_evidence", {}).get("model")
+        for sample in samples if sample.get("phase") == "after_calibration"
         and _has_device_telemetry(sample)
         and sample.get("traffic_evidence", {}).get("confirmed") is True
-        for sample in samples)
+    }
     return ({"before_load", "after_load_before_traffic", "after_cleanup"} <= phases
-            and active_calibration)
+            and calibrated_models == {"Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-1.7B"})
 
 
 def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
@@ -741,7 +742,8 @@ def _capture_startup_worker_groups(summary, config, process_rows):
 
 def run_placement(placement, repository_sha="unknown", source_sha256="unknown", mode="protocol"):
     """Run a single interactive A-D protocol and persist partial evidence on errors."""
-    modal.interact()
+    if mode == "protocol":
+        modal.interact()
     if placement not in {"A", "B", "C", "D"}:
         raise ValueError("placement must be A, B, C, or D.")
     if mode not in {"protocol", "calibration"} or (mode == "calibration" and placement != "D"):
@@ -947,10 +949,18 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown", 
                            "--warmups", "3", "--timeout", "20", "--slo-ms", "10000",
                            "--output", str(output_path)]
                 remaining = deadline - time.monotonic() - CLEANUP_RESERVE_SECONDS - FINAL_SUMMARY_RESERVE_SECONDS
-                if remaining <= 0:
+                if remaining <= 5:
                     raise TimeoutError("Insufficient application budget for capacity calibration.")
-                completed = subprocess.run(command, cwd=PROJECT_ROOT, env=validation_child_env,
-                                           capture_output=True, text=True, timeout=remaining, check=False)
+                command.extend(["--run-timeout", str(remaining - 5)])
+                print(f"Calibrating {label}: three 30-second rate steps.", flush=True)
+                try:
+                    completed = subprocess.run(command, cwd=PROJECT_ROOT, env=validation_child_env,
+                                               capture_output=True, text=True, timeout=remaining, check=False)
+                except subprocess.TimeoutExpired as error:
+                    def decoded(value):
+                        return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
+                    completed = subprocess.CompletedProcess(command, 124,
+                                                            decoded(error.stdout), decoded(error.stderr))
                 log_path = calibration_dir / f"{label}.log"
                 log_path.write_bytes(_sanitize_log((completed.stdout + completed.stderr).encode()))
                 record = {"model": model, "exit_code": completed.returncode,
@@ -964,7 +974,7 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown", 
                     if remaining > 0:
                         _, gpu_environment = _gpu_snapshot(timeout=min(10, remaining))
                         summary["gpu_samples"].append({
-                            "phase": "during_calibration",
+                            "phase": "after_calibration",
                             "recorded_at": datetime.now(timezone.utc).isoformat(),
                             "nvidia_smi": gpu_environment["nvidia_smi"],
                             "traffic_evidence": {"model": model, "completed_requests": total_completed,
@@ -1234,7 +1244,7 @@ def interactive_stdin_probe():
               min_containers=0, scaledown_window=2, timeout=PROVIDER_TIMEOUT_SECONDS,
               retries=0, volumes={"/opt/huggingface": cache_volume,
                                   "/opt/validation-runs": result_volume})
-def validate(placement: str, repository_sha: str, source_sha256: str, mode: str):
+def validate(placement: str, repository_sha: str, source_sha256: str, mode: str = "protocol"):
     return run_placement(placement, repository_sha, source_sha256, mode)
 
 
@@ -1293,7 +1303,7 @@ def _volume_write(payload, path, deadline):
 def _write_local_final_summary(summary, deadline, path=None):
     path = Path(path) if path is not None else (
         Path.cwd() / "two-gpu-validation-results" / summary["run_id"] / "summary-v1.json")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
@@ -1344,11 +1354,11 @@ def _finalize_provider_run(summary, deadline, local_path=None):
             evidence["summary_error_persist_error"] = type(evidence_error).__name__
     if eligible:
         summary["status"] = "completed"
-        try:
-            _write_local_final_summary(summary, deadline, local_path)
-        except Exception as error:
-            summary["status"] = "incomplete"
-            evidence["local_summary_persist_error"] = type(error).__name__
+    try:
+        _write_local_final_summary(summary, deadline, local_path)
+    except Exception as error:
+        summary["status"] = "incomplete"
+        evidence["local_summary_persist_error"] = type(error).__name__
     return summary
 
 

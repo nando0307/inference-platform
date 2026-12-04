@@ -1,3 +1,5 @@
+Current delivery status: [engineering mandate](docs/engineering-mandate.md). Measured results: [performance evidence](docs/performance-evidence.md). Historical learning stages below are not a live completion ledger.
+
 # Mini Inference Platform: Project and Learning Plan
 
 ## 1. Project Goal
