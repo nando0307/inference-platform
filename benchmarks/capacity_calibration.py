@@ -205,7 +205,10 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                     row["status"] = "error"
                     row["error_code"] = f"http_{response.status_code}"
                 else:
-                    body = response.json()
+                    try:
+                        body = response.json()
+                    except ValueError:
+                        body = None
                     usage = body.get("usage") if isinstance(body, dict) else None
                     usage = usage if isinstance(usage, dict) else {}
                     prompt = usage.get("prompt_tokens")
