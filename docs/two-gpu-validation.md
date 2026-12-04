@@ -24,7 +24,7 @@ It should display a prompt and return `interactive_stdin_verified` after Enter. 
 
 ## D placement capacity calibration
 
-The optional calibration mode starts the same verified D gateway and measures both configured models sequentially before cleanup. It uses 0.1, 0.2, and 0.4 requests/s for 30 seconds per rate, three warmups, four in-flight requests, eight pending requests, a 20-second request timeout, and a 10-second SLO. This is an initial bounded profile, not a capacity or production SLO claim. The app deadline remains 900 seconds.
+The optional calibration mode starts the same verified D gateway and measures both configured models sequentially before cleanup. It uses 0.1, 0.2, and 0.4 requests/s for 30 seconds per rate, three warmups, four in-flight requests, eight pending requests, a 20-second request timeout, and a 10-second SLO. This is an initial bounded profile, not a capacity or production SLO claim. The application budget is 900 seconds, including a reserved cleanup window.
 
 After reviewing current rates, workspace budget, cache state, and the exact allocation packet printed by the command, run:
 
