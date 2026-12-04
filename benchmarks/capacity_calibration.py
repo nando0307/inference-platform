@@ -419,7 +419,7 @@ def main(argv=None):
         print(f"{step['offered_rate_rps']:g} rps: offered={summary['offered']} completed={summary['completed']} "
               f"goodput={summary['slo_goodput_rps']:.3f} rps p95={latency['p95']} ms "
               f"rejected={summary['rejected']} failed={summary['failed']} generator_dropped={summary['generator_dropped']}")
-    print(f"Saved {args.output}" + (" (incomplete: {result['incomplete_reason']})" if not result["complete"] else ""))
+    print(f"Saved {args.output}" + (f" (incomplete: {result['incomplete_reason']})" if not result["complete"] else ""))
     return 0 if result["complete"] else 1
 
 
