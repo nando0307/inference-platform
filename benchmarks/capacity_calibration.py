@@ -22,13 +22,16 @@ from src.serving_config import load_config
 
 SCHEMA_VERSION = 1
 MAX_REQUESTS_PER_STEP = 100_000
+MAX_STEP_SECONDS = 600
+MAX_REQUEST_TIMEOUT_SECONDS = 120
+MAX_RUN_SECONDS = 3600
 
 
-def _positive(value, label, *, allow_zero=False):
+def _positive(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{label} must be finite")
-    if value < 0 if allow_zero else value <= 0:
-        raise ValueError(f"{label} must be {'nonnegative' if allow_zero else 'positive'}")
+    if value <= 0:
+        raise ValueError(f"{label} must be positive")
 
 
 def validate_rates(rates, duration_s, max_requests=MAX_REQUESTS_PER_STEP):
@@ -37,6 +40,8 @@ def validate_rates(rates, duration_s, max_requests=MAX_REQUESTS_PER_STEP):
     for rate in rates:
         _positive(rate, "rate")
     _positive(duration_s, "duration_s")
+    if duration_s > MAX_STEP_SECONDS:
+        raise ValueError(f"duration_s must not exceed {MAX_STEP_SECONDS} seconds")
     count = sum(math.ceil(rate * duration_s) for rate in rates)
     if count > max_requests:
         raise ValueError(f"Calibration would schedule {count} requests; limit is {max_requests}")
@@ -203,6 +208,8 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     validate_rates(rates, duration_s)
     for name, value in (("max_tokens", max_tokens), ("max_inflight", max_inflight), ("timeout_s", timeout_s), ("slo_ms", slo_ms)):
         _positive(value, name)
+    if timeout_s > MAX_REQUEST_TIMEOUT_SECONDS:
+        raise ValueError(f"timeout_s must not exceed {MAX_REQUEST_TIMEOUT_SECONDS} seconds")
     _positive(max_pending, "max_pending")
     if type(warmups) is not int or warmups < 1:
         raise ValueError("warmups must be an integer of at least one")
@@ -240,30 +247,26 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     limits = httpx.Limits(max_connections=max_inflight, max_keepalive_connections=max_inflight)
     token = os.environ.get("INFERENCE_API_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else None
-    async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers) as client:
-        result["preflight"] = await _snapshot(client, str(target))
-        model_body = result["preflight"].get("models", {}).get("body", {})
-        model_ids = set(model_body) if isinstance(model_body, dict) else set()
-        if isinstance(model_body, dict) and isinstance(model_body.get("data"), list):
-            model_ids.update(row.get("id") for row in model_body["data"] if isinstance(row, dict))
-        if result["preflight"].get("health", {}).get("http_status") != 200:
-            raise ValueError("Serving endpoint health preflight failed")
-        if result["preflight"].get("ready", {}).get("http_status") != 200:
-            raise ValueError("Serving endpoint is not ready")
-        if model not in model_ids:
-            raise ValueError("Serving endpoint does not advertise selected model")
-        result["warmups"] = await _warmup(client, str(target), model, messages, max_tokens,
-                                          warmups, timeout_s, temperature, top_p)
-        for rate in rates:
-            before = await _snapshot(client, str(target))
-            step = await _step(client, str(target), model, messages, max_tokens, rate, duration_s,
-                               max_inflight=max_inflight, max_pending=max_pending,
-                               timeout_s=timeout_s, slo_ms=slo_ms,
-                               temperature=temperature, top_p=top_p)
-            step["snapshot_before"] = before
-            step["snapshot_after"] = await _snapshot(client, str(target))
-            result["steps"].append(step)
-        result["postflight"] = await _snapshot(client, str(target))
+    async with asyncio.timeout(MAX_RUN_SECONDS):
+        async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
+                                     trust_env=False) as client:
+            result["preflight"] = await _snapshot(client, str(target))
+            if result["preflight"].get("health", {}).get("http_status") != 200:
+                raise ValueError("Serving endpoint health preflight failed")
+            if result["preflight"].get("ready", {}).get("http_status") != 200:
+                raise ValueError("Serving endpoint is not ready")
+            result["warmups"] = await _warmup(client, str(target), model, messages, max_tokens,
+                                              warmups, timeout_s, temperature, top_p)
+            for rate in rates:
+                before = await _snapshot(client, str(target))
+                step = await _step(client, str(target), model, messages, max_tokens, rate, duration_s,
+                                   max_inflight=max_inflight, max_pending=max_pending,
+                                   timeout_s=timeout_s, slo_ms=slo_ms,
+                                   temperature=temperature, top_p=top_p)
+                step["snapshot_before"] = before
+                step["snapshot_after"] = await _snapshot(client, str(target))
+                result["steps"].append(step)
+            result["postflight"] = await _snapshot(client, str(target))
     return result
 
 
@@ -297,7 +300,7 @@ def main(argv=None):
             warmups=args.warmups,
         ))
         write_json(args.output, result)
-    except (OSError, ValueError, httpx.InvalidURL) as error:
+    except (OSError, ValueError, httpx.InvalidURL, TimeoutError) as error:
         parser.error(str(error))
     for step in result["steps"]:
         summary = step["summary"]

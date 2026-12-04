@@ -9,7 +9,7 @@ from benchmarks.capacity_calibration import _response_summary, _step, validate_r
 class CapacityCalibrationTests(unittest.TestCase):
     def test_rate_validation_is_finite_bounded_and_requires_unique_rates(self):
         self.assertEqual(validate_rates([0.5, 1.0], 10), 15)
-        for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000)):
+        for rates, duration in (([], 1), ([1, 1], 1), ([float("inf")], 1), ([101], 1000), ([0.1], 601)):
             with self.subTest(rates=rates, duration=duration), self.assertRaises(ValueError):
                 validate_rates(rates, duration)
 
