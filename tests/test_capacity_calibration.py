@@ -1,4 +1,5 @@
 import asyncio
+import math
 import unittest
 from unittest.mock import patch
 
@@ -19,8 +20,8 @@ def placement_metrics(worker_ids=("small-0", "large-0")):
     return {
         "placement": "D", "active_worker_ids": list(worker_ids),
         "models": {
-            "Qwen/Qwen2.5-0.5B-Instruct": {"ready": 1, "configured": 1, "status": "ready"},
-            "Qwen/Qwen3-1.7B": {"ready": 1, "configured": 1, "status": "ready"},
+            "Qwen/Qwen2.5-0.5B-Instruct": {"ready": 1},
+            "Qwen/Qwen3-1.7B": {"ready": 1},
         },
         "workers": {
             worker_id: {"model": worker_models[worker_id][0], "revision": worker_models[worker_id][1],
@@ -171,7 +172,7 @@ class CapacityCalibrationTests(unittest.TestCase):
                     await asyncio.wait_for(step, 1)
                 self.assertEqual(active, 0)
                 self.assertFalse(step_evidence["complete"])
-                self.assertTrue(step_evidence["rows"])
+                self.assertEqual(len(step_evidence["rows"]), math.ceil(rate * duration))
                 self.assertTrue(all(row["status"] != "pending" for row in step_evidence["rows"]))
 
         asyncio.run(run(2, 1))

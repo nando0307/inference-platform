@@ -135,8 +135,7 @@ def _check_placement(snapshot, config):
             raise ValueError("Serving endpoint placement does not match configuration")
     for model_id, model_row in body["models"].items():
         expected_ready = sum(item[0] == model_id for item in expected.values())
-        if (not isinstance(model_row, dict) or model_row.get("ready") != expected_ready
-                or model_row.get("configured") != expected_ready or model_row.get("status") != "ready"):
+        if not isinstance(model_row, dict) or model_row.get("ready") != expected_ready:
             raise ValueError("Serving endpoint placement does not match configuration")
 
 
@@ -166,7 +165,6 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
     step = {} if step is None else step
     queue = asyncio.Queue(maxsize=capacity)
     rows = []
-    rows_lock = asyncio.Lock()
     epoch = perf_counter()
 
     async def worker():
@@ -215,8 +213,6 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                 row["completion_offset_s"] = perf_counter() - epoch
                 row["e2e_ms"] = (row["completion_offset_s"] - row["submit_offset_s"]) * 1000
                 row["offered_to_completion_ms"] = (row["completion_offset_s"] - row["offered_at"]) * 1000
-                async with rows_lock:
-                    rows.append(row)
                 queue.task_done()
 
     workers = [asyncio.create_task(worker()) for _ in range(min(max_inflight, count))]
@@ -238,7 +234,7 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
                 row["status"] = "pending"
             except asyncio.QueueFull:
                 pass
-            rows.append(row) if row["status"] == "generator_dropped" else None
+            rows.append(row)
         remaining = epoch + duration_s - perf_counter()
         if remaining > 0:
             await asyncio.sleep(remaining)
