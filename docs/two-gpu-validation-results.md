@@ -24,4 +24,4 @@ The copied-source bundle hashes in the summaries are:
 | C | `2a949e474375a2df611e898d554340d110a7fb2ba680720bd60506e5571c4696` |
 | D | `236664e6b25f259a541ec660ba1ab848bf8161aecacb6a332c48f9380073270e` |
 
-These runs validate static serving layouts. They do not validate live adaptive placement transitions or establish an adaptive SLO goodput improvement. The live placement adapter and measured static-versus-adaptive benchmarks remain future work. PR review, no-mistakes verification, and CI remain publication requirements.
+These runs validate static serving layouts. They do not validate live adaptive placement transitions or establish an adaptive SLO goodput improvement; see the [live adapter guide](live-placement-adapter.md) for its separate validation status. Measured static-versus-adaptive benchmarks remain future work. PR review, no-mistakes verification, and CI remain publication requirements.
