@@ -345,6 +345,15 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         samples[-1]["status"] = "unknown"
         self.assertFalse(runner._calibration_telemetry_complete({"gpu_samples": samples}))
 
+    def test_expired_local_finalization_preserves_incomplete_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.json"
+            summary = {"run_id": "run-expired", "status": "completed"}
+            with self.assertRaises(TimeoutError):
+                runner._write_local_final_summary(summary, time.monotonic() - 1, path)
+            self.assertEqual(json.loads(path.read_text())["status"], "incomplete")
+            self.assertEqual(summary["status"], "incomplete")
+
     def test_failed_run_is_preserved_locally_with_owner_only_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.json"

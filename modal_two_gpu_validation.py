@@ -1312,6 +1312,13 @@ def _write_local_final_summary(summary, deadline, path=None):
             output.flush()
             os.fsync(output.fileno())
         if time.monotonic() >= deadline:
+            summary["status"] = "incomplete"
+            with temporary.open("wb") as output:
+                output.write((json.dumps(summary, indent=2, allow_nan=False) + "\n").encode())
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+            temporary = None
             raise TimeoutError("Local finalization deadline expired before summary replacement.")
         os.replace(temporary, path)
         temporary = None
