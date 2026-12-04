@@ -93,3 +93,7 @@ operation_id=..., deadline=...)`; simulation recommendations remain on the
 existing `execute()` path. Live returned outcomes include explicit mode and
 operation ID. Cancellation propagates while durable interruption evidence and
 manager-owned lifecycle tasks retain the recovery obligation.
+
+## Recovered operator hardware evidence
+
+The [performance evidence index](performance-evidence.md#recovered-db-live-transition-evidence---2026-12-04) records successful D/B round-trip and injected post-readiness compensation runs on commit `7852be0`. This supersedes the historical hardware-pending statements above for that exact bundle only. Later-head validation, broader interruption scenarios and measured adaptive performance remain separate acceptance work.

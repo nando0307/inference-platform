@@ -13,7 +13,7 @@ Proceed independently with routine engineering, repair, verification, independen
 | Gateway lifecycle ownership | Merged #17 | Generation pins, dispatch fencing, retirement and recovery invariants remain mandatory |
 | Placement executor | Merged #19 | Simulated execution; no hardware claim |
 | Static two-T4 serving | Merged #20 | A-D operator evidence on recorded commits; fresh D protocol run on 2026-12-04 |
-| Live placement adapter | Merged #21 | Implemented; recover earlier transition and compensation artifacts before deciding missing hardware acceptance |
+| Live placement adapter | Merged #21 | D/B round-trip and injected activation compensation completed on historical commit 7852be0; recovered summaries linked in evidence index. Later-head acceptance and adaptive benchmarking remain separate |
 | Capacity calibration | CLI merged #22; Modal runner maintenance pending | Low-rate D run completed; see performance evidence index |
 | Continuous batching | Implemented through vLLM | T4 experimental evidence; no custom scheduler claim |
 | KV-cache behavior | Research implemented | Production-style manager remains open |
@@ -27,7 +27,7 @@ Python retains process and GPU lifecycle authority. Preserve owner epochs/fences
 
 ## Subsequent experiments
 
-1. Recover/review live transition and compensation artifacts, then plan only missing hardware acceptance.
+1. Use recovered live transition and compensation summaries; review code differences and plan only missing hardware acceptance.
 2. Establish capacity boundaries; compare static and adaptive policies on matched traces, reporting SLO goodput, disruption and resources.
 3. Profile a reproducible, demonstrated GPU bottleneck.
 4. Select a concrete KV-cache memory/admission problem from evidence before management changes.

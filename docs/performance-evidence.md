@@ -35,3 +35,14 @@ Earlier run `20261204T200020Z-ac429ff7` reported both calibrations complete but 
 - [Continuous batching and cache experiments](../logs/practice.md), including observed T4 results and their boundaries.
 - [CPU control-plane benchmarks](../rust-control-plane/README.md), excluding model execution and GPU time.
 - [Selector crossing benchmarks](native-routing.md), with no demonstrated reason to change the default backend.
+
+## Recovered D/B live-transition evidence - 2026-12-04
+
+Private finalized summaries were recovered from the prior live-placement worktree and copied into the operator-local results directory with mode 0600. These are completed hardware experiments on commit `7852be0e92a1d8ab4adcfd597748676275241908`, source bundle `5333fe3d2ffd1e27d8c152518dbbfc58fc9dae0a3769f6604b3f91ad36b643ad`:
+
+| Scenario | Run ID | Observed checks | Final state |
+|---|---|---|---|
+| D to B to D | `20261204T054137Z-eaa23503` | Added replica served; retained generations; restored D | completed, cleanup complete, provider stopped |
+| Injected activation failure | `20261204T055933Z-64232732` | Compensation; retained generations; restored D | completed, cleanup complete, provider stopped |
+
+The injected failure was a RuntimeError in post_readiness_activation for operation inject-add, explicitly selected by the operator. Child experiment records remain pending by design; the local parent summary confirms provider termination. These summaries establish the listed transition and compensation acceptance on that historical bundle. They do not validate later changes, interruption recovery beyond the recorded scenario, unattended adaptation, or adaptive goodput improvement. A fresh GPU run is not justified solely by previously missing documentation. Review raw artifacts and code differences before choosing additional acceptance experiments.
