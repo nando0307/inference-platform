@@ -258,7 +258,7 @@ class MultiWorkerGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_stream_deadline_reports_request_timeout_and_retires_generation(self):
         await self.app.state.manager.shutdown()  # The alternate app takes over this pool.
         config = replace(self.config, workers=tuple(
-            replace(row, request_timeout_s=2.0) for row in self.config.workers))
+            replace(row, request_timeout_s=0.5) for row in self.config.workers))
         stall = asyncio.Event()
 
         async def stalling_upstream(request):
