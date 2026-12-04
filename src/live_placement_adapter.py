@@ -272,16 +272,19 @@ class LivePlacementAdapter:
                     if added and worker.state != "stopped":
                         await self.manager.lifecycle.drain(key)
                         worker.state = "stopped"
-                    elif removed and worker.state == "draining":
-                        await self.manager.lifecycle.drain(key)
-                        worker.state = "stopped"
-                        await self.manager.start_replica(key, expected_generation=worker.generation,
-                            deadline=record["recovery_deadline"],
-                            runtime_evidence_verifier=self.runtime_evidence_verifier)
-                    elif removed and worker.state == "stopped":
-                        await self.manager.start_replica(key, expected_generation=worker.generation,
-                            deadline=record["recovery_deadline"],
-                            runtime_evidence_verifier=self.runtime_evidence_verifier)
+                    elif removed and worker.state in {"draining", "stopped"}:
+                        entry = self.manager.lifecycle._drain_tasks.get(key)
+                        if entry is not None and entry[0] == record["generation"]:
+                            await self.manager.lifecycle.drain(key)
+                            worker.state = "stopped"
+                        if worker.state == "draining":
+                            if not worker.engine.is_alive():
+                                raise RuntimeError("Removed generation is no longer alive.")
+                            worker.state = "ready"
+                        else:
+                            await self.manager.start_replica(key, expected_generation=worker.generation,
+                                deadline=record["recovery_deadline"],
+                                runtime_evidence_verifier=self.runtime_evidence_verifier)
                     if not self._target_is_fresh(source, {}):
                         raise RuntimeError("Original placement restoration is unproven.")
                 record["phase"] = "rolled_back"

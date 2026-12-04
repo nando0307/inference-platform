@@ -26,7 +26,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
     run_dir.mkdir(parents=True, exist_ok=False)
     deadline = time.monotonic() + BUDGET
     summary = {"schema_version": 1, "run_id": run_id, "mode": "live",
-               "placement": "D-B-D", "scenario": scenario, "status": "incomplete",
+               "attempted_sequence": ["D", "B", "D"], "scenario": scenario, "status": "incomplete",
                "repository_sha": repository_sha, "source_bundle_sha256": source_hash,
                "checks": {}, "provider_termination": {"status": "unknown"}}
     try:

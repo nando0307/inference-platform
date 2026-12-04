@@ -110,6 +110,10 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revised["routing_policy"], "round-robin")
         self.assertNotEqual(revised["config_semantic_sha256"]["D"], packet["config_semantic_sha256"]["D"])
         self.assertEqual(revised["config_semantic_sha256"]["B"], packet["config_semantic_sha256"]["B"])
+        _, _, compensation = preflight(self.configs, "compensation", 1568)
+        self.assertEqual(compensation["attempted_sequence"], ["D", "B", "D"])
+        self.assertNotIn("sequence", compensation)
+        self.assertNotIn("observed_placements", compensation)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux directory fsync required")
     async def test_placement_journal_syncs_new_directory_and_archive(self):
@@ -388,6 +392,23 @@ class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
                             "max_tokens": 1}))
                         await asyncio.wait_for(entered.wait(), 1)
                         removal = asyncio.create_task(app.state.placement_adapter.transition(
+                            "D", operation_id="http-cancel", deadline=asyncio.get_running_loop().time() + 5))
+                        await asyncio.sleep(0.01)
+                        self.assertEqual(manager.workers["small-1"].state, "draining")
+                        removal.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await removal
+                        self.assertEqual(manager.workers["small-1"].state, "ready")
+                        self.assertTrue(manager.workers["small-1"].engine.is_alive())
+                        finish.set()
+                        self.assertEqual((await request).status_code, 200)
+                        entered.clear()
+                        finish.clear()
+                        request = asyncio.create_task(client.post("/v1/chat/completions", json={
+                            "model": LOW_MODEL, "messages": [{"role": "user", "content": "hello"}],
+                            "max_tokens": 1}))
+                        await asyncio.wait_for(entered.wait(), 1)
+                        removal = asyncio.create_task(app.state.placement_adapter.transition(
                             "D", operation_id="http-drain", deadline=asyncio.get_running_loop().time() + 5))
                         await asyncio.sleep(0.01)
                         self.assertEqual(manager.workers["small-1"].state, "draining")
@@ -395,5 +416,5 @@ class LiveHTTPTests(unittest.IsolatedAsyncioTestCase):
                         finish.set()
                         self.assertEqual((await request).status_code, 200)
                         self.assertEqual((await removal)["status"], "succeeded")
-                        self.assertEqual(manager.workers["small-1"].requests["completed"], 1)
+                        self.assertEqual(manager.workers["small-1"].requests["completed"], 2)
                         await manager.release(busy, True)

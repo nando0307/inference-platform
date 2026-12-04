@@ -31,7 +31,7 @@ def preflight(configs, scenario, budget):
     return catalog, initial, {"mode": "live", "scenario": scenario, "source": "D",
         "routing_policy": catalog.policy, "routing_policy_source": "D",
         "config_semantic_sha256": config_hashes,
-        "sequence": ["D", "B", "D"], "budget_seconds": budget,
+        "attempted_sequence": ["D", "B", "D"], "budget_seconds": budget,
         "gpu_count": 2, "added_worker": "small-1", "memory_reserve": 0.1,
         "startup_capacity_policy": "experimental-declared-budget-on-idle-gpu",
         "hardware_validated": False}
@@ -42,7 +42,7 @@ async def experiment(configs, scenario, budget, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     summary = {"schema_version": 1, "status": "running", "packet": packet,
-               "checks": {}, "operations": [], "observations": []}
+               "observed_placements": [], "checks": {}, "operations": [], "observations": []}
 
     def checkpoint():
         # Local disk; the Modal wrapper publishes this after the child exits.
@@ -72,6 +72,8 @@ async def experiment(configs, scenario, budget, output):
                     raise RuntimeError("Gateway exited before startup.")
                 await asyncio.sleep(0.1)
             manager = app.state.manager
+            summary["observed_placements"].append(manager.active_placement)
+            checkpoint()
             retained = {key: manager.workers[key].generation for key in initial}
             async with httpx.AsyncClient(base_url="http://127.0.0.1:8000",
                     headers={"authorization": f"Bearer {token}"}, timeout=180) as client:
@@ -123,6 +125,7 @@ async def experiment(configs, scenario, budget, output):
                             raise
                     finally:
                         manager.commit_placement = original
+                    summary["observed_placements"].append(manager.active_placement)
                     summary["checks"]["compensation"] = (
                         manager.active_placement == "D" and manager.workers["small-1"].state == "stopped")
                 else:
@@ -130,6 +133,7 @@ async def experiment(configs, scenario, budget, output):
                         "B", adapter, operation_id="add-small-1", deadline=min(deadline, asyncio.get_running_loop().time() + 390)))
                     if summary["operations"][-1]["status"] != "succeeded":
                         raise RuntimeError("Addition did not succeed.")
+                    summary["observed_placements"].append(manager.active_placement)
                     await sample("B")
                     if manager.workers["small-1"].requests["completed"] == 0:
                         for _ in range(8):
@@ -139,6 +143,7 @@ async def experiment(configs, scenario, budget, output):
                     summary["checks"]["added_replica_served"] = manager.workers["small-1"].requests["completed"] > 0
                     summary["operations"].append(await executor.execute_live(
                         "D", adapter, operation_id="remove-small-1", deadline=min(deadline, asyncio.get_running_loop().time() + 210)))
+                    summary["observed_placements"].append(manager.active_placement)
                 stop_traffic.set()
                 await traffic
                 traffic = None
