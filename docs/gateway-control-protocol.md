@@ -169,7 +169,11 @@ request validation and worker response validation, including tokenizer/count
 checks. Preparation records are not executable arbitrary JSON payloads.
 
 No arbitrary URL or authorization header may be supplied by Rust. Python returns
-only the configured loopback endpoint; the gateway obtains worker credentials
+only the configured loopback endpoint. Rust disables environment proxy discovery
+(`trust_env=false` or equivalent), never follows HTTP redirects, and scopes each
+worker credential to that exact configured scheme/host/port origin and fixed
+completion path. A redirect response is uncertain completion, never permission
+to contact its Location target. The gateway obtains worker credentials
 from its existing worker service-token environment mapping. Credentials never
 cross control messages or enter logs. The integration PR must verify this exact
 schema and fixed forwarding mapping against the pinned engine before codecs;
@@ -186,9 +190,12 @@ Immediately before sending authorization, Rust calls `mark_possible_dispatch()`.
 Python sets its matching flag before replying. Rust forwards at most once and
 only after receiving `authorized`, checking that no intervening event revoked
 its reservation. If forwarding is then abandoned, conservative ownership still
-applies. A definitive authorization rejection proves Python did not authorize;
-only that reply permits rollback of Rust's possible-dispatch marker and ordinary
-release. No bytes, including HTTP headers, may reach the worker beforehand.
+applies. No authorization rejection permits rollback of Rust's possible-dispatch
+marker, including `already_authorized` or a rejection received after revocation.
+V1 provides no negative execution proof. Any rejected or ambiguous authorization
+therefore retains Rust capacity until proven generation retirement; Python may
+remove a never-authorized pin at disconnect without changing that rule. No bytes,
+including HTTP headers, may reach the worker beforehand.
 
 ## Verified completion
 
@@ -313,9 +320,12 @@ without GPUs. Unit state tests alone do not satisfy the gate:
   at each await; counters and reservations settle once and never exceed capacity.
 - Admission close preserves accepted queued work, while health loss revokes it;
   concurrent pin/close ordering and late preparation cannot regain authority.
-- Lost authorization reply, duplicate authorization, worker disconnect, client
+- Redirect responses never send a second request or credentials to a target;
+  configured HTTP(S)_PROXY/ALL_PROXY variables never intercept worker traffic.
+- Lost authorization reply, rejected/duplicate authorization, worker disconnect, client
   disconnect, request timeout and gateway death never replay or release uncertain
-  work. No HTTP worker bytes precede the one successful authorization.
+  work. Rejected authorization never rolls back possible-dispatch ownership.
+  No HTTP worker bytes precede the one successful authorization.
 - Valid complete JSON and SSE settle; truncated framed bodies, trailing JSON,
   missing/duplicate DONE, post-DONE events, invalid finish/model/usage, non-2xx
   and engine errors retain ownership. Lost complete reply fences the session.
