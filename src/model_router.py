@@ -618,7 +618,7 @@ async def _complete(request, lease):
     client = request.app.state.client
     worker = getattr(lease, "worker", None)
     if worker is not None and (worker.generation != lease.worker_generation
-                               or lease not in worker.active or worker.state != "ready"):
+                               or lease not in worker.active or worker.state not in {"ready", "draining"}):
         raise RouterError(503, "not_ready", "The selected worker became unavailable.")
     engine = worker.engine if worker is not None else request.app.state.manager.engine
     headers = {"x-request-id": lease.request_id}
@@ -664,7 +664,8 @@ async def _complete(request, lease):
                          "prompt_token_ids": payload["prompt_token_ids"]})
 
 
-def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
+def create_app(engine=None, config=None, worker_engine_factory=None, mode=None,
+               placement_configs=None, initial_workers=None):
     """Create the legacy single-resident router or the selected static worker pool."""
     if config is None and engine is None:
         config_path = os.environ.get("MULTI_GPU_CONFIG")
@@ -690,7 +691,13 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
         else:
             from .worker_manager import MultiWorkerManager
             manager = MultiWorkerManager(config, engine_factory=worker_engine_factory, mode=mode,
-                                         selector=selector)
+                                         selector=selector, initial_workers=initial_workers)
+            app.state.placement_adapter = None
+            if placement_configs is not None:
+                if backend != "python":
+                    raise RuntimeError("Live placement requires Python routing.")
+                from .live_placement_adapter import LivePlacementAdapter
+                app.state.placement_adapter = LivePlacementAdapter(manager, placement_configs)
         app.state.manager = manager
         app.state.tracer = None
         app.state.auth_token = os.environ.get(AUTH_TOKEN_ENV, "").strip() or None
@@ -715,6 +722,7 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None):
             await close_tracer(getattr(app.state, "tracer", None))
 
     app = FastAPI(lifespan=lifespan)
+    app.state.placement_adapter = None
     app.add_middleware(_LeaseMiddleware)
     if config is not None:
         app.add_middleware(_AuthMiddleware)

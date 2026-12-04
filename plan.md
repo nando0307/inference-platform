@@ -1947,9 +1947,13 @@ obtain explicit confirmation before modifying files.
 # Request routing and adaptive placement roadmap
 
 Continue the existing request-router and adaptive-placement development direction.
-The next independent hardware milestone is two-T4 hardware validation.
-Then proceed in order: static placement validation, short concurrent traffic tests,
-capacity calibration, and reproducible 15-minute benchmark experiments.
-Reuse the existing workload generator, observability, benchmark suite, and worker
-lifecycle infrastructure.
-Do not allocate additional paid GPU resources without explicit approval.
+Static A-D two-T4 validation is recorded in
+`docs/two-gpu-validation-results.md`, with A tested on an earlier commit than
+B/C/D. A CPU-tested experimental live D/B adapter now exists at
+`docs/live-placement-adapter.md`; it verifies initialized CUDA identity before
+adding a replica to routing, but the transition path has not been run on GPU.
+The bounded D-to-B-to-D entrypoint and compensation scenario are implemented.
+Complete validation gates, then obtain explicit approval for one paid hardware run. Only after
+reviewing that result should measured capacity calibration and reproducible
+static-versus-adaptive benchmarks proceed. Do not allocate paid GPU resources
+without explicit approval for the specific workload and expected cost.

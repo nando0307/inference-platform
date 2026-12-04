@@ -7,7 +7,7 @@ from random import Random
 import httpx
 
 from benchmarks.workload_generator.arrivals import arrivals
-from benchmarks.workload_generator.config import load_scenario, validate_scenario
+from benchmarks.workload_generator.config import load_scenario
 from benchmarks.workload_generator.executor import _request, replay_trace
 from benchmarks.workload_generator.prompts import PromptProvider
 from benchmarks.workload_generator.recorder import summarize_results
@@ -133,7 +133,6 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_requires_done_and_matching_model(self):
         async def handler(request):
-            body = json.loads(request.content)
             wrong = {"id": "x", "model": "other", "choices": [{"delta": {"content": "x"}}]}
             return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(f"data: {json.dumps(wrong)}\n\n").encode())
 

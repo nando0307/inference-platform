@@ -214,6 +214,8 @@ class WorkerLifecycle:
     def worker_starting(self, worker):
         if not self._started or self._recovery_required:
             raise LifecycleError("Worker pool recovery is required before startup.")
+        if worker.stop_task is not None and not worker.stop_task.done():
+            raise LifecycleError("Previous generation is still stopping.")
         workers = self._read_journal()
         if worker.definition.id in workers:
             raise LifecycleError("Worker already has an unresolved process group.")
@@ -221,6 +223,7 @@ class WorkerLifecycle:
                                           "resource": worker.definition.gpu_uuid}
         self._write_journal(workers)
         self._current_generations[worker.definition.id] = worker.generation
+        worker.stop_task = None
 
     def worker_started(self, worker):
         worker_id = worker.definition.id
@@ -288,6 +291,11 @@ class WorkerLifecycle:
 
     def _ready(self, worker_id, worker):
         return (not self.manager.closing and worker.state == "ready"
+                and worker_id not in self.draining and worker_id not in self.quarantined)
+
+    def _can_finish(self, worker_id, worker):
+        # Placement draining fences new pins, while accepted pins retain authority.
+        return (not self.manager.closing and worker.state in {"ready", "draining"}
                 and worker_id not in self.draining and worker_id not in self.quarantined)
 
     def acquire(self, instance_id, *, native=False):
@@ -363,7 +371,7 @@ class WorkerLifecycle:
         worker = self._worker(worker_id)
         if (pin is None or pin.owner is not lease or pin.generation != generation
                 or pin.preparing or pin.prepared is not None
-                or worker.generation != generation or not self._ready(worker_id, worker)):
+                or worker.generation != generation or not self._can_finish(worker_id, worker)):
             raise LifecycleError("Request pin is not preparable.")
         pin.preparing = True
         try:
@@ -380,7 +388,7 @@ class WorkerLifecycle:
             self._remove_unexecuted_pin((worker_id, request_id), pin)
             raise
         if (self.pins.get((worker_id, request_id)) is not pin
-                or worker.generation != generation or not self._ready(worker_id, worker)):
+                or worker.generation != generation or not self._can_finish(worker_id, worker)):
             self._remove_unexecuted_pin((worker_id, request_id), pin)
             raise LifecycleError("Worker changed during preparation.")
         pin.prepared = prepared
@@ -392,7 +400,7 @@ class WorkerLifecycle:
         pin = self.pins.get((worker_id, request_id))
         if (pin is None or pin.owner is not lease or pin.generation != generation
                 or pin.prepared is None or pin.possible_dispatch or worker.generation != generation
-                or not self._ready(worker_id, worker)):
+                or not self._can_finish(worker_id, worker)):
             raise LifecycleError("Dispatch authorization is not current.")
         # Record possible execution synchronously before granting permission.
         pin.possible_dispatch = True
@@ -415,19 +423,25 @@ class WorkerLifecycle:
         if lease is not None:
             self._owned(lease)
         worker = self._worker(worker_id)
-        task = self._drain_tasks.get(worker_id)
-        if task is not None and task.done() and (
-                task.cancelled() or task.exception() is not None):
-            task = None
-            self._drain_tasks.pop(worker_id, None)
-        if task is None:
+        entry = self._drain_tasks.get(worker_id)
+        if entry is not None:
+            generation, task = entry
+            if generation != worker.generation:
+                if not task.done():
+                    raise LifecycleError("Previous generation is still draining.")
+                entry = None
+            elif task.done() and (task.cancelled() or task.exception() is not None):
+                entry = None
+            if entry is None:
+                self._drain_tasks.pop(worker_id, None)
+        if entry is None:
             generation = worker.generation
             self.draining.add(worker_id)
             self.quarantined.add(worker_id)
             if worker.state == "ready":
                 worker.state = "draining"
             task = asyncio.create_task(self._drain_worker(worker_id, worker, generation))
-            self._drain_tasks[worker_id] = task
+            self._drain_tasks[worker_id] = (generation, task)
         return await asyncio.shield(task)
 
     def _termination_proven(self, worker, stop_succeeded=False):

@@ -126,6 +126,9 @@ def verify_runtime_evidence(directory, worker, nonce, pgid, process_rows):
                 "nonce": nonce, "pgid": pgid, "visible_device_count": 1,
                 "cuda_ordinal": 0, "gpu_uuid": worker.gpu_uuid}
     fields = list(diagnostics["mismatched_fields"])
+    revision = diagnostics["expected"]["revision"]
+    if not _runtime_model_matches(record.get("model"), worker, revision):
+        fields.append("model")
     for key, value in required.items():
         if type(record.get(key)) is not type(value) or record.get(key) != value:
             if key not in fields:

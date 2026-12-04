@@ -1,0 +1,95 @@
+# Live placement adapter: experimental D/B transitions
+
+The opt-in `LivePlacementAdapter` runs inside the existing local `MultiWorkerManager`. It supports one-replica transitions between D and B when every worker retained across the transition has the same complete `Worker` definition. It never replaces the request gateway or acquires a second lifecycle owner.
+
+The D/B source layouts share `small-0` and `large-0`; B adds `small-1` on GPU 1. D-to-B starts the worker, verifies model readiness and an initialized CUDA context record, then publishes it to request selection through a manager-owned placement commit. The record must match the expected GPU UUID, worker ID, pinned revision, per-start nonce, process group, process start time, and owned process ancestry. B-to-D first changes the worker to draining so new requests cannot select it, waits for admitted and queued work to settle, then stops and retires its generation. The gateway remains open for requests to retained replicas.
+
+## Wiring
+
+The caller supplies validated placement configs, creates a single worker catalog, and starts only the initial layout:
+
+```python
+from src.live_placement_adapter import LivePlacementAdapter, catalog_config
+from src.model_router import create_app
+
+configs = {"B": config_b, "D": config_d}
+catalog, initial_workers = catalog_config(configs, "D")
+app = create_app(
+    config=catalog,
+    placement_configs=configs,
+    initial_workers=initial_workers,
+)
+
+async with app.router.lifespan_context(app):
+    adapter: LivePlacementAdapter = app.state.placement_adapter
+    result = await adapter.transition(
+        "B",
+        operation_id="operator-generated-unique-id",
+        deadline=asyncio.get_running_loop().time() + 900,
+    )
+```
+
+Call the reverse transition with a new operation ID to return to D. Deadlines use the running asyncio loop's monotonic clock. Operation receipts are currently held in process memory; a retry with the same ID and target returns the prior result only after fresh membership, readiness, engine liveness, execution-spec, and added-worker identity checks. Reusing an ID for another target is rejected.
+
+`catalog_config` rejects worker IDs whose definitions differ across supplied layouts. That currently excludes A/C transitions where `small-0` memory budgets differ and A's `large-1` endpoint differs from C. It also rejects configs with different model pins or GPU topology.
+
+## Preflight and failure behavior
+
+The target's declared per-GPU engine budgets must leave the configured memory reserve. Before starting a new replica, the adapter samples NVML for that physical UUID and requires observed free memory at least as large as the new worker's declared budget. Missing telemetry or insufficient free memory rejects before startup. This is a conservative admission estimate, not a measured startup peak or proof that CUDA allocation will fit. Stopping a replica requires another ready replica for the same model.
+
+The manager fences startup and drain with worker generation checks, keeps the gateway as lifecycle owner, starts workers under a per-GPU initialization lock, and uses its existing process-group journal. Startup identity failures trigger a separately bounded compensation attempt. If cleanup cannot be confirmed, the worker remains `cleanup_failed` and the transition does not commit a new placement label. Review manager and lifecycle snapshots after an incomplete result; do not infer success from an HTTP port or a stale operation result.
+
+## Current verification and limits
+
+CPU integration tests cover D-to-B-to-D membership changes through a live `MultiWorkerManager` with a controlled engine, gateway request selection across the new replica, unknown-memory rejection, configuration mismatch rejection, runtime identity rejection with compensation, and the existing GPU evidence verifier. The controlled-engine verifier is test-only evidence. It does not exercise CUDA, vLLM extension loading, Modal, or physical GPU identity.
+
+Actual `VLLMEngine` replica starts now require the initialized CUDA context record and owned process ancestry before the new worker can become routable. This path has CPU unit evidence only and has not been exercised on T4 hardware. The current memory preflight uses a conservative declared budget as the incremental estimate; startup peak calibration remains required. Do not interpret passing CPU tests as proof of T4 isolation or a production-safe transition.
+
+The supported action is an explicit in-process transition request; the normal gateway app can attach the adapter without adding a public control endpoint. A bounded experiment runner and local placement-operation interruption journal are provided below. Interrupted operations require operator inspection and manager recovery rather than automatic replay. There is no periodic adaptive controller, remote worker support, A/C transition support, or adaptive benchmark claim in this increment. Treat this implementation as experimental and do not use it for unattended placement changes. Hardware D/B support remains unvalidated until the approved D-to-B-to-D experiment and compensation check are run and reviewed.
+
+## Bounded experiment commands
+
+Inspect the packet on CPU first. This command does not allocate a GPU:
+
+```bash
+python -m src.live_placement_experiment \
+  --config-b configs/serving-b.json --config-d configs/serving-d.json \
+  --scenario round-trip --preflight
+```
+
+After reviewing current Modal rates, workspace budget, and the exact commit,
+launch a single operator-approved experiment:
+
+```bash
+modal run modal_live_placement.py --scenario round-trip \
+  --approved-cost 'YOUR REVIEWED COST LIMIT AND RATE CALCULATION'
+```
+
+The local entrypoint prints the commit, two-T4 allocation, 1568-second envelope,
+evidence volume, and emergency stop instruction before requiring `RUN-LIVE`.
+A separate `--scenario compensation` allocation tests an injected failure after
+replica readiness but before target activation. Approve its cost separately.
+The preflight minimum includes initial D startup, replica startup, traffic,
+graceful drain, stop, recovery, and cleanup. These are ceilings, not measured
+runtime predictions. The wrapper never retries an allocation automatically.
+
+Control calls execute inside the normal gateway process. Normal authenticated
+HTTP requests continue during changes. Raw operation and process records stay
+private; the finalized local summary is written under
+`two-gpu-validation-results/<run-id>/summary-v1.json`. Remote records remain
+pending until provider shutdown is confirmed locally. Downloaded evidence is
+excluded from subsequent image packaging and source hashes.
+
+Placement intent and terminal evidence are atomically written beside the local
+worker lifecycle journals. A new adapter that finds this file blocks further
+operations. After the prior manager is gone, its groups are proven absent, and
+an explicitly chosen layout has freshly started, an operator may invoke
+`await acknowledge_reconstructed_layout()` in process to archive the interrupted
+record. This never replays an expired forward action. Uncertain ownership must
+be resolved by operator/provider cleanup rather than signals to an old PGID.
+
+The live executor entrypoint is `PlacementExecutor.execute_live(target, adapter,
+operation_id=..., deadline=...)`; simulation recommendations remain on the
+existing `execute()` path. Live returned outcomes include explicit mode and
+operation ID. Cancellation propagates while durable interruption evidence and
+manager-owned lifecycle tasks retain the recovery obligation.

@@ -303,6 +303,35 @@ class PlacementExecutor:
             raise ValueError("transition target mismatch")
         return frozenset(original)
 
+    async def execute_live(self, target, runtime, *, operation_id, deadline):
+        """Explicit operator execution; simulated recommendations are never live inputs."""
+        from .live_placement_adapter import LivePlacementAdapter, PlacementRejected
+
+        if not isinstance(runtime, LivePlacementAdapter) or runtime.configs != self.configs:
+            raise ValueError("Live execution requires the matching manager-owned adapter.")
+        try:
+            return await runtime.transition(target, operation_id=operation_id, deadline=deadline)
+        except asyncio.CancelledError:
+            raise
+        except PlacementRejected as error:
+            return {"mode": "live", "status": "rejected", "reason": str(error),
+                    "operation_id": operation_id, "placement": runtime.manager.active_placement}
+        except Exception as error:
+            try:
+                record = json.loads(runtime._journal.read_text())
+            except (OSError, ValueError):
+                record = {}
+            restored = (isinstance(record, dict) and not runtime._interrupted
+                        and record.get("operation_id") == operation_id
+                        and record.get("phase") == "rolled_back"
+                        and record.get("source") in runtime.configs
+                        and operation_id not in runtime.manager.placement_receipts
+                        and await runtime._target_is_fresh(record["source"], {}))
+            return {"mode": "live", "status": "rolled_back" if restored else "degraded",
+                    "reason": type(error).__name__, "operation_id": operation_id,
+                    "placement": runtime.manager.active_placement if restored else None,
+                    "last_verified": runtime.manager.active_placement}
+
     async def execute(self, recommendation: Recommendation, runtime):
         try:
             key = self._validate(recommendation)
