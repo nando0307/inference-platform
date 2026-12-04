@@ -70,3 +70,23 @@ The async adapter must cooperate with cancellation: snapshot and command awaits 
 If observation fails, current placement and membership are unknown (`None`); `last_verified` remains historical evidence. Successful cached retries perform fresh verification without repeating mutations. Cached `failed` and `rolled_back` outcomes also require the entire original placement ready and eligible. Structured events include lifecycle attempts, reconciliation, rejection, phase timeout, rollback and terminal outcomes; they are bounded process-local diagnostics rather than a durable audit log.
 
 CPU acceptance covers real planner recommendations with planner-relative sample times kept separate from runtime monotonic deadlines, all twelve directed A-D transitions with synthetic memory evidence, and interruption before and after forward and compensation commits, including activation. Run `python -m unittest tests.test_placement_executor tests.test_placement_execution -v`. These scenarios make no measured capacity or hardware safety claim. Static two-T4 validation is recorded separately. An experimental live D/B adapter now has CPU coverage, but its hardware transition acceptance and measured adaptive benchmarks remain outstanding; see [the live adapter guide](live-placement-adapter.md).
+
+## vLLM capacity calibration
+
+`benchmarks/capacity_calibration.py` measures one configured model at a time against an already-running OpenAI-compatible serving endpoint. It records the serving config SHA-256 and model revision, runs sequential warmups, then sends constant-rate open-loop steps with a bounded in-flight count and pending queue. Every offered sample is retained with its scheduled and submitted time, outcome, HTTP status, latency, queue wait, and token counts. Each step records pre/post `/health`, `/ready`, `/v1/models`, and `/metrics` snapshots. The summary separates offered, submitted, generator-dropped, completed, rejected, failed, timed-out, and within-SLO goodput counts. It does not control placement or start/stop workers.
+
+Example against an explicitly selected running D placement:
+
+```sh
+python -m benchmarks.capacity_calibration \
+  --url http://127.0.0.1:8000 \
+  --config configs/serving-d.json \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --rate 0.1 --rate 0.2 --rate 0.4 \
+  --duration 30 --max-inflight 4 --max-pending 8 \
+  --output artifacts/capacity-d-small-01.json
+```
+
+Repeat with the same prompt, token limit, rates, and SLO for each model and placement being compared. Choose an output path that does not already exist. Run rates low-to-high and stop the sweep after the observed failure, rejection, or SLO boundary; the runner bounds scheduled work to 100,000 requests per invocation. A single-model run characterizes that model under the declared placement, not mixed production traffic. These measurements are tied to the exact host, serving config, revisions, prompt, generation settings, queue bounds, and SLO. They are not universal capacity claims, and they do not alone establish that a placement transition is safe. Do not start paid GPU resources for this command without separately approving the specific allocation.
+
+If the serving API is configured with `INFERENCE_API_TOKEN`, export that variable in the shell before running the command. The token is sent as a bearer credential and is never written to the evidence file.
