@@ -1,0 +1,48 @@
+# Performance evidence index
+
+## D low-rate calibration - 2026-12-04
+
+Operator run `20261204T201004Z-5ab99832` completed both model sweeps and cleanup; provider confirmed app `ap-I0Ra2xQNzuy8JzYIbH1KQB` STOPPED. Two Tesla T4s were allocated; both workers shared GPU 0. Models were measured sequentially, not concurrently.
+
+Base commit: `9f56c8324bacb4e9d7f6039840d3be754db3c97b`. Runner changes were uncommitted during execution. Executed source bundle SHA-256: `d51f811b611c85a93f63de890ad638d66391175a118bd359c81c6cf330f42a49`. Later repair commits are not hardware-validated by this run.
+
+Python 3.12.3; torch 2.14.0+cu130; vLLM 0.33.0; CUDA 13.0. Image digest: `vllm/vllm-openai@sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3`.
+
+Small model Qwen/Qwen2.5-0.5B-Instruct revision `7ae557604adf67be50417f59c2c2f167def9a775`; large model Qwen/Qwen3-1.7B revision `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`.
+
+Workload: fixed prompt `Reply with the word ready.`, maximum 32 output tokens (natural early termination allowed), temperature 0, top-p 1, three warmups per model, 30 seconds per offered rate, maximum four in flight and eight pending, request timeout 20 seconds, SLO 10 seconds. Warmups are excluded from the counts below.
+
+| Model | Offered requests/s | Offered / completed | SLO goodput requests/s | Reported p95 latency ms |
+|---|---:|---:|---:|---:|
+| Small | 0.1 | 3 / 3 | 0.1 | 261.01 |
+| Small | 0.2 | 6 / 6 | 0.2 | 268.38 |
+| Small | 0.4 | 12 / 12 | 0.4 | 250.36 |
+| Large | 0.1 | 3 / 3 | 0.1 | 147.53 |
+| Large | 0.2 | 6 / 6 | 0.2 | 156.95 |
+| Large | 0.4 | 12 / 12 | 0.4 | 181.39 |
+
+Source: finalized local summary calibration log tails. Zero reported failures, rejections or generator drops. Both per-model raw JSON files were subsequently downloaded and inspected; each reports complete=true and the workload above. The table matches their summaries. Private copies are retained in the operator local results directory.
+
+Artifacts: operator-local `two-gpu-validation-results/20261204T201004Z-5ab99832/summary-v1.json`; Modal Volume `inference-two-gpu-validation-evidence`, directory `20261204T201004Z-5ab99832/capacity-calibration/`, files `small.json` and `large.json`. Keep raw runtime artifacts private and owner-only. No credentials or detailed process identifiers belong in this index.
+
+Limits: short, fixed-prompt, low-load experiment with 21 measured completions per model. The highest offered rate was 0.4 requests/s; saturation and maximum capacity were not found. Small samples limit percentile interpretation. This does not compare placements, mixed traffic, adaptive policies or Python versus Rust performance. Samples labeled during_calibration by this historical runner were taken after each sweep; they do not prove GPU activity during requests.
+
+Earlier run `20261204T200020Z-ac429ff7` reported both calibrations complete but final status failed because protocol-only telemetry acceptance was applied. Preserve it as failed; do not relabel its outcome.
+
+## Other evidence
+
+- [Static A-D hardware runs](two-gpu-validation-results.md), with commit-specific limitations.
+- [Continuous batching and cache experiments](../logs/practice.md), including observed T4 results and their boundaries.
+- [CPU control-plane benchmarks](../rust-control-plane/README.md), excluding model execution and GPU time.
+- [Selector crossing benchmarks](native-routing.md), with no demonstrated reason to change the default backend.
+
+## Recovered D/B live-transition evidence - 2026-12-04
+
+Private finalized summaries were recovered from the prior live-placement worktree and copied into the operator-local results directory with mode 0600. These are completed hardware experiments on commit `7852be0e92a1d8ab4adcfd597748676275241908`, source bundle `5333fe3d2ffd1e27d8c152518dbbfc58fc9dae0a3769f6604b3f91ad36b643ad`:
+
+| Scenario | Run ID | Observed checks | Final state |
+|---|---|---|---|
+| D to B to D | `20261204T054137Z-eaa23503` | Added replica served; retained generations; restored D | completed, cleanup complete, provider stopped |
+| Injected activation failure | `20261204T055933Z-64232732` | Compensation; retained generations; restored D | completed, cleanup complete, provider stopped |
+
+The injected failure was a RuntimeError in post_readiness_activation for operation inject-add, explicitly selected by the operator. Child experiment records remain pending by design; the local parent summary confirms provider termination. These summaries establish the listed transition and compensation acceptance on that historical bundle. They do not validate later changes, interruption recovery beyond the recorded scenario, unattended adaptation, or adaptive goodput improvement. A fresh GPU run is not justified solely by previously missing documentation. Review raw artifacts and code differences before choosing additional acceptance experiments.

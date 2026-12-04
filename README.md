@@ -53,3 +53,8 @@ GPU, Modal, and multi-GPU commands can consume paid resources. Do not run them w
 The multi-worker gateway can opt into a stateless Rust selector with
 `ROUTING_BACKEND=rust`; Python remains the default and owns admission and worker
 lifecycle. See [build, validation and rollback instructions](docs/native-routing.md).
+
+## Engineering status and evidence
+
+- [Standing delivery mandate](docs/engineering-mandate.md)
+- [Performance evidence and calibration results](docs/performance-evidence.md)

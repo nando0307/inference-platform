@@ -330,6 +330,40 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         complete[2].pop("traffic_evidence")
         self.assertFalse(runner._telemetry_complete(complete))
 
+    def test_calibration_acceptance_requires_both_post_sweep_observations(self):
+        telemetry = "\n".join(
+            f"GPU-00000000-0000-0000-0000-00000000000{n}, Tesla T4, 1, 16, 2, driver"
+            for n in (1, 2))
+        samples = [{"phase": phase, "nvidia_smi": telemetry} for phase in
+                   ("before_load", "after_load_before_traffic", "after_cleanup")]
+        for model in ("Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-1.7B"):
+            samples.append({"phase": "after_calibration", "nvidia_smi": telemetry,
+                            "traffic_evidence": {"model": model, "confirmed": True}})
+        self.assertTrue(runner._calibration_telemetry_complete({"gpu_samples": samples}))
+        self.assertFalse(runner._telemetry_complete(samples))
+        self.assertFalse(runner._calibration_telemetry_complete({"gpu_samples": samples[:-1]}))
+        samples[-1]["status"] = "unknown"
+        self.assertFalse(runner._calibration_telemetry_complete({"gpu_samples": samples}))
+
+    def test_expired_local_finalization_preserves_incomplete_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.json"
+            summary = {"run_id": "run-expired", "status": "completed"}
+            with self.assertRaises(TimeoutError):
+                runner._write_local_final_summary(summary, time.monotonic() - 1, path)
+            self.assertEqual(json.loads(path.read_text())["status"], "incomplete")
+            self.assertEqual(summary["status"], "incomplete")
+
+    def test_failed_run_is_preserved_locally_with_owner_only_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "summary.json"
+            with patch.object(runner, "_observe_provider_termination", return_value={"status": "confirmed"}), \
+                 patch.object(runner, "_publish_final_summary"):
+                runner._finalize_provider_run({"status": "failed", "checks": {}},
+                                             time.monotonic() + 2, path)
+            self.assertEqual(json.loads(path.read_text())["status"], "failed")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
     def test_main_skips_placement_for_probe_but_rejects_hardware_before_remote(self):
         remote = types.SimpleNamespace(remote=lambda: {"status": "interactive_stdin_verified"})
         with patch.object(runner, "interactive_stdin_probe", remote), \

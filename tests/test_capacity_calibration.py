@@ -254,11 +254,10 @@ class CapacityCalibrationTests(unittest.TestCase):
 
         async def run():
             client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client), \
-                    patch("benchmarks.capacity_calibration.MAX_RUN_SECONDS", 0.15):
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
                 return await run_calibration(
                     url="https://calibration.invalid", config_path="configs/serving-d.json",
-                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[50, 100], duration_s=0.02,
+                    model="Qwen/Qwen2.5-0.5B-Instruct", rates=[50, 100], duration_s=0.02, run_timeout_s=0.15,
                     max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
                     slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
                 )

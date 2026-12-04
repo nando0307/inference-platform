@@ -285,7 +285,11 @@ def _revision():
 
 async def run_calibration(*, url, config_path, model, rates, duration_s, max_tokens,
                           max_inflight, max_pending, timeout_s, slo_ms, messages, warmups=3,
-                          temperature=0, top_p=1):
+                          temperature=0, top_p=1, run_timeout_s=None):
+    run_timeout_s = MAX_RUN_SECONDS if run_timeout_s is None else run_timeout_s
+    _positive(run_timeout_s, "run_timeout_s")
+    if run_timeout_s > MAX_RUN_SECONDS:
+        raise ValueError("run_timeout_s exceeds the one-hour limit")
     config = load_config(config_path)
     model_spec = next((m for m in config.models.values() if m.id == model), None)
     if model_spec is None:
@@ -345,7 +349,7 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
     token = os.environ.get("INFERENCE_API_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
-        async with asyncio.timeout(MAX_RUN_SECONDS):
+        async with asyncio.timeout(run_timeout_s):
             async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
                                          trust_env=False) as client:
                 result["preflight"] = await _snapshot(client, str(target))
@@ -364,8 +368,13 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                     step["snapshot_after"] = await _snapshot(client, str(target))
                     _check_placement(step["snapshot_after"], config)
                 result["postflight"] = await _snapshot(client, str(target))
+                _check_placement(result["postflight"], config)
     except TimeoutError:
         result.update(complete=False, incomplete_reason="deadline_exceeded")
+    except (ValueError, httpx.HTTPError) as error:
+        result.update(complete=False, incomplete_reason="validation_or_transport_failure")
+        error.calibration_result = result
+        raise
     return result
 
 
@@ -381,6 +390,7 @@ def main(argv=None):
     parser.add_argument("--max-inflight", type=int, default=4)
     parser.add_argument("--max-pending", type=int, default=8)
     parser.add_argument("--warmups", type=int, default=3)
+    parser.add_argument("--run-timeout", type=float, default=MAX_RUN_SECONDS, help="Total seconds including warmups and draining, at most 3600")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--slo-ms", type=float, default=10_000)
     parser.add_argument("--prompt", default="Reply with the word ready.")
@@ -396,10 +406,13 @@ def main(argv=None):
             max_inflight=args.max_inflight, max_pending=args.max_pending,
             timeout_s=args.timeout, slo_ms=args.slo_ms,
             messages=[{"role": "user", "content": args.prompt}],
-            warmups=args.warmups,
+            warmups=args.warmups, run_timeout_s=args.run_timeout,
         ))
         write_json(args.output, result, mode=0o600)
-    except (OSError, ValueError, httpx.InvalidURL, TimeoutError) as error:
+    except (OSError, ValueError, httpx.HTTPError, TimeoutError) as error:
+        partial = getattr(error, "calibration_result", None)
+        if partial is not None:
+            write_json(args.output, partial, mode=0o600)
         parser.error(str(error))
     for step in result["steps"]:
         summary = step["summary"]
@@ -407,7 +420,7 @@ def main(argv=None):
         print(f"{step['offered_rate_rps']:g} rps: offered={summary['offered']} completed={summary['completed']} "
               f"goodput={summary['slo_goodput_rps']:.3f} rps p95={latency['p95']} ms "
               f"rejected={summary['rejected']} failed={summary['failed']} generator_dropped={summary['generator_dropped']}")
-    print(f"Saved {args.output}" + (" (incomplete: deadline_exceeded)" if not result["complete"] else ""))
+    print(f"Saved {args.output}" + (f" (incomplete: {result['incomplete_reason']})" if not result["complete"] else ""))
     return 0 if result["complete"] else 1
 
 
