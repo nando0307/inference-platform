@@ -591,11 +591,7 @@ impl App {
         let evidence = json!({"kind":if terminal_frames.is_some(){"sse_eof"}else{"json_eof"},"status":upstream_status,"request":id,"model":request.model,"body_bytes":body_bytes,"parser_outcome":"valid_terminal"});
         let complete = json!({"worker":worker,"request":id,"generation":generation.to_string(),"outcome":"completed","evidence":evidence});
         let completion_ack = self.control.command("complete", complete);
-        let completion_result = if stream_frames.is_some() {
-            tokio::time::timeout(Duration::from_secs(5), completion_ack).await
-        } else {
-            tokio::time::timeout_at(deadline, completion_ack).await
-        };
+        let completion_result = tokio::time::timeout_at(deadline, completion_ack).await;
         match completion_result {
             Ok(Ok(value)) if value.get("status").and_then(Value::as_str) == Some("released") => {}
             _ => {
