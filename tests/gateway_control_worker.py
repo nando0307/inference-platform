@@ -31,10 +31,11 @@ class Handler(BaseHTTPRequestHandler):
         expected_token = os.environ.get(token_env)
         if (self.path != "/v1/chat/completions" or request.get("model") != model
                 or request.get("stop_token_ids") != [7]
+                or request.get("temperature") != 0 or request.get("top_p") != 1
                 or self.headers.get("authorization") != f"Bearer {expected_token}"):
             self.send_error(400)
             return
-        result = json.dumps({
+        result = {
             "id": "chatcmpl-" + self.headers.get("x-request-id", "missing"),
             "object": "chat.completion",
             "model": model,
@@ -42,7 +43,7 @@ class Handler(BaseHTTPRequestHandler):
                          "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             "prompt_token_ids": [11],
-        })
+        }
         if os.environ.get("GATEWAY_CONTROL_WORKER_INVALID") == "missing_choice":
             result["choices"] = [{"finish_reason": "stop"}]
         result = json.dumps(result).encode()
@@ -50,7 +51,8 @@ class Handler(BaseHTTPRequestHandler):
         marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
         if marker:
             with open(marker, "a", encoding="utf-8") as evidence:
-                evidence.write(self.headers.get("x-request-id", "missing") + "\n")
+                evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
+                                           "request": request}) + "\n")
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(result)))

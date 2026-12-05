@@ -92,17 +92,32 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
         if self.service.returncode not in (0, None):
             self.fail(f"Python lifecycle fixture failed: {stderr}")
 
+    def assert_forwarded_once(self):
+        packets = [json.loads(line) for line in self.marker.read_text().splitlines()]
+        self.assertEqual(packets, [{"id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                                   "request": {
+                                       "model": SMALL_MODEL,
+                                       "messages": [{"role": "user", "content": "local acceptance"}],
+                                       "max_tokens": 1, "temperature": 0, "top_p": 1,
+                                       "n": 1, "seed": 0, "top_k": -1, "min_p": 0,
+                                       "presence_penalty": 0, "frequency_penalty": 0,
+                                       "repetition_penalty": 1, "ignore_eos": False,
+                                       "min_tokens": 0, "stop_token_ids": [7],
+                                       "skip_special_tokens": True, "return_token_ids": True,
+                                       "chat_template_kwargs": {"enable_thinking": False},
+                                       "stream": False}}])
+
     def test_authorized_dispatch_reaches_worker_once_and_settles_both_owners(self):
         result = self.run_client("complete")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verified JSON EOF", result.stdout)
-        self.assertEqual(self.marker.read_text().splitlines(), ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"])
+        self.assert_forwarded_once()
 
     def test_invalid_worker_completion_remains_uncertain_until_retirement(self):
         result = self.run_client("complete")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("completion contract", result.stderr)
-        self.assertEqual(self.marker.read_text().splitlines(), ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"])
+        self.assert_forwarded_once()
         self.assertNotEqual(self.run_client("owner-probe").returncode, 0)
         self.service.stdin.write("recover\n")
         self.service.stdin.flush()
