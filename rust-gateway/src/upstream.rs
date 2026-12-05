@@ -169,7 +169,12 @@ impl Upstream {
         let created = value
             .get("created")
             .and_then(Value::as_u64)
-            .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+            });
         let public = json!({"id":value["id"],"object":"chat.completion","created":created,"model":request.model,"choices":[choice],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens}});
         Ok(Verified {
             response: public,
