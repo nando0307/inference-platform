@@ -208,6 +208,8 @@ class ControlServer:
         except (ProtocolError, OSError, ValueError, RuntimeError, TypeError, KeyError):
             pass
         finally:
+            if lease is not None and "session" in locals():
+                session["disconnected"] = True
             if lease is not None:
                 self.manager.lifecycle.disconnect(lease)
             writer.close()
@@ -234,6 +236,8 @@ class ControlServer:
                 queue.task_done()
 
     async def _commands(self, reader, writer, queue, session, lease, write_lock):
+        pending = set()
+
         async def reply(msg, name, args):
             try:
                 result = await self._dispatch(name, args, lease, session)
@@ -252,7 +256,6 @@ class ControlServer:
                                              "epoch": lease.epoch, "fence": str(lease.fence)})
 
         expected_op = 1
-        pending = None
         try:
             while True:
                 msg = await read_message(reader)
@@ -270,21 +273,23 @@ class ControlServer:
                     raise ProtocolError("Initial snapshot must be acknowledged before commands.")
                 if session["synchronized"] and name == "synchronized":
                     raise ProtocolError("Snapshot synchronization cannot be repeated.")
-                if pending is not None and pending.done():
-                    await pending
-                    pending = None
-                if pending is not None and (name != "ping" or args):
-                    raise ProtocolError("Only a heartbeat may overtake an active command.")
-                if name in {"prepare", "retire"}:
-                    pending = asyncio.create_task(reply(msg, name, args))
-                else:
-                    await reply(msg, name, args)
+                if len(pending) >= 256:
+                    raise ProtocolError("Control command limit exceeded.")
+                # Commands are validated in wire order, then dispatched independently.
+                # Request state transitions before an await remain synchronous in _dispatch.
+                task = asyncio.create_task(reply(msg, name, args))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+                if name == "synchronized":
+                    await task
                 if name == "close":
+                    await task
                     return
         finally:
-            if pending is not None:
-                pending.cancel()
-                await asyncio.gather(pending, return_exceptions=True)
+            tasks = tuple(pending)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _dispatch(self, name, args, lease, session):
         # The synchronization command is accepted before all request operations.
@@ -359,7 +364,7 @@ class ControlServer:
                 if record["outcome"] != args["outcome"]:
                     raise ValueError("Settled request identity conflicts.")
                 return {"status": "released"}
-            if record["state"] not in {"pinned", "prepared"}:
+            if record["state"] not in {"pinned", "preparing", "prepared"}:
                 raise ValueError("Request may already have been dispatched.")
             self.manager.lifecycle.release(lease, worker, request)
             record.update(state="settled", outcome=args["outcome"])
@@ -377,13 +382,17 @@ class ControlServer:
             from .model_router import RoutingRequest
             validated = RoutingRequest.model_validate({"model": args["model"],
                 "messages": args["messages"], "max_tokens": args["max_tokens"]})
+            record["state"] = "preparing"
             try:
                 prepared = await self.manager.lifecycle.prepare(
                     lease, worker, generation, request, validated.model,
                     [message.model_dump() for message in validated.messages], validated.max_tokens)
             except Exception:
-                record.update(state="settled", outcome="preparation_failed")
+                if record["state"] == "preparing":
+                    record.update(state="settled", outcome="preparation_failed")
                 raise ControlCommandError("preparation_failed", "Request preparation failed.") from None
+            if record["state"] != "preparing" or session.get("disconnected"):
+                raise ControlCommandError("not_ready", "Request changed during preparation.")
             record["state"] = "prepared"
             endpoint = self.manager.workers[worker].definition.endpoint
             from urllib.parse import urlsplit
@@ -394,10 +403,12 @@ class ControlServer:
             except (ValueError, TypeError):
                 raise ValueError("Worker endpoint must use a numeric loopback address.") from None
             if (parsed.scheme != "http" or parsed.port is None
-                    or not address.is_loopback or parsed.username or parsed.password or parsed.path
+                    or not address.is_loopback or parsed.username or parsed.password or parsed.path not in {"", "/"}
                     or parsed.query or parsed.fragment):
                 raise ValueError("Worker endpoint must be a numeric loopback origin.")
-            return {"status": "prepared", "prepared": prepared, "endpoint": endpoint}
+            host = f"[{address.compressed}]" if address.version == 6 else address.compressed
+            origin = f"http://{host}:{parsed.port}"
+            return {"status": "prepared", "prepared": prepared, "endpoint": origin}
         if name == "authorize_dispatch":
             if set(args) != {"worker", "request", "generation"}:
                 raise ValueError("Authorization fields are invalid.")

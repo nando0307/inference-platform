@@ -1,8 +1,10 @@
 # Gateway control integration
 
 Status: implemented as a local v1 control client and acceptance harness. The
-Python gateway remains the default request path; this work does not add a public
-Rust HTTP listener or enable a deployment migration.
+Python gateway remains the default request path. The separate, explicit Rust
+non-streaming HTTP listener is documented in
+[rust-gateway-http.md](rust-gateway-http.md); it does not enable a default
+backend migration.
 
 ## Runtime boundary
 

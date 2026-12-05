@@ -576,8 +576,15 @@ pub fn read_frame(mut reader: impl Read) -> io::Result<Vec<u8>> {
     }
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
-    serde_json::from_slice::<StrictJson>(&body).map_err(io::Error::other)?;
+    parse_strict_json(&body).map_err(io::Error::other)?;
     Ok(body)
+}
+
+/// Parse a JSON value while rejecting duplicate object keys at every depth.
+/// This is shared by the control transport and HTTP request validators.
+pub fn parse_strict_json(input: &[u8]) -> Result<serde_json::Value, serde_json::Error> {
+    serde_json::from_slice::<StrictJson>(input)?;
+    serde_json::from_slice(input)
 }
 
 /// Serde's ordinary Value parser keeps the last duplicate key; v1 rejects duplicates at all depths.

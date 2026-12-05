@@ -91,7 +91,9 @@ impl Registry {
     pub fn ready(&self, model: &ModelId) -> bool {
         self.workers
             .values()
-            .any(|w| &w.identity.model == model && w.state == WorkerState::Ready)
+            .any(|w| {
+                &w.identity.model == model && w.state == WorkerState::Ready && w.accept_new
+            })
     }
     pub fn readiness(&self, models: impl IntoIterator<Item = ModelId>) -> bool {
         self.accepting && models.into_iter().all(|model| self.ready(&model))

@@ -75,10 +75,15 @@ class ProcessEngine:
 class AcceptanceControlServer(ControlServer):
     async def _dispatch(self, name, args, lease, session):
         result = await super()._dispatch(name, args, lease, session)
-        if name == "authorize_dispatch" and os.environ.get("GATEWAY_CONTROL_REVOKE_AFTER_AUTHORIZE"):
-            worker = args["worker"]
-            self.manager.lifecycle.quarantined.add(worker)
-            self.manager.lifecycle.publish_control_state(worker)
+        if name == "authorize_dispatch":
+            marker = os.environ.get("GATEWAY_CONTROL_ORDER_MARKER")
+            if marker:
+                with open(marker, "a", encoding="utf-8") as evidence:
+                    evidence.write(json.dumps({"event": "authorized", "request": args["request"]}) + "\n")
+            if os.environ.get("GATEWAY_CONTROL_REVOKE_AFTER_AUTHORIZE"):
+                worker = args["worker"]
+                self.manager.lifecycle.quarantined.add(worker)
+                self.manager.lifecycle.publish_control_state(worker)
         return result
 
 
