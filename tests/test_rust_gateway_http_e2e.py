@@ -1,7 +1,9 @@
 """Real HTTP acceptance for the Rust listener and Python-owned worker lifecycle."""
 import json
+import http.client
 import os
 import socket
+import select
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,8 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
         root = Path(self.temp.name)
         self.marker = root / "worker-posts.jsonl"
         self.order_marker = root / "request-order.jsonl"
+        self.stream_hold = root / "stream-hold"
+        self.stream_hold.mkdir()
         raw = json.loads((ROOT / "configs/serving-d.json").read_text())
         for worker in raw["workers"]:
             worker["endpoint"] = f"http://127.0.0.1:{free_port()}"
@@ -56,7 +60,15 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
             "WORKER_SMALL_1_TOKEN": "small-replica-secret",
             "GATEWAY_CONTROL_WORKER_MARKER": str(self.marker),
             "GATEWAY_CONTROL_ORDER_MARKER": str(self.order_marker),
+            "GATEWAY_CONTROL_STREAM_HOLD": str(self.stream_hold),
+            "GATEWAY_CONTROL_STREAM_CHUNKED": "1" if self._testMethodName == "test_streaming_delivers_text_before_worker_terminal_and_settles" else "",
+            "GATEWAY_CONTROL_DELAY_COMPLETE": "1" if self._testMethodName == "test_streaming_delivers_text_before_worker_terminal_and_settles" else "",
             "GATEWAY_CONTROL_WORKER_INVALID": "missing_choice" if self._testMethodName == "test_invalid_worker_response_keeps_ownership_until_retirement" else "",
+            "GATEWAY_CONTROL_STREAM_INVALID": (
+                "wrong_model" if self._testMethodName == "test_stream_invalid_after_text_errors_without_done_and_keeps_ownership"
+                else "truncated" if self._testMethodName == "test_stream_done_with_truncated_http_body_is_not_success"
+                else ""
+            ),
             "GATEWAY_CONTROL_SLOW_OPERATIONS": "1" if self._testMethodName == "test_disconnect_during_preparation_never_posts_to_worker" else "",
             "INFERENCE_API_TOKEN": "public-api-secret",
         })
@@ -146,9 +158,7 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
         self.assertEqual(order[0]["request"], order[1]["request"])
         self.assertEqual(order[2]["request"], order[3]["request"])
 
-    def test_streaming_invalid_and_unauthenticated_requests_do_not_forward(self):
-        status, _, body = self.post(SMALL, {"stream": True})
-        self.assertEqual((status, body["error"]["code"]), (501, "streaming_not_supported"))
+    def test_invalid_and_unauthenticated_requests_do_not_forward(self):
         status, _, body = self.post(SMALL, {"unknown": True})
         self.assertEqual((status, body["error"]["code"]), (422, "invalid_request"))
         status, headers, body = self.post(SMALL, token="wrong")
@@ -197,6 +207,127 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
         with urlopen(request, timeout=5) as response:
             metrics = json.loads(response.read())
         self.assertEqual(metrics["workers"]["small-0"]["active"], 0)
+
+    def test_streaming_delivers_text_before_worker_terminal_and_settles(self):
+        for model in (SMALL, LARGE):
+            for marker in ("started", "release", "complete-ack-pending"):
+                (self.stream_hold / marker).unlink(missing_ok=True)
+            connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+            body = json.dumps({"model": model, "messages": [{"role": "user", "content": "stream acceptance"}],
+                               "max_tokens": 1, "stream": True}).encode()
+            connection.request("POST", "/v1/chat/completions", body=body, headers={
+                "Content-Type": "application/json", "Authorization": "Bearer public-api-secret"})
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), "text/event-stream; charset=utf-8")
+            line = response.readline()
+            self.assertTrue(line.startswith(b"data: "), line)
+            first = json.loads(line.removeprefix(b"data: "))
+            self.assertEqual(first["choices"][0]["delta"]["content"], "ok")
+            self.assertEqual(response.readline(), b"\n")
+            deadline = time.monotonic() + 5
+            while not (self.stream_hold / "started").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.stream_hold / "started").exists())
+            self.assertFalse((self.stream_hold / "release").exists(),
+                             "worker terminal was released before client received text")
+            if model == SMALL:
+                time.sleep(5.2)
+                self.assertFalse((self.stream_hold / "release").exists(),
+                                 "fixture unexpectedly released terminal events")
+            (self.stream_hold / "release").write_text("release", encoding="utf-8")
+            deadline = time.monotonic() + 5
+            while not (self.stream_hold / "complete-ack-pending").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.stream_hold / "complete-ack-pending").exists())
+            self.assertEqual(select.select([connection.sock], [], [], 0)[0], [],
+                             "successful terminal frames arrived before Python completion acknowledgement")
+            rest = response.read()
+            connection.close()
+            self.assertIn(b'"finish_reason":"stop"', rest)
+            self.assertIn(b'"completion_tokens":1', rest)
+            self.assertEqual(rest.count(b"data: [DONE]"), 1)
+        rows = [json.loads(line) for line in self.marker.read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(row["request"].get("stream") is True for row in rows))
+        request = Request(self.base + "/metrics", headers={"authorization": "Bearer public-api-secret"})
+        with urlopen(request, timeout=5) as result:
+            metrics = json.loads(result.read())
+        self.assertEqual(metrics["streaming"]["started"], 2)
+        self.assertEqual(metrics["streaming"]["settled"], 2)
+        self.assertEqual(metrics["streaming"]["bodies_with_terminal_sequence_produced"], 2)
+
+    def test_stream_invalid_after_text_errors_without_done_and_keeps_ownership(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        body = json.dumps({"model": SMALL, "messages": [{"role": "user", "content": "bad stream"}],
+                           "max_tokens": 1, "stream": True}).encode()
+        connection.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer public-api-secret"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        output = response.read()
+        connection.close()
+        self.assertIn(b'"content":"ok"', output)
+        self.assertIn(b'"code":"upstream_failed"', output)
+        self.assertNotIn(b"data: [DONE]", output)
+        request = Request(self.base + "/metrics", headers={"authorization": "Bearer public-api-secret"})
+        with urlopen(request, timeout=5) as result:
+            metrics = json.loads(result.read())
+        self.assertEqual(metrics["uncertain_requests"], 1)
+        self.assertEqual(metrics["workers"]["small-0"]["active"], 1)
+        self.assertEqual(metrics["streaming"]["bodies_with_terminal_sequence_produced"], 0)
+        self.service.stdin.write("recover\n")
+        self.service.stdin.flush()
+        self.assertEqual(json.loads(self.service.stdout.readline())["pins"], 0)
+
+    def test_stream_done_with_truncated_http_body_is_not_success(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        body = json.dumps({"model": SMALL, "messages": [{"role": "user", "content": "truncated stream"}],
+                           "max_tokens": 1, "stream": True}).encode()
+        connection.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer public-api-secret"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        output = response.read()
+        connection.close()
+        self.assertIn(b'"content":"ok"', output)
+        self.assertIn(b'"code":"upstream_failed"', output)
+        self.assertNotIn(b"data: [DONE]", output)
+        request = Request(self.base + "/metrics", headers={"authorization": "Bearer public-api-secret"})
+        with urlopen(request, timeout=5) as result:
+            metrics = json.loads(result.read())
+        self.assertEqual(metrics["uncertain_requests"], 1)
+        self.assertEqual(metrics["workers"]["small-0"]["active"], 1)
+
+    def test_client_disconnect_after_text_does_not_cancel_upstream_ownership(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        body = json.dumps({"model": SMALL, "messages": [{"role": "user", "content": "disconnect"}],
+                           "max_tokens": 1, "stream": True}).encode()
+        connection.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer public-api-secret"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'"content":"ok"', response.readline())
+        self.assertEqual(response.readline(), b"\n")
+        deadline = time.monotonic() + 5
+        while not (self.stream_hold / "started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue((self.stream_hold / "started").exists())
+        connection.close()
+        (self.stream_hold / "release").write_text("release", encoding="utf-8")
+        request = Request(self.base + "/metrics", headers={"authorization": "Bearer public-api-secret"})
+        deadline = time.monotonic() + 10
+        metrics = None
+        while time.monotonic() < deadline:
+            with urlopen(request, timeout=2) as result:
+                metrics = json.loads(result.read())
+            if metrics["uncertain_requests"] == 0 and metrics["workers"]["small-0"]["active"] == 0:
+                break
+            time.sleep(0.05)
+        self.assertEqual(metrics["uncertain_requests"], 0)
+        self.assertEqual(metrics["workers"]["small-0"]["active"], 0)
+        self.assertGreaterEqual(metrics["streaming"]["settled"], 1)
+        self.assertGreaterEqual(metrics["streaming"]["client_disconnects"], 1)
 
 
 if __name__ == "__main__":

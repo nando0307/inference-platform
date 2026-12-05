@@ -309,7 +309,7 @@ impl ControlSession {
             }
         }
     }
-    async fn fence(&self) {
+    pub async fn fence(&self) {
         if self.inner.healthy.swap(false, Ordering::AcqRel) {
             self.inner.admission.stop_accepting();
             self.inner.cancel.send_replace(true);

@@ -1,7 +1,7 @@
 # Rust HTTP gateway
 
-The Rust gateway is an explicit, single-host option for non-streaming chat
-completions. Python remains the default gateway and owns model processes,
+The Rust gateway is an explicit, single-host option for non-streaming and
+streaming chat completions. Python remains the default gateway and owns model processes,
 tokenizers, generation identity, health and retirement. Rust owns its HTTP
 listener, admission, forwarding and response delivery. The v1 control protocol
 is described in [gateway-control-protocol.md](gateway-control-protocol.md).
@@ -61,6 +61,11 @@ curl -i http://127.0.0.1:8001/health
 curl -i http://127.0.0.1:8001/ready
 curl -s http://127.0.0.1:8001/metrics \
   -H "authorization: Bearer $INFERENCE_API_TOKEN" | python3 -m json.tool
+
+curl -N --fail-with-body http://127.0.0.1:8001/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $INFERENCE_API_TOKEN" \
+  -d '{"model":"Qwen/Qwen2.5-0.5B-Instruct","messages":[{"role":"user","content":"Reply with one word."}],"max_tokens":32,"stream":true}'
 ```
 
 If no public token is configured, omit the authorization header. Health and
@@ -68,11 +73,34 @@ readiness are unauthenticated. The metrics JSON includes Python lifecycle
 state, Rust active and queued reservation counts, uncertain ownership, bounded
 latency and queue-wait samples, and verified token totals. GPU utilization is
 reported as unavailable because the control protocol does not supply a live GPU
-sample.
+sample. Its `streaming` section distinguishes started streams, ownership
+settlements, response bodies where Rust produced a complete successful terminal
+sequence, client disconnects, slow consumers, upstream validation failures,
+service timeouts, and control failures. A terminal-sequence body count is a
+gateway observation; it does not prove that the client application consumed
+every byte. First-content samples are absent for streams with no nonempty text.
 
-The Rust release intentionally rejects `stream: true` with HTTP 501. SSE,
-remote workers, request replay, automatic restart, and adaptive placement are
-not part of this gateway.
+Streaming uses the same endpoint, authorization, reservation, Python pin and
+preparation, FIFO admission, and dispatch authorization as JSON completions.
+The gateway validates each worker SSE event and sends newly constructed text
+chunks as they arrive. It requires final usage counts, a valid finish reason,
+`[DONE]`, and normal HTTP framing completion. It acknowledges verified
+`sse_eof` evidence with Python and releases Rust admission before sending the
+successful finish, usage, and `[DONE]` frames to the client. Requests without
+`stream:true` retain the JSON response path.
+
+If validation fails after HTTP 200 begins, the gateway sends a sanitized SSE
+error when the client is writable and closes without `[DONE]`. Before the
+stream starts, failures use the existing JSON error envelope. Slow consumers
+are bounded to eight queued frames and a 512 KiB queue; when delivery stalls,
+the gateway stops delivering but continues validating and settling the worker
+response within the original service deadline. Client disconnection after
+dispatch also does not cancel the worker request. Ambiguous completion retains
+uncertain ownership for operator recovery.
+
+No keepalive frames, replay, automatic retirement, remote workers, automatic
+restart, or adaptive placement are implemented. The Python gateway remains the
+default, and Rust must be launched explicitly.
 
 ## Uncertain ownership and rollback
 
@@ -95,13 +123,15 @@ back to Python HTTP, start a fresh Python process without
 ## Automated acceptance and limitations
 
 `python -m unittest tests.test_rust_gateway_http_e2e` starts the real Python
-lifecycle server, controlled worker subprocesses, the Rust binary, and a TCP
-client. It covers successful requests for both configured models, schema/auth
-and streaming rejection before forwarding, an invalid worker response retaining
-ownership until a proven retirement event, and client disconnection during
-preparation. Rust unit tests cover strict JSON, defaults, numeric constraints,
-duplicate keys, unknown fields and Unicode message bounds. CI also runs Rust
-tests, formatting, and Clippy with warnings denied.
+lifecycle server, controlled worker subprocesses, the Rust binary, and TCP
+clients. It covers JSON requests for both models, schema and authentication,
+invalid worker output and recovery, disconnect during preparation, incremental
+stream delivery, delayed completion acknowledgement, and sanitized failure
+without `[DONE]`. Rust unit tests cover strict JSON, defaults, numeric
+constraints, duplicate keys, unknown fields, Unicode message bounds, SSE
+framing, split UTF-8, terminal ordering, and usage validation. CI runs the
+subprocess suite with the Rust tests, formatting, and Clippy with warnings
+denied.
 
 This local acceptance uses controlled CPU HTTP workers. It validates lifecycle
 and HTTP ownership behavior, not vLLM, T4 hardware, GPU utilization,

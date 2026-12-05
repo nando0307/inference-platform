@@ -16,6 +16,7 @@ Proceed independently with routine engineering, repair, verification, independen
 | Live placement adapter | Merged #21 | D/B round-trip and injected activation compensation completed on historical commit 7852be0; recovered summaries linked in evidence index. Later-head acceptance and adaptive benchmarking remain separate |
 | Capacity calibration | CLI merged #22; Modal runner maintenance pending | Low-rate D run completed; see performance evidence index |
 | Rust HTTP gateway | Implemented on `feat/rust-gateway-http`; Python remains the default | See the [gateway status and evidence](performance-evidence.md#rust-http-gateway-implementation-status---2026-12-05) |
+| Rust gateway streaming | Implemented on `feat/rust-gateway-streaming`; Python remains the default | HTTP/1.1 chunked subprocess tests cover incremental delivery, terminal acknowledgement ordering, truncation, malformed output, idle streams, and client disconnect. Final PR/CI status is tracked in the evidence index |
 | Continuous batching | Implemented through vLLM | T4 experimental evidence; no custom scheduler claim |
 | KV-cache behavior | Research implemented | Production-style manager remains open |
 | Adaptive placement | Planner/simulator implemented | Matched adaptive hardware benchmarks remain open |

@@ -1,21 +1,25 @@
 # Performance evidence index
 
-## Rust HTTP gateway implementation status - 2026-12-05
+## Rust HTTP gateway and streaming implementation status - 2026-12-05
 
 | Field | Status |
 |---|---|
-| Implementation status | Implemented as an opt-in non-streaming HTTP gateway; Python remains the default |
-| Automated acceptance status | Local unit tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance pass; Linux CI pending |
+| Implementation status | JSON and validated incremental SSE paths implemented as an opt-in Rust HTTP gateway; Python remains the default |
+| Automated acceptance status | Parser tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance pass locally; final Linux CI pending |
 | Verified commit | Pending final pushed-head verification |
 | PR | Pending publication |
 | GPU validation status | Not run; the tests use controlled CPU HTTP workers |
 | Performance measurement status | Not measured; this work makes no performance or production-readiness claim |
 
 The local acceptance completes real non-streaming requests to both configured
-models, rejects schema/auth/streaming cases before worker forwarding, retains
-ownership after an invalid worker response until Python proves generation
-retirement, and releases an unexecuted request after client disconnect during
-preparation. See the [operator and acceptance guide](rust-gateway-http.md).
+models and validates streaming through the same listener and Python lifecycle
+service. It proves text arrives before worker terminal events, success terminal
+frames wait for Python's completion acknowledgement, and malformed post-text
+output yields a sanitized error without `[DONE]` while ownership remains until
+proven retirement. It also retains ownership after invalid JSON output and
+releases unexecuted work after disconnect during preparation. See the
+[operator and acceptance guide](rust-gateway-http.md). These CPU-fixture
+results do not establish T4 compatibility or Rust-versus-Python speed.
 
 ## D low-rate calibration - 2026-12-04
 
