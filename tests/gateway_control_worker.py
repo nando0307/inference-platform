@@ -74,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
                 deadline = time.monotonic() + (130 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 15)
                 while not (directory / "release").exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
-            finish = {**common, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            finish = {**common, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [7]}]}
             if os.environ.get("GATEWAY_CONTROL_STREAM_INVALID") == "wrong_model":
                 finish["model"] = "unexpected-model"
             usage = {**common, "choices": [], "usage": {"prompt_tokens": 1,

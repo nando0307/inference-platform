@@ -134,6 +134,7 @@ pub struct StreamValidator<'a> {
     id: &'a str,
     created: Option<u64>,
     finish: Option<String>,
+    terminal_token_ids: Option<Value>,
     usage: Option<Value>,
     first: bool,
     done: bool,
@@ -147,6 +148,7 @@ impl<'a> StreamValidator<'a> {
             id,
             created: None,
             finish: None,
+            terminal_token_ids: None,
             usage: None,
             first: true,
             done: false,
@@ -278,6 +280,9 @@ impl<'a> StreamValidator<'a> {
                     return Err("invalid token IDs".into());
                 }
                 public_choice["token_ids"] = ids.clone();
+                if self.finish.is_some() && text.is_empty() {
+                    self.terminal_token_ids = Some(ids.clone());
+                }
             }
             public_choices.push(public_choice);
         }
@@ -328,7 +333,10 @@ impl<'a> StreamValidator<'a> {
     pub fn terminal_frames(&self, id: &str, model: &str) -> Result<Vec<String>, String> {
         let (finish, usage) = self.terminal()?;
         let created = self.created.ok_or("missing created")?;
-        let finish_chunk = json!({"id":format!("chatcmpl-{id}"),"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+        let mut finish_chunk = json!({"id":format!("chatcmpl-{id}"),"object":"chat.completion.chunk","created":created,"model":model,"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+        if let Some(ids) = &self.terminal_token_ids {
+            finish_chunk["choices"][0]["token_ids"] = ids.clone();
+        }
         let usage_chunk = json!({"id":format!("chatcmpl-{id}"),"object":"chat.completion.chunk","created":created,"model":model,"choices":[],"usage":usage});
         Ok(vec![
             format!("data: {}\n\n", finish_chunk),
@@ -442,14 +450,10 @@ mod tests {
         let v = validator.accept(event(first.to_string())).unwrap().unwrap();
         assert!(v.content_nonempty);
         assert_eq!(v.public["choices"][0]["delta"]["content"], "hi");
-        let finish = json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
-        assert!(
-            validator
-                .accept(event(finish.to_string()))
-                .unwrap()
-                .unwrap()
-                .terminal
-        );
+        let finish = json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop","token_ids":[7]}]});
+        let held = validator.accept(event(finish.to_string())).unwrap().unwrap();
+        assert!(held.terminal);
+        assert!(held.public["choices"][0]["finish_reason"].is_null());
         let usage = json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});
         assert!(
             validator
@@ -460,7 +464,11 @@ mod tests {
         );
         assert!(validator.accept(event("[DONE]".into())).unwrap().is_none());
         assert_eq!(validator.terminal().unwrap().0, "stop");
-        assert_eq!(validator.terminal_frames("abc", "m").unwrap().len(), 3);
+        let frames = validator.terminal_frames("abc", "m").unwrap();
+        assert_eq!(frames.len(), 3);
+        let finish: Value = serde_json::from_str(frames[0].trim_start_matches("data: ")).unwrap();
+        assert_eq!(finish["choices"][0]["token_ids"], json!([7]));
+        assert_eq!(finish["choices"][0]["finish_reason"], "stop");
     }
 
     #[test]

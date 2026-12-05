@@ -245,7 +245,9 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
                              "successful terminal frames arrived before Python completion acknowledgement")
             rest = response.read()
             connection.close()
-            self.assertIn(b'"finish_reason":"stop"', rest)
+            events = [json.loads(line[6:]) for line in rest.splitlines() if line.startswith(b"data: {")]
+            self.assertEqual(events[0]["choices"][0]["finish_reason"], "stop")
+            self.assertEqual(events[0]["choices"][0]["token_ids"], [7])
             self.assertIn(b'"completion_tokens":1', rest)
             self.assertEqual(rest.count(b"data: [DONE]"), 1)
         rows = [json.loads(line) for line in self.marker.read_text().splitlines()]

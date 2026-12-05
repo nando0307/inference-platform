@@ -652,31 +652,12 @@ impl App {
             owner.queue_wait_ms,
         );
         tracing::info!(request_id=%id,worker=%worker,generation,phase="settled",outcome="completed",duration_ms=owner.admitted.elapsed().as_millis() as u64,"request settled");
-        if stream_frames.is_some() && tokio::time::Instant::now() >= deadline {
-            self.metrics
-                .stream_service_timeouts
-                .fetch_add(1, Ordering::Relaxed);
-            if stream_start.is_none() {
-                let _ = tokio::time::timeout(
-                    api::RESPONSE_WRITE_BUDGET,
-                    stream_frames.as_ref().unwrap().send(bytes::Bytes::from(format!(
-                        "data: {}\n\n",
-                        json!({"error":{"code":"request_timeout","message":"The request exceeded its deadline.","request_id":id}})
-                    ))),
-                ).await;
-            }
-            return error_value(
-                StatusCode::GATEWAY_TIMEOUT,
-                "request_timeout",
-                "Request deadline expired.",
-                &id,
-            );
-        }
         if let (Some(frames), Some(terminal)) = (&stream_frames, terminal_frames) {
             let write_deadline = deadline.min(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
+            let mut timed_out = false;
             for frame in terminal {
                 if tokio::time::Instant::now() >= deadline {
-                    self.metrics.stream_service_timeouts.fetch_add(1, Ordering::Relaxed);
+                    timed_out = true;
                     break;
                 }
                 match tokio::time::timeout_at(
@@ -695,7 +676,8 @@ impl App {
                         break;
                     }
                     _ => {
-                        if !stream_slow_consumer {
+                        timed_out = tokio::time::Instant::now() >= deadline;
+                        if !timed_out && !stream_slow_consumer {
                             self.metrics
                                 .stream_slow_consumers
                                 .fetch_add(1, Ordering::Relaxed);
@@ -703,6 +685,26 @@ impl App {
                         break;
                     }
                 }
+            }
+            if timed_out {
+                self.metrics
+                    .stream_service_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                if stream_start.is_none() {
+                    let _ = tokio::time::timeout(
+                        api::RESPONSE_WRITE_BUDGET,
+                        frames.send(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"error":{"code":"request_timeout","message":"The request exceeded its deadline.","request_id":id}})
+                        ))),
+                    ).await;
+                }
+                return error_value(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "request_timeout",
+                    "Request deadline expired.",
+                    &id,
+                );
             }
             (StatusCode::OK, json!({"object":"stream.completed"}))
         } else {
