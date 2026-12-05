@@ -17,7 +17,6 @@ pub struct Args {
 pub struct WorkerEndpoint {
     pub origin: String,
     pub token: String,
-    pub model: String,
 }
 
 #[derive(Clone)]
@@ -95,7 +94,6 @@ fn validate_workers(config: &ServingConfig) -> Result<HashMap<String, WorkerEndp
             WorkerEndpoint {
                 origin: url.origin().ascii_serialization(),
                 token,
-                model: worker.model.clone(),
             },
         );
     }

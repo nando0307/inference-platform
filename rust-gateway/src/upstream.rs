@@ -5,7 +5,7 @@ use reqwest::{
     Client,
 };
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const MAX_RESPONSE: usize = 1_048_576;
 #[derive(Debug)]
@@ -166,7 +166,11 @@ impl Upstream {
             }
             choice["token_ids"] = ids.clone();
         }
-        let public = json!({"id":value["id"],"object":"chat.completion","created":value.get("created").and_then(Value::as_u64).unwrap_or(0),"model":request.model,"choices":[choice],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens}});
+        let created = value
+            .get("created")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs());
+        let public = json!({"id":value["id"],"object":"chat.completion","created":created,"model":request.model,"choices":[choice],"usage":{"prompt_tokens":prompt_tokens,"completion_tokens":completion_tokens,"total_tokens":prompt_tokens+completion_tokens}});
         Ok(Verified {
             response: public,
             body_bytes: body.len(),
