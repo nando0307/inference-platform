@@ -51,15 +51,14 @@ fn check_status(result: &Value, expected: &str) {
     }
 }
 
-fn forward(endpoint: &str, model: &str, request_id: &str) -> (u16, usize, Value) {
+fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], worker_id: &str, prompt_token_ids: &[u64]) -> (u16, usize, Value) {
     let address = endpoint
         .strip_prefix("http://127.0.0.1:")
         .unwrap_or_else(|| fail("Python returned a non-loopback endpoint"));
     let port = address
         .parse::<u16>()
         .unwrap_or_else(|_| fail("invalid endpoint port"));
-    let token =
-        std::env::var("WORKER_SMALL_0_TOKEN").unwrap_or_else(|_| fail("missing worker token"));
+    let token = std::env::var(format!("WORKER_{}_TOKEN", worker_id.replace('-', "_").to_uppercase())).unwrap_or_else(|_| fail("missing worker token"));
     let body = json!({
         "model": model,
         "messages": [{"role":"user", "content":"local acceptance"}],
@@ -73,7 +72,7 @@ fn forward(endpoint: &str, model: &str, request_id: &str) -> (u16, usize, Value)
         "repetition_penalty": 1.0,
         "ignore_eos": false,
         "min_tokens": 0,
-        "stop_token_ids": [2],
+        "stop_token_ids": eos_token_ids,
         "skip_special_tokens": true,
         "return_token_ids": true,
         "chat_template_kwargs": {"enable_thinking": false},
@@ -88,9 +87,8 @@ fn forward(endpoint: &str, model: &str, request_id: &str) -> (u16, usize, Value)
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-Request-ID: {request_id}\r\nContent-Length: {}\r\n\r\n{}",
         body.len(), body).unwrap_or_else(|e| fail(e));
     let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .unwrap_or_else(|e| fail(e));
+    stream.take(1_048_577).read_to_end(&mut response).unwrap_or_else(|e| fail(e));
+    if response.len() > 1_048_576 { fail("worker response exceeds 1 MiB"); }
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -117,17 +115,21 @@ fn forward(endpoint: &str, model: &str, request_id: &str) -> (u16, usize, Value)
     }
     let value: Value = serde_json::from_slice(bytes).unwrap_or_else(|e| fail(e));
     if status != 200
+        || !value.is_object()
+        || value.get("error").is_some()
+        || value.get("object").and_then(Value::as_str) != Some("chat.completion")
         || value.get("model").and_then(Value::as_str) != Some(model)
         || value.get("id").and_then(Value::as_str)
             != Some(format!("chatcmpl-{request_id}").as_str())
-        || value
-            .pointer("/choices/0/finish_reason")
-            .and_then(Value::as_str)
-            != Some("stop")
-        || value
-            .pointer("/usage/total_tokens")
-            .and_then(Value::as_u64)
-            .is_none()
+        || value.get("choices").and_then(Value::as_array).is_none_or(|c| c.len() != 1)
+        || value.pointer("/choices/0/index").and_then(Value::as_u64) != Some(0)
+        || value.pointer("/choices/0/message/role").and_then(Value::as_str) != Some("assistant")
+        || value.pointer("/choices/0/message/content").and_then(Value::as_str).is_none()
+        || !matches!(value.pointer("/choices/0/finish_reason").and_then(Value::as_str), Some("stop" | "length"))
+        || value.pointer("/usage/prompt_tokens").and_then(Value::as_u64) != Some(prompt_token_ids.len() as u64)
+        || value.pointer("/usage/completion_tokens").and_then(Value::as_u64).is_none_or(|n| n == 0 || n > 1)
+        || value.pointer("/usage/total_tokens").and_then(Value::as_u64) != Some(value.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0) + value.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0))
+        || value.pointer("/prompt_token_ids").and_then(Value::as_array).is_none_or(|ids| ids.iter().filter_map(Value::as_u64).collect::<Vec<_>>() != prompt_token_ids)
     {
         fail("worker response failed the local completion contract");
     }
@@ -223,11 +225,13 @@ fn main() {
         // Exit after the authorization boundary without forwarding or releasing either owner.
         std::process::exit(23);
     }
+    let eos_token_ids = prepared.get("eos_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared EOS IDs")).iter().map(|v| v.as_u64().unwrap_or_else(|| fail("invalid prepared EOS ID"))).collect::<Vec<_>>();
+    let prompt_token_ids = prepared.get("prompt_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared prompt token IDs")).iter().map(|v| v.as_u64().unwrap_or_else(|| fail("invalid prepared prompt token ID"))).collect::<Vec<_>>();
     let endpoint = prepared
         .get("endpoint")
         .and_then(Value::as_str)
         .unwrap_or_else(|| fail("missing endpoint"));
-    let (status, body_bytes, _response) = forward(endpoint, &model, request_id);
+    let (status, body_bytes, _response) = forward(endpoint, &model, request_id, &eos_token_ids, &worker_id, &prompt_token_ids);
     let completed = client.command("complete", json!({
         "worker": worker_id,
         "request": request_id,

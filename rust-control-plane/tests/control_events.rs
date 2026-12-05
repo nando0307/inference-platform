@@ -87,20 +87,14 @@ fn retirement_event_clears_uncertain_capacity_only_after_generation_proof() {
     let (state, _) = a.snapshot();
     let row = &state.0[&WorkerId("small-0".into())];
     assert_eq!(row.generation, Generation(5));
-    assert_eq!(row.state, WorkerState::Starting);
+    assert_eq!(row.state, WorkerState::Stopped);
     assert_eq!((row.active, row.queued, row.counters.failed), (0, 0, 1));
 
-    a.set_state(
-        &WorkerId("small-0".into()),
-        Generation(5),
-        WorkerState::Ready,
-    )
-    .unwrap();
-    let next = a
-        .reserve(&ModelId(initial.workers["small-0"].model.clone()))
-        .unwrap();
-    assert_eq!(next.generation(), Generation(5));
-    drop(next);
+    assert!(a.set_state(&WorkerId("small-0".into()), Generation(5), WorkerState::Ready).is_err());
+    assert_eq!(
+        a.reserve(&ModelId(initial.workers["small-0"].model.clone())).unwrap_err(),
+        Error::NotReady
+    );
     assert!(!reservation.release(Outcome::Completed));
 }
 

@@ -276,8 +276,23 @@ impl Admission {
                 return Err(Error::StaleGeneration);
             }
             let old_generation = worker.generation;
+            let next_state = match incoming.state.as_str() {
+                "ready" => WorkerState::Ready,
+                "draining" => WorkerState::Draining,
+                "starting" => WorkerState::Starting,
+                "stopped" => WorkerState::Stopped,
+                "cleanup_failed" => WorkerState::CleanupFailed,
+                "unavailable" => WorkerState::Unavailable,
+                _ => return Err(Error::Config("Lifecycle state invalid".into())),
+            };
             drop(state);
             self.advance_generation(&WorkerId(worker_id.to_owned()), old_generation)?;
+            let mut state = self.inner.lock().expect("admission state poisoned");
+            let worker = state.registry.workers.get_mut(&WorkerId(worker_id.to_owned())).ok_or(Error::NotReady)?;
+            worker.generation = Generation(generation);
+            worker.accept_new = incoming.accept_new;
+            worker.allow_accepted_dispatch = incoming.allow_accepted_dispatch;
+            worker.state = next_state;
             return Ok(());
         }
         worker.accept_new = incoming.accept_new;
