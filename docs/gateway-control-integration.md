@@ -2,7 +2,7 @@
 
 Status: implemented as a local v1 control client and acceptance harness. The
 Python gateway remains the default request path. The separate, explicit Rust
-non-streaming HTTP listener is documented in
+HTTP listener for JSON and SSE completions is documented in
 [rust-gateway-http.md](rust-gateway-http.md); it does not enable a default
 backend migration.
 

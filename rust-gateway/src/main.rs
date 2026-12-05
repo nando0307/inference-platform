@@ -4,6 +4,7 @@ mod control;
 mod metrics;
 mod requests;
 mod shutdown;
+mod sse;
 mod upstream;
 
 use axum::{
@@ -42,9 +43,6 @@ use tower::ServiceExt;
 
 const MAX_CONNECTIONS: usize = 256;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Clone)]
-pub struct ResponseWriteDeadline(pub Arc<std::sync::Mutex<Option<tokio::time::Instant>>>);
 
 struct DeadlineIo {
     stream: tokio::net::TcpStream,
@@ -95,6 +93,19 @@ impl DeadlineIo {
         }
         Poll::Ready(Ok(()))
     }
+
+    fn start_write_stall(&mut self) {
+        let mut deadline = self.deadline.lock().unwrap();
+        if deadline.is_none() {
+            *deadline = Some(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
+        }
+    }
+
+    fn write_progress(&mut self) {
+        *self.deadline.lock().unwrap() = None;
+        self.timer_deadline = None;
+        self.timer = None;
+    }
 }
 
 impl AsyncRead for DeadlineIo {
@@ -103,9 +114,6 @@ impl AsyncRead for DeadlineIo {
         cx: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        *self.deadline.lock().unwrap() = None;
-        self.timer_deadline = None;
-        self.timer = None;
         Pin::new(&mut self.stream).poll_read(cx, buffer)
     }
 }
@@ -119,21 +127,52 @@ impl AsyncWrite for DeadlineIo {
         if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_write(cx, buffer)
+        let result = Pin::new(&mut self.stream).poll_write(cx, buffer);
+        match &result {
+            Poll::Pending => {
+                self.start_write_stall();
+                if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            Poll::Ready(Ok(n)) if *n > 0 => self.write_progress(),
+            Poll::Ready(_) => self.write_progress(),
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        match &result {
+            Poll::Pending => {
+                self.start_write_stall();
+                if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            Poll::Ready(_) => self.write_progress(),
+        }
+        result
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        match &result {
+            Poll::Pending => {
+                self.start_write_stall();
+                if let Poll::Ready(Err(error)) = self.check_write_deadline(cx) {
+                    return Poll::Ready(Err(error));
+                }
+            }
+            Poll::Ready(_) => self.write_progress(),
+        }
+        result
     }
 }
 
@@ -187,9 +226,37 @@ impl App {
         request: api::ChatRequest,
         id: String,
         cancelled: Arc<AtomicBool>,
+        mut stream_start: Option<
+            tokio::sync::oneshot::Sender<Result<(), (axum::http::StatusCode, Value)>>,
+        >,
+        stream_frames: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+    ) -> (axum::http::StatusCode, Value) {
+        let result = self
+            .execute_inner(request, id, cancelled, &mut stream_start, stream_frames)
+            .await;
+        if let Some(start) = stream_start.take() {
+            let _ = start.send(Err(result.clone()));
+        }
+        result
+    }
+
+    async fn execute_inner(
+        &self,
+        request: api::ChatRequest,
+        id: String,
+        cancelled: Arc<AtomicBool>,
+        stream_start: &mut Option<
+            tokio::sync::oneshot::Sender<Result<(), (axum::http::StatusCode, Value)>>,
+        >,
+        stream_frames: Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
     ) -> (axum::http::StatusCode, Value) {
         use axum::http::StatusCode;
         if !self.control.healthy() || self.shutting_down.load(Ordering::Acquire) {
+            if stream_frames.is_some() && !self.control.healthy() {
+                self.metrics
+                    .stream_control_failures
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             return error_value(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not_ready",
@@ -233,6 +300,11 @@ impl App {
             }
             Ok(Err(f)) => {
                 if f.fatal {
+                    if stream_frames.is_some() {
+                        self.metrics
+                            .stream_control_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     self.retain_uncertain(&mut owner).await;
                 } else {
                     owner.release_unexecuted(Outcome::Failed);
@@ -240,6 +312,7 @@ impl App {
                 return control_error(f, &id, "pin failed");
             }
             _ => {
+                self.control.fence().await;
                 self.retain_uncertain(&mut owner).await;
                 return error_value(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -257,6 +330,11 @@ impl App {
             {
                 Ok(Ok(v)) => v,
                 Ok(Err(f)) => {
+                    if f.fatal && stream_frames.is_some() {
+                        self.metrics
+                            .stream_control_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     if f.code == "preparation_failed" {
                         owner.release_unexecuted(Outcome::Failed);
                     } else if !self
@@ -268,12 +346,8 @@ impl App {
                     return control_error(f, &id, "preparation failed");
                 }
                 _ => {
-                    if !self
-                        .release_before_dispatch(&mut owner, Outcome::Timeout)
-                        .await
-                    {
-                        self.retain_uncertain(&mut owner).await;
-                    }
+                    self.control.fence().await;
+                    self.retain_uncertain(&mut owner).await;
                     return error_value(
                         StatusCode::GATEWAY_TIMEOUT,
                         "request_timeout",
@@ -286,12 +360,8 @@ impl App {
             match upstream::Upstream::validate_prepared(&prepared_reply, &request, worker_config) {
                 Ok(p) => p,
                 Err(_) => {
-                    if !self
-                        .release_before_dispatch(&mut owner, Outcome::Failed)
-                        .await
-                    {
-                        self.retain_uncertain(&mut owner).await;
-                    }
+                    self.control.fence().await;
+                    self.retain_uncertain(&mut owner).await;
                     return error_value(
                         StatusCode::BAD_GATEWAY,
                         "preparation_failed",
@@ -382,10 +452,16 @@ impl App {
                 owner.phase = requests::Phase::Authorized
             }
             Ok(Err(f)) => {
+                if f.fatal && stream_frames.is_some() {
+                    self.metrics
+                        .stream_control_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.retain_uncertain(&mut owner).await;
                 return control_error(f, &id, "dispatch authorization failed");
             }
             _ => {
+                self.control.fence().await;
                 self.retain_uncertain(&mut owner).await;
                 return error_value(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -405,40 +481,138 @@ impl App {
             );
         }
         owner.phase = requests::Phase::ReadingUpstream;
-        let verified = match tokio::time::timeout_at(
-            deadline,
-            self.upstream
-                .forward(worker_config, &prepared, &request, &id),
-        )
-        .await
-        {
-            Ok(Ok(v)) => v,
-            Ok(Err(_)) => {
-                self.retain_uncertain(&mut owner).await;
-                return error_value(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_failed",
-                    "The inference worker failed to provide a valid response.",
-                    &id,
-                );
-            }
-            Err(_) => {
-                self.retain_uncertain(&mut owner).await;
-                return error_value(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "request_timeout",
-                    "Request deadline expired.",
-                    &id,
-                );
-            }
-        };
+        let mut terminal_frames: Option<Vec<String>> = None;
+        let mut stream_first_content_ms = None;
+        let mut stream_client_disconnected = false;
+        let mut stream_slow_consumer = false;
+        let (body_bytes, upstream_status, prompt_tokens, completion_tokens, response) =
+            if let Some(frames) = &stream_frames {
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.upstream.consume_stream(
+                        worker_config,
+                        &prepared,
+                        &request,
+                        &id,
+                        upstream::StreamDelivery {
+                            start: stream_start,
+                            frames,
+                            admitted: owner.admitted,
+                        },
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(v)) => {
+                        terminal_frames = Some(v.terminal_frames);
+                        stream_first_content_ms = v.first_content_ms;
+                        stream_client_disconnected = v.client_disconnected;
+                        stream_slow_consumer = v.slow_consumer;
+                        (
+                            v.body_bytes,
+                            v.status,
+                            v.prompt_tokens,
+                            v.completion_tokens,
+                            None,
+                        )
+                    }
+                    Ok(Err(_)) => {
+                        self.metrics
+                            .stream_upstream_validation_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.retain_uncertain(&mut owner).await;
+                        return error_value(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_failed",
+                            "The inference worker failed to provide a valid response.",
+                            &id,
+                        );
+                    }
+                    Err(_) => {
+                        self.metrics
+                            .stream_service_timeouts
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.retain_uncertain(&mut owner).await;
+                        if stream_start.is_none() {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                frames.send(bytes::Bytes::from(format!(
+                                    "data: {}\n\n",
+                                    json!({"error":{"code":"request_timeout","message":"The request exceeded its deadline.","request_id":id}})
+                                ))),
+                            ).await;
+                        }
+                        return error_value(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "request_timeout",
+                            "Request deadline expired.",
+                            &id,
+                        );
+                    }
+                }
+            } else {
+                match tokio::time::timeout_at(
+                    deadline,
+                    self.upstream
+                        .forward(worker_config, &prepared, &request, &id),
+                )
+                .await
+                {
+                    Ok(Ok(v)) => (
+                        v.body_bytes,
+                        v.status,
+                        v.prompt_tokens,
+                        v.completion_tokens,
+                        Some(v.response),
+                    ),
+                    Ok(Err(_)) => {
+                        self.retain_uncertain(&mut owner).await;
+                        return error_value(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_failed",
+                            "The inference worker failed to provide a valid response.",
+                            &id,
+                        );
+                    }
+                    Err(_) => {
+                        self.retain_uncertain(&mut owner).await;
+                        return error_value(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "request_timeout",
+                            "Request deadline expired.",
+                            &id,
+                        );
+                    }
+                }
+            };
         owner.phase = requests::Phase::Completing;
-        let evidence = json!({"kind":"json_eof","status":verified.status,"request":id,"model":request.model,"body_bytes":verified.body_bytes,"parser_outcome":"valid_terminal"});
+        let evidence = json!({"kind":if terminal_frames.is_some(){"sse_eof"}else{"json_eof"},"status":upstream_status,"request":id,"model":request.model,"body_bytes":body_bytes,"parser_outcome":"valid_terminal"});
         let complete = json!({"worker":worker,"request":id,"generation":generation.to_string(),"outcome":"completed","evidence":evidence});
-        match tokio::time::timeout_at(deadline, self.control.command("complete", complete)).await {
+        let completion_ack = self.control.command("complete", complete);
+        let completion_result = if stream_frames.is_some() {
+            Ok(completion_ack.await)
+        } else {
+            tokio::time::timeout_at(deadline, completion_ack).await
+        };
+        match completion_result {
             Ok(Ok(value)) if value.get("status").and_then(Value::as_str) == Some("released") => {}
             _ => {
+                self.control.fence().await;
+                if stream_frames.is_some() {
+                    self.metrics
+                        .stream_control_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.retain_uncertain(&mut owner).await;
+                if let Some(frames) = &stream_frames {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        frames.send(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"error":{"code":"control_unavailable","message":"The worker lifecycle session is unavailable.","request_id":id}})
+                        ))),
+                    ).await;
+                }
                 return error_value(
                     StatusCode::BAD_GATEWAY,
                     "upstream_failed",
@@ -447,22 +621,96 @@ impl App {
                 );
             }
         }
-        owner.verified_prompt_tokens = verified.prompt_tokens;
-        owner.verified_completion_tokens = verified.completion_tokens;
+        owner.verified_prompt_tokens = prompt_tokens;
+        owner.verified_completion_tokens = completion_tokens;
         owner.release_verified();
+        if terminal_frames.is_some() {
+            self.metrics.streams_settled.fetch_add(1, Ordering::Relaxed);
+            if let Some(ms) = stream_first_content_ms {
+                self.metrics.record_first_content(ms);
+            }
+            if stream_client_disconnected {
+                self.metrics
+                    .stream_client_disconnects
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if stream_slow_consumer {
+                self.metrics
+                    .stream_slow_consumers
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.metrics.completed.fetch_add(1, Ordering::Relaxed);
         self.metrics
             .prompt_tokens
-            .fetch_add(verified.prompt_tokens, Ordering::Relaxed);
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
         self.metrics
             .completion_tokens
-            .fetch_add(verified.completion_tokens, Ordering::Relaxed);
+            .fetch_add(completion_tokens, Ordering::Relaxed);
         self.metrics.record_latency(
             owner.admitted.elapsed().as_millis() as u64,
             owner.queue_wait_ms,
         );
         tracing::info!(request_id=%id,worker=%worker,generation,phase="settled",outcome="completed",duration_ms=owner.admitted.elapsed().as_millis() as u64,"request settled");
-        (StatusCode::OK, verified.response)
+        if let (Some(frames), Some(terminal)) = (&stream_frames, terminal_frames) {
+            let write_deadline =
+                deadline.min(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
+            let mut timed_out = false;
+            for frame in terminal {
+                if tokio::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                match tokio::time::timeout_at(
+                    write_deadline,
+                    frames.send(bytes::Bytes::from(frame)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        if !stream_client_disconnected {
+                            self.metrics
+                                .stream_client_disconnects
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                    _ => {
+                        timed_out = tokio::time::Instant::now() >= deadline;
+                        if !timed_out && !stream_slow_consumer {
+                            self.metrics
+                                .stream_slow_consumers
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                }
+            }
+            if timed_out {
+                self.metrics
+                    .stream_service_timeouts
+                    .fetch_add(1, Ordering::Relaxed);
+                if stream_start.is_none() {
+                    let _ = tokio::time::timeout(
+                        api::RESPONSE_WRITE_BUDGET,
+                        frames.send(bytes::Bytes::from(format!(
+                            "data: {}\n\n",
+                            json!({"error":{"code":"request_timeout","message":"The request exceeded its deadline.","request_id":id}})
+                        ))),
+                    ).await;
+                }
+                return error_value(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "request_timeout",
+                    "Request deadline expired.",
+                    &id,
+                );
+            }
+            (StatusCode::OK, json!({"object":"stream.completed"}))
+        } else {
+            (StatusCode::OK, response.unwrap_or(Value::Null))
+        }
     }
 }
 fn identity_args(worker: &str, id: &str, generation: u64) -> Value {
@@ -568,7 +816,7 @@ async fn serve(
     loop {
         tokio::select! {
             signal=shutdown_signal()=>{signal?;break;},
-            accepted=listener.accept()=>{let (stream,_)=accepted?;let Ok(permit)=permits.clone().try_acquire_owned() else {continue};let service_router=router.clone();connections.spawn(async move{let _permit=permit;let write_deadline=Arc::new(std::sync::Mutex::new(None));let deadline_extension=ResponseWriteDeadline(write_deadline.clone());let svc=service_fn(move|mut request|{let r=service_router.clone();request.extensions_mut().insert(deadline_extension.clone());async move{r.oneshot(request).await}});let mut builder=http1::Builder::new();builder.timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);let _=builder.serve_connection(TokioIo::new(DeadlineIo::new(stream,write_deadline)),svc).await;});},
+            accepted=listener.accept()=>{let (stream,_)=accepted?;let Ok(permit)=permits.clone().try_acquire_owned() else {continue};let service_router=router.clone();connections.spawn(async move{let _permit=permit;let write_deadline=Arc::new(std::sync::Mutex::new(None));let svc=service_fn(move|request|{let r=service_router.clone();async move{r.oneshot(request).await}});let mut builder=http1::Builder::new();builder.timer(TokioTimer::new()).header_read_timeout(HEADER_READ_TIMEOUT);let _=builder.serve_connection(TokioIo::new(DeadlineIo::new(stream,write_deadline)),svc).await;});},
             Some(_)=connections.join_next(),if !connections.is_empty()=>{}
         }
     }

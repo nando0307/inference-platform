@@ -14,8 +14,17 @@ pub struct Metrics {
     pub errors: AtomicU64,
     pub prompt_tokens: AtomicU64,
     pub completion_tokens: AtomicU64,
+    pub streams_started: AtomicU64,
+    pub streams_settled: AtomicU64,
+    pub stream_bodies_terminal_produced: AtomicU64,
+    pub stream_client_disconnects: AtomicU64,
+    pub stream_slow_consumers: AtomicU64,
+    pub stream_upstream_validation_failures: AtomicU64,
+    pub stream_service_timeouts: AtomicU64,
+    pub stream_control_failures: AtomicU64,
     samples: Mutex<VecDeque<u64>>,
     queue_samples: Mutex<VecDeque<u64>>,
+    first_content_samples: Mutex<VecDeque<u64>>,
     http_statuses: Mutex<HashMap<String, u64>>,
 }
 impl Metrics {
@@ -26,8 +35,17 @@ impl Metrics {
             errors: AtomicU64::new(0),
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
+            streams_started: AtomicU64::new(0),
+            streams_settled: AtomicU64::new(0),
+            stream_bodies_terminal_produced: AtomicU64::new(0),
+            stream_client_disconnects: AtomicU64::new(0),
+            stream_slow_consumers: AtomicU64::new(0),
+            stream_upstream_validation_failures: AtomicU64::new(0),
+            stream_service_timeouts: AtomicU64::new(0),
+            stream_control_failures: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::with_capacity(256)),
             queue_samples: Mutex::new(VecDeque::with_capacity(256)),
+            first_content_samples: Mutex::new(VecDeque::with_capacity(256)),
             http_statuses: Mutex::new(HashMap::new()),
         }
     }
@@ -51,6 +69,13 @@ impl Metrics {
             .unwrap()
             .entry(status.to_string())
             .or_default() += 1;
+    }
+    pub fn record_first_content(&self, ms: u64) {
+        let mut values = self.first_content_samples.lock().unwrap();
+        if values.len() == 256 {
+            values.pop_front();
+        }
+        values.push_back(ms);
     }
     pub async fn snapshot(&self, app: &crate::App) -> Value {
         let (registry, routing) = app.admission.snapshot();
@@ -105,8 +130,15 @@ impl Metrics {
             .collect::<Vec<_>>();
         let latencies: Vec<u64> = self.samples.lock().unwrap().iter().copied().collect();
         let queue_waits: Vec<u64> = self.queue_samples.lock().unwrap().iter().copied().collect();
+        let first_content: Vec<u64> = self
+            .first_content_samples
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
         let http_statuses = self.http_statuses.lock().unwrap().clone();
         let uncertain = app.uncertain.lock().await.len();
-        json!({"gateway_backend":"rust","uptime_seconds":self.started.elapsed().as_secs(),"control_session":if app.control.healthy(){"connected"}else{"fenced"},"placement":app.config.raw.placement,"routing_policy":app.config.raw.policy,"models":models,"active_worker_ids":active_worker_ids,"workers":workers,"routing_outcomes":{"reserved":routing.reserved,"server_busy":routing.server_busy,"not_ready":routing.not_ready},"http":{"completed":self.completed.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed),"status_counts":http_statuses},"verified_tokens":{"prompt":self.prompt_tokens.load(Ordering::Relaxed),"completion":self.completion_tokens.load(Ordering::Relaxed)},"uncertain_requests":uncertain,"latency_ms_samples":latencies,"queue_wait_ms_samples":queue_waits,"telemetry":{"gpu_utilization":"unavailable"}})
+        json!({"gateway_backend":"rust","uptime_seconds":self.started.elapsed().as_secs(),"control_session":if app.control.healthy(){"connected"}else{"fenced"},"placement":app.config.raw.placement,"routing_policy":app.config.raw.policy,"models":models,"active_worker_ids":active_worker_ids,"workers":workers,"routing_outcomes":{"reserved":routing.reserved,"server_busy":routing.server_busy,"not_ready":routing.not_ready},"http":{"completed":self.completed.load(Ordering::Relaxed),"errors":self.errors.load(Ordering::Relaxed),"status_counts":http_statuses},"streaming":{"started":self.streams_started.load(Ordering::Relaxed),"settled":self.streams_settled.load(Ordering::Relaxed),"bodies_with_terminal_sequence_produced":self.stream_bodies_terminal_produced.load(Ordering::Relaxed),"client_disconnects":self.stream_client_disconnects.load(Ordering::Relaxed),"slow_consumers":self.stream_slow_consumers.load(Ordering::Relaxed),"upstream_validation_failures":self.stream_upstream_validation_failures.load(Ordering::Relaxed),"service_timeouts":self.stream_service_timeouts.load(Ordering::Relaxed),"control_failures":self.stream_control_failures.load(Ordering::Relaxed),"first_content_ms_samples":first_content},"verified_tokens":{"prompt":self.prompt_tokens.load(Ordering::Relaxed),"completion":self.completion_tokens.load(Ordering::Relaxed)},"uncertain_requests":uncertain,"latency_ms_samples":latencies,"queue_wait_ms_samples":queue_waits,"telemetry":{"gpu_utilization":"unavailable"}})
     }
 }

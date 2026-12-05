@@ -6,6 +6,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use bytes::Bytes;
+use futures_util::stream;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,10 +15,11 @@ use std::sync::{
 };
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 pub const MAX_BODY: usize = 65_536;
 pub const MAX_HANDLERS: usize = 256;
+pub const MAX_PUBLIC_FRAMES: usize = 8;
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RESPONSE_WRITE_BUDGET: Duration = Duration::from_secs(5);
 
@@ -178,14 +181,7 @@ pub async fn record_status(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let write_deadline = request
-        .extensions()
-        .get::<crate::ResponseWriteDeadline>()
-        .map(|state| state.0.clone());
     let response = next.run(request).await;
-    if let Some(write_deadline) = write_deadline {
-        *write_deadline.lock().unwrap() = Some(tokio::time::Instant::now() + RESPONSE_WRITE_BUDGET);
-    }
     let status = response.status();
     app.metrics.record_http_status(status.as_u16());
     if !status.is_success() {
@@ -229,7 +225,6 @@ pub async fn metrics(State(app): State<crate::App>, headers: HeaderMap) -> Respo
 
 pub async fn completion(State(app): State<crate::App>, request: Request<Body>) -> Response {
     let cancellation = Arc::new(AtomicBool::new(false));
-    let _guard = ClientCancellation(cancellation.clone());
     let id = crate::requests::request_id();
     if !authorized(request.headers(), app.config.api_token.as_deref()) {
         return app_error(
@@ -311,20 +306,96 @@ pub async fn completion(State(app): State<crate::App>, request: Request<Body>) -
         );
     }
     if stream {
-        return app_error(
-            StatusCode::NOT_IMPLEMENTED,
-            "streaming_not_supported",
-            "Streaming is not supported by this gateway.",
-            &id,
+        let permit = Arc::new(permit);
+        let client_guard = ClientCancellation(cancellation.clone());
+        let (start_tx, start_rx) = oneshot::channel();
+        let (frames_tx, frames_rx) = mpsc::channel(MAX_PUBLIC_FRAMES);
+        let task_app = app.clone();
+        let task_id = id.clone();
+        let task_cancel = cancellation.clone();
+        let task_permit = permit.clone();
+        tokio::spawn(async move {
+            let _permit = task_permit;
+            let result = task_app
+                .execute(chat, task_id, task_cancel, Some(start_tx), Some(frames_tx))
+                .await;
+            if result.0 != StatusCode::OK {
+                task_app.metrics.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        match start_rx.await {
+            Ok(Ok(())) => {
+                app.metrics.streams_started.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Err((status, value))) => {
+                return (status, [("x-request-id", id)], Json(value)).into_response()
+            }
+            Err(_) => {
+                return app_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "not_ready",
+                    "Inference is unavailable.",
+                    &id,
+                )
+            }
+        }
+        let stream_metrics = app.metrics.clone();
+        let body_stream = stream::unfold(
+            (
+                frames_rx,
+                Some(StreamingBodyOwnership {
+                    _client_guard: client_guard,
+                    _permit: permit,
+                }),
+                stream_metrics,
+            ),
+            |(mut rx, guard, metrics)| async move {
+                match rx.recv().await {
+                    Some(frame) => {
+                        if frame
+                            .windows(b"data: [DONE]\n\n".len())
+                            .any(|window| window == b"data: [DONE]\n\n")
+                        {
+                            metrics
+                                .stream_bodies_terminal_produced
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        Some((
+                            Ok::<Bytes, std::convert::Infallible>(frame),
+                            (rx, guard, metrics),
+                        ))
+                    }
+                    None => {
+                        drop(guard);
+                        None
+                    }
+                }
+            },
         );
+        let mut response = Response::new(Body::from_stream(body_stream));
+        *response.status_mut() = StatusCode::OK;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            "text/event-stream; charset=utf-8".parse().unwrap(),
+        );
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
+        response
+            .headers_mut()
+            .insert("x-request-id", id.parse().unwrap());
+        return response;
     }
+    let _guard = ClientCancellation(cancellation.clone());
     let (tx, rx) = oneshot::channel();
     let task_app = app.clone();
     let task_id = id.clone();
     let task_cancellation = cancellation;
     tokio::spawn(async move {
         let _permit = permit;
-        let response = task_app.execute(chat, task_id, task_cancellation).await;
+        let response = task_app
+            .execute(chat, task_id, task_cancellation, None, None)
+            .await;
         let _ = tx.send(response);
     });
     match rx.await {
@@ -343,6 +414,11 @@ impl Drop for ClientCancellation {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+struct StreamingBodyOwnership {
+    _client_guard: ClientCancellation,
+    _permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[cfg(test)]
