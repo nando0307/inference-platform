@@ -1,7 +1,6 @@
 //! Local subprocess acceptance client for the Python lifecycle control service.
-use num_bigint::BigUint;
 use rust_control_plane::admission::{Admission, Outcome};
-use rust_control_plane::control_protocol::{Client, Snapshot};
+use rust_control_plane::control_protocol::{Client, StrictJson};
 use rust_control_plane::config::ServingConfig;
 use rust_control_plane::identity::{ModelId, WorkerId, WorkerIdentity};
 use rust_control_plane::routing::Policy;
@@ -11,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn fail(message: impl std::fmt::Display) -> ! {
     eprintln!("control acceptance failed: {message}");
@@ -30,18 +29,10 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn build_admission(snapshot: &Snapshot) -> Admission {
-    let identities = snapshot.workers.values().map(|worker| WorkerIdentity {
-        id: WorkerId(worker.id.clone()),
-        model: ModelId(worker.model.clone()),
-        host: "local".into(),
-        gpu_uuid: "GPU-00000000-0000-0000-0000-000000000001".into(),
-        cuda_device: 0,
-        max_sequences: 2,
-        queue_capacity: 2,
-        weight: BigUint::from(1u8),
-    });
-    Admission::new_unsynchronized(identities, Policy::LeastInflight).unwrap_or_else(|e| fail(e))
+fn build_admission(config: &ServingConfig) -> Admission {
+    let identities = config.workers.iter().map(|worker| WorkerIdentity::from_config(worker, config.queue_capacity_per_worker));
+    let policy = Policy::try_from(config.policy.as_str()).unwrap_or_else(|e| fail(e));
+    Admission::new_unsynchronized(identities, policy).unwrap_or_else(|e| fail(e))
 }
 
 fn check_status(result: &Value, expected: &str) {
@@ -52,7 +43,7 @@ fn check_status(result: &Value, expected: &str) {
     }
 }
 
-fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], token: &str, prompt_token_ids: &[u64]) -> (u16, usize) {
+fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], token: &str, prompt_token_ids: &[u64], deadline: Instant, heartbeat_failed: &std::sync::atomic::AtomicBool) -> (u16, usize) {
     let address = endpoint
         .strip_prefix("http://127.0.0.1:")
         .unwrap_or_else(|| fail("Python returned a non-loopback endpoint"));
@@ -81,16 +72,29 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         "stream": false
     })
     .to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap_or_else(|e| fail(e));
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap_or_else(|e| fail(e));
+    let remaining = deadline.checked_duration_since(Instant::now()).unwrap_or_else(|| fail("request deadline exceeded"));
+    let mut stream = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), remaining).unwrap_or_else(|e| fail(e));
+    stream.set_write_timeout(Some(remaining)).unwrap_or_else(|e| fail(e));
+    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap_or_else(|e| fail(e));
     write!(stream,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-Request-ID: {request_id}\r\nContent-Length: {}\r\n\r\n{}",
         body.len(), body).unwrap_or_else(|e| fail(e));
     let mut response = Vec::new();
-    stream.take(1_048_577).read_to_end(&mut response).unwrap_or_else(|e| fail(e));
-    if response.len() > 1_048_576 { fail("worker response exceeds 1 MiB"); }
+    let mut chunk = [0u8; 8192];
+    loop {
+        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
+            fail("control heartbeat or request deadline exceeded");
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if response.len() + n > 1_048_576 { fail("worker response exceeds 1 MiB"); }
+                response.extend_from_slice(&chunk[..n]);
+            }
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => (),
+            Err(error) => fail(error),
+        }
+    }
     let split = response
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -114,6 +118,7 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
     if content_length != bytes.len() {
         fail("worker HTTP body was truncated or ambiguous");
     }
+    let _: StrictJson = serde_json::from_slice(bytes).unwrap_or_else(|e| fail(e));
     let value: Value = serde_json::from_slice(bytes).unwrap_or_else(|e| fail(e));
     if status != 200
         || !value.is_object()
@@ -126,6 +131,7 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         || value.pointer("/choices/0/index").and_then(Value::as_u64) != Some(0)
         || value.pointer("/choices/0/message/role").and_then(Value::as_str) != Some("assistant")
         || value.pointer("/choices/0/message/content").and_then(Value::as_str).is_none()
+        || ["reasoning_content", "reasoning", "tool_calls"].iter().any(|field| value.pointer(&format!("/choices/0/message/{field}")).is_some_and(|value| !value.is_null() && value != "" && value != &json!([])))
         || !matches!(value.pointer("/choices/0/finish_reason").and_then(Value::as_str), Some("stop" | "length"))
         || value.pointer("/usage/prompt_tokens").and_then(Value::as_u64) != Some(prompt_token_ids.len() as u64)
         || value.pointer("/usage/completion_tokens").and_then(Value::as_u64).is_none_or(|n| n == 0 || n > 1)
@@ -155,7 +161,7 @@ fn main() {
         println!("connected to an available lifecycle owner");
         return;
     }
-    let admission = build_admission(&snapshot);
+    let admission = build_admission(&config);
     client.synchronize(&snapshot).unwrap_or_else(|e| fail(e));
     admission.synchronize(&snapshot).unwrap_or_else(|e| fail(e));
     let mut last_sequence = snapshot.sequence.parse::<u64>().unwrap_or_else(|e| fail(e));
@@ -179,9 +185,13 @@ fn main() {
         fail("worker model mismatch");
     }
     let configured_worker = config.workers.iter().find(|w| w.id == worker_id && w.model == model).unwrap_or_else(|| fail("worker missing from config"));
+    let request_deadline = Instant::now() + Duration::from_secs(120);
     let reservation = admission
         .reserve(&ModelId(model.clone()))
         .unwrap_or_else(|e| fail(e));
+    if reservation.worker().0 != worker_id {
+        fail("admission selected a different worker");
+    }
     let generation = reservation.generation().0.to_string();
     let identity = json!({"worker": worker_id, "request": request_id, "generation": generation});
     check_status(
@@ -238,7 +248,28 @@ fn main() {
         // Exit after the authorization boundary without forwarding or releasing either owner.
         std::process::exit(23);
     }
-    let (status, body_bytes) = forward(endpoint, &model, request_id, &eos_token_ids, &token, &prompt_token_ids);
+    reservation.dispatchable().unwrap_or_else(|e| fail(e));
+    let heartbeat_failed = std::sync::atomic::AtomicBool::new(false);
+    let (status, body_bytes) = std::thread::scope(|scope| {
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let heartbeat_flag = &heartbeat_failed;
+        let client_ref = &mut client;
+        let heartbeat = scope.spawn(move || {
+            while stop_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                if client_ref.ping().is_err() {
+                    heartbeat_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+            }
+        });
+        let result = forward(endpoint, &model, request_id, &eos_token_ids, &token, &prompt_token_ids, request_deadline, &heartbeat_failed);
+        stop_tx.send(()).unwrap_or_else(|e| fail(e));
+        heartbeat.join().unwrap_or_else(|_| fail("control heartbeat failed"));
+        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) { fail("control heartbeat failed"); }
+        result
+    });
+    admission.apply_control_events(client.take_events(), &mut last_sequence).unwrap_or_else(|e| fail(e));
+    if Instant::now() >= request_deadline { fail("request deadline exceeded"); }
     let completed = client.command("complete", json!({
         "worker": worker_id,
         "request": request_id,

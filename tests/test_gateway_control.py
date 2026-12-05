@@ -60,6 +60,20 @@ class _Lifecycle:
 
 
 class ControlSocketTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refused_start_does_not_remove_existing_path(self):
+        manager = type("Manager", (), {"lifecycle": _Lifecycle(), "workers": {}})()
+        with tempfile.TemporaryDirectory() as root:
+            os.chmod(root, 0o700)
+            path = os.path.join(root, "control.sock")
+            with open(path, "w", encoding="utf-8") as existing:
+                existing.write("owned elsewhere")
+            service = ControlServer(manager, path, b"config")
+            with self.assertRaises(ProtocolError):
+                await service.start()
+            await service.close()
+            with open(path, encoding="utf-8") as existing:
+                self.assertEqual(existing.read(), "owned elsewhere")
+
     async def test_handshake_ping_close_over_real_unix_socket(self):
         lifecycle = _Lifecycle()
         manager = type("Manager", (), {"lifecycle": lifecycle, "workers": {}})()

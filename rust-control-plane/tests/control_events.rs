@@ -99,6 +99,21 @@ fn retirement_event_clears_uncertain_capacity_only_after_generation_proof() {
 }
 
 #[test]
+fn revocation_after_authorization_prevents_dispatch() {
+    let a = admission();
+    let initial = snapshot("0", "ready", true, true);
+    a.synchronize(&initial).unwrap();
+    let mut reservation = a.reserve(&ModelId(initial.workers["small-0"].model.clone())).unwrap();
+    reservation.mark_possible_dispatch().unwrap();
+    let mut revoked = initial.workers["small-0"].clone();
+    revoked.allow_accepted_dispatch = false;
+    revoked.accept_new = false;
+    a.apply_worker_event(1, 0, "small-0", &revoked).unwrap();
+    assert_eq!(reservation.dispatchable(), Err(Error::NotReady));
+    assert!(!reservation.release(Outcome::Completed));
+}
+
+#[test]
 fn event_sequence_gap_fences_new_admission() {
     let a = admission();
     let initial = snapshot("0", "ready", true, true);

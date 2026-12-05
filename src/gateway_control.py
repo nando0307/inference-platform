@@ -113,6 +113,7 @@ class ControlServer:
         self.socket_path = os.path.abspath(socket_path)
         self.config_sha256 = hashlib.sha256(config_bytes).hexdigest()
         self.server = None
+        self._socket_identity = None
         self.writers = set()
 
     async def start(self):
@@ -123,6 +124,8 @@ class ControlServer:
         if os.path.lexists(self.socket_path):
             raise ProtocolError("Refusing to replace an existing control socket path.")
         self.server = await asyncio.start_unix_server(self._session, path=self.socket_path)
+        created = os.lstat(self.socket_path)
+        self._socket_identity = (created.st_dev, created.st_ino)
         os.chmod(self.socket_path, 0o600, follow_symlinks=False)
 
     async def close(self):
@@ -136,10 +139,14 @@ class ControlServer:
         if writers:
             await asyncio.gather(*(writer.wait_closed() for writer in writers),
                                  return_exceptions=True)
-        try:
-            os.unlink(self.socket_path)
-        except FileNotFoundError:
-            pass
+        if self._socket_identity is not None:
+            try:
+                current = os.lstat(self.socket_path)
+                if (current.st_dev, current.st_ino) == self._socket_identity and stat.S_ISSOCK(current.st_mode):
+                    os.unlink(self.socket_path)
+            except FileNotFoundError:
+                pass
+            self._socket_identity = None
 
     def _snapshot(self, session, lease):
         workers = {}
@@ -227,40 +234,57 @@ class ControlServer:
                 queue.task_done()
 
     async def _commands(self, reader, writer, queue, session, lease, write_lock):
-        expected_op = 1
-        while True:
-            msg = await read_message(reader)
-            if (set(msg) != {"type", "session", "epoch", "fence", "op", "name", "args"}
-                    or msg.get("type") != "command" or msg.get("session") != session["id"]
-                    or msg.get("epoch") != lease.epoch or msg.get("fence") != str(lease.fence)
-                    or msg.get("op") != str(expected_op)):
-                raise ProtocolError("Control command sequence or owner fence is invalid.")
-            expected_op += 1
-            name = msg.get("name")
-            args = msg.get("args")
-            if not isinstance(args, dict):
-                raise ProtocolError("Command arguments must be an object.")
-            if not session["synchronized"] and name != "synchronized":
-                raise ProtocolError("Initial snapshot must be acknowledged before commands.")
-            if session["synchronized"] and name == "synchronized":
-                raise ProtocolError("Snapshot synchronization cannot be repeated.")
+        async def reply(msg, name, args):
             try:
                 result = await self._dispatch(name, args, lease, session)
                 if name == "synchronized":
                     session["synchronized"] = True
-                reply = {"type": "reply", "op": msg["op"], "name": name, "result": result}
+                response = {"type": "reply", "op": msg["op"], "name": name, "result": result}
             except ControlCommandError as error:
-                reply = {"type": "reply", "op": msg["op"], "name": name,
-                         "error": {"code": error.code, "message": str(error)[:1024]}}
+                response = {"type": "reply", "op": msg["op"], "name": name,
+                            "error": {"code": error.code, "message": str(error)[:1024]}}
             except (ValueError, RuntimeError, TypeError, KeyError, AttributeError):
-                reply = {"type": "reply", "op": msg["op"], "name": name,
-                         "error": {"code": "invalid_request", "message": "Control operation was rejected."}}
+                response = {"type": "reply", "op": msg["op"], "name": name,
+                            "error": {"code": "invalid_request", "message": "Control operation was rejected."}}
             await queue.join()
             async with write_lock:
-                await write_message(writer, {**reply, "session": session["id"],
+                await write_message(writer, {**response, "session": session["id"],
                                              "epoch": lease.epoch, "fence": str(lease.fence)})
-            if name == "close":
-                return
+
+        expected_op = 1
+        pending = None
+        try:
+            while True:
+                msg = await read_message(reader)
+                if (set(msg) != {"type", "session", "epoch", "fence", "op", "name", "args"}
+                        or msg.get("type") != "command" or msg.get("session") != session["id"]
+                        or msg.get("epoch") != lease.epoch or msg.get("fence") != str(lease.fence)
+                        or msg.get("op") != str(expected_op)):
+                    raise ProtocolError("Control command sequence or owner fence is invalid.")
+                expected_op += 1
+                name = msg.get("name")
+                args = msg.get("args")
+                if not isinstance(args, dict):
+                    raise ProtocolError("Command arguments must be an object.")
+                if not session["synchronized"] and name != "synchronized":
+                    raise ProtocolError("Initial snapshot must be acknowledged before commands.")
+                if session["synchronized"] and name == "synchronized":
+                    raise ProtocolError("Snapshot synchronization cannot be repeated.")
+                if pending is not None and pending.done():
+                    await pending
+                    pending = None
+                if pending is not None and (name != "ping" or args):
+                    raise ProtocolError("Only a heartbeat may overtake an active command.")
+                if name in {"prepare", "retire"}:
+                    pending = asyncio.create_task(reply(msg, name, args))
+                else:
+                    await reply(msg, name, args)
+                if name == "close":
+                    return
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
     async def _dispatch(self, name, args, lease, session):
         # The synchronization command is accepted before all request operations.

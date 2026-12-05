@@ -2,6 +2,7 @@
 import json
 import sys
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -44,15 +45,25 @@ class Handler(BaseHTTPRequestHandler):
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             "prompt_token_ids": [11],
         }
-        if os.environ.get("GATEWAY_CONTROL_WORKER_INVALID") == "missing_choice":
+        invalid = os.environ.get("GATEWAY_CONTROL_WORKER_INVALID")
+        if invalid == "missing_choice":
             result["choices"] = [{"finish_reason": "stop"}]
-        result = json.dumps(result).encode()
+        elif invalid == "reasoning":
+            result["choices"][0]["message"]["reasoning_content"] = "hidden"
+        elif invalid == "inconsistent_usage":
+            result["usage"]["completion_tokens"] = 0
+        result = json.dumps(result)
+        if invalid == "duplicate":
+            result = result.replace('"object": "chat.completion"', '"object": "chat.completion", "object": "chat.completion"')
+        result = result.encode()
         self.server.received = getattr(self.server, "received", 0) + 1
         marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
         if marker:
             with open(marker, "a", encoding="utf-8") as evidence:
                 evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
                                            "request": request}) + "\n")
+        if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
+            time.sleep(6)
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(result)))

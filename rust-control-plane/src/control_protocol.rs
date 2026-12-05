@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_FRAME: usize = 1_048_576;
 
@@ -103,7 +103,7 @@ impl Client {
                 config_sha256: config_sha256.clone(),
             },
         )?;
-        let body = read_frame(&mut stream)?;
+        let body = read_control_frame(&mut stream, None)?;
         let welcome: Welcome = serde_json::from_slice(&body).map_err(io::Error::other)?;
         if welcome.kind != "welcome"
             || welcome.version != 1
@@ -179,8 +179,40 @@ impl Client {
                 args,
             },
         )?;
-        let reply: Reply = loop {
-            let body = read_frame(&mut self.stream)?;
+        let deadline = Instant::now() + match name {
+            "prepare" => Duration::from_secs(30),
+            "retire" => Duration::from_secs(60),
+            _ => Duration::from_secs(5),
+        };
+        let long_command = matches!(name, "prepare" | "retire");
+        let mut heartbeats = std::collections::HashMap::new();
+        let mut result = None;
+        loop {
+            if Instant::now() >= deadline || heartbeats.values().any(|sent: &Instant| sent.elapsed() >= Duration::from_secs(5)) {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "control command or heartbeat deadline exceeded"));
+            }
+            if result.is_some() && heartbeats.is_empty() {
+                break;
+            }
+            self.stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut first = [0u8; 1];
+            match self.stream.read_exact(&mut first) {
+                Ok(()) => (),
+                Err(error) if result.is_some() && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
+                Err(error) if long_command && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                    let heartbeat_op = self.next_op.to_string();
+                    self.next_op = self.next_op.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "control op exhausted"))?;
+                    write_frame(&mut self.stream, &Command {
+                        kind: "command".into(), session: self.session.clone(), epoch: self.epoch.clone(),
+                        fence: self.fence.clone(), op: heartbeat_op.clone(), name: "ping".into(),
+                        args: serde_json::json!({}),
+                    })?;
+                    heartbeats.insert(heartbeat_op, Instant::now());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+            let body = read_control_frame(&mut self.stream, Some(first[0]))?;
             let value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(io::Error::other)?;
             if value.get("type").and_then(|v| v.as_str()) == Some("event") {
@@ -207,8 +239,21 @@ impl Client {
                 self.pending_events.push(event);
                 continue;
             }
-            break serde_json::from_value(value).map_err(io::Error::other)?;
-        };
+            let reply: Reply = serde_json::from_value(value).map_err(io::Error::other)?;
+            if reply.name == "ping" && heartbeats.remove(&reply.op).is_some() {
+                if reply.kind != "reply" || reply.session != self.session || reply.epoch != self.epoch
+                    || reply.fence != self.fence || reply.error.is_some()
+                    || reply.result.as_ref().and_then(|r| r.get("status")).and_then(|s| s.as_str()) != Some("pong") {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "control heartbeat reply invalid"));
+                }
+                continue;
+            }
+            if result.is_some() || reply.op != op || reply.name != name {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected control reply"));
+            }
+            result = Some(reply);
+        }
+        let reply = result.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control reply"))?;
         if reply.kind != "reply"
             || reply.op != op
             || reply.session != self.session
@@ -390,6 +435,35 @@ pub fn write_frame(mut writer: impl Write, value: &impl Serialize) -> io::Result
     writer.flush()
 }
 
+fn read_control_frame(stream: &mut UnixStream, first: Option<u8>) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut header = [0u8; 4];
+    let offset = if let Some(byte) = first { header[0] = byte; 1 } else { 0 };
+    read_control_exact(stream, &mut header[offset..], deadline)?;
+    let size = u32::from_be_bytes(header) as usize;
+    if size == 0 || size > MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "control frame size invalid"));
+    }
+    let mut body = vec![0; size];
+    read_control_exact(stream, &mut body, deadline)?;
+    serde_json::from_slice::<StrictJson>(&body).map_err(io::Error::other)?;
+    Ok(body)
+}
+
+fn read_control_exact(stream: &mut UnixStream, mut data: &mut [u8], deadline: Instant) -> io::Result<()> {
+    while !data.is_empty() {
+        let remaining = deadline.checked_duration_since(Instant::now())
+            .filter(|time| !time.is_zero())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "partial control frame deadline exceeded"))?;
+        stream.set_read_timeout(Some(remaining))?;
+        match stream.read(data)? {
+            0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial control frame")),
+            n => data = &mut data[n..],
+        }
+    }
+    Ok(())
+}
+
 pub fn read_frame(mut reader: impl Read) -> io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header)?;
@@ -408,7 +482,7 @@ pub fn read_frame(mut reader: impl Read) -> io::Result<Vec<u8>> {
 
 /// Serde's ordinary Value parser keeps the last duplicate key; v1 rejects duplicates at all depths.
 #[derive(Debug)]
-enum StrictJson {
+pub enum StrictJson {
     Null,
     Scalar,
     Sequence,

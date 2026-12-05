@@ -18,6 +18,7 @@ WORKER = ROOT / "tests/gateway_control_worker.py"
 class ProcessEngine:
     def __init__(self, definition):
         self.definition = definition
+        self.base_url = definition.endpoint
         self.model = None
         self.process = None
         self.on_spawn = None
@@ -30,7 +31,8 @@ class ProcessEngine:
         port = self.definition.endpoint.rsplit(":", 1)[1]
         self.process = subprocess.Popen(
             [sys.executable, str(WORKER), port, model, self.definition.service_token_env],
-            env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True)
         if self.on_spawn is not None:
             self.on_spawn(self.process)
         deadline = asyncio.get_running_loop().time() + 5
@@ -47,6 +49,8 @@ class ProcessEngine:
         raise RuntimeError("HTTP worker failed to start")
 
     async def prepare(self, model, messages, max_tokens):
+        if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
+            await asyncio.sleep(6)
         if model != self.definition.model or not messages or not 1 <= max_tokens <= 512:
             raise ValueError("invalid test preparation")
         return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [7],
@@ -60,7 +64,19 @@ class ProcessEngine:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 await asyncio.to_thread(self.process.wait)
+        if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
+            await asyncio.sleep(6)
         self.model = None
+
+
+class AcceptanceControlServer(ControlServer):
+    async def _dispatch(self, name, args, lease, session):
+        result = await super()._dispatch(name, args, lease, session)
+        if name == "authorize_dispatch" and os.environ.get("GATEWAY_CONTROL_REVOKE_AFTER_AUTHORIZE"):
+            worker = args["worker"]
+            self.manager.lifecycle.quarantined.add(worker)
+            self.manager.lifecycle.publish_control_state(worker)
+        return result
 
 
 async def main(config_path, socket_path):
@@ -70,10 +86,12 @@ async def main(config_path, socket_path):
     if not await manager.start():
         errors = {key: worker.startup_error for key, worker in manager.workers.items()}
         raise RuntimeError(f"test worker pool failed to start: {errors}")
-    service = ControlServer(manager, socket_path, config_bytes)
+    service = AcceptanceControlServer(manager, socket_path, config_bytes)
     await service.start()
     Path(socket_path + ".ready").touch()
-    print(json.dumps({"ready": True, "workers": list(manager.workers)}), flush=True)
+    print(json.dumps({"ready": True, "workers": list(manager.workers),
+                      "worker_groups": {key: worker.engine.process.pid
+                                        for key, worker in manager.workers.items()}}), flush=True)
     try:
         while True:
             command = await asyncio.to_thread(sys.stdin.readline)
