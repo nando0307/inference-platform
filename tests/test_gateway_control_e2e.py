@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -62,7 +63,7 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
             "GATEWAY_CONTROL_REVOKE_AFTER_AUTHORIZE": "1" if self._testMethodName == "test_revoked_dispatch_never_forwards" else "",
         })
         self.service = subprocess.Popen(
-            [os.environ.get("PYTHON", "python3"), str(ROOT / "tests/gateway_control_service_fixture.py"),
+            [sys.executable, str(ROOT / "tests/gateway_control_service_fixture.py"),
              str(self.config_path), str(self.socket_path)], cwd=ROOT, env=self.env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True)
