@@ -2,6 +2,7 @@
 use num_bigint::BigUint;
 use rust_control_plane::admission::{Admission, Outcome};
 use rust_control_plane::control_protocol::{Client, Snapshot};
+use rust_control_plane::config::ServingConfig;
 use rust_control_plane::identity::{ModelId, WorkerId, WorkerIdentity};
 use rust_control_plane::routing::Policy;
 use serde_json::{json, Value};
@@ -51,14 +52,13 @@ fn check_status(result: &Value, expected: &str) {
     }
 }
 
-fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], worker_id: &str, prompt_token_ids: &[u64]) -> (u16, usize, Value) {
+fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], token: &str, prompt_token_ids: &[u64]) -> (u16, usize) {
     let address = endpoint
         .strip_prefix("http://127.0.0.1:")
         .unwrap_or_else(|| fail("Python returned a non-loopback endpoint"));
     let port = address
         .parse::<u16>()
         .unwrap_or_else(|_| fail("invalid endpoint port"));
-    let token = std::env::var(format!("WORKER_{}_TOKEN", worker_id.replace('-', "_").to_uppercase())).unwrap_or_else(|_| fail("missing worker token"));
     let body = json!({
         "model": model,
         "messages": [{"role":"user", "content":"local acceptance"}],
@@ -101,15 +101,14 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or_else(|| fail("invalid HTTP status"));
     let bytes = &response[split + 4..];
-    let content_length = headers
-        .lines()
-        .find_map(|line| {
-            let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or_else(|| fail("missing Content-Length"));
+    let lengths: Vec<_> = headers.lines().filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("content-length").then_some(value.trim())
+    }).collect();
+    if lengths.len() != 1 || headers.lines().any(|line| line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"))) {
+        fail("ambiguous worker HTTP framing");
+    }
+    let content_length = lengths[0].parse::<usize>().unwrap_or_else(|_| fail("invalid Content-Length"));
     if content_length != bytes.len() {
         fail("worker HTTP body was truncated or ambiguous");
     }
@@ -129,23 +128,24 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         || value.pointer("/usage/prompt_tokens").and_then(Value::as_u64) != Some(prompt_token_ids.len() as u64)
         || value.pointer("/usage/completion_tokens").and_then(Value::as_u64).is_none_or(|n| n == 0 || n > 1)
         || value.pointer("/usage/total_tokens").and_then(Value::as_u64) != Some(value.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0) + value.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0))
-        || value.pointer("/prompt_token_ids").and_then(Value::as_array).is_none_or(|ids| ids.iter().filter_map(Value::as_u64).collect::<Vec<_>>() != prompt_token_ids)
+        || value.pointer("/prompt_token_ids").and_then(Value::as_array).is_none_or(|ids| ids.len() != prompt_token_ids.len() || ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>().as_deref() != Some(prompt_token_ids))
     {
         fail("worker response failed the local completion contract");
     }
-    (status, bytes.len(), value)
+    (status, bytes.len())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 6 {
-        fail("usage: control-acceptance SOCKET CONFIG_SHA WORKER MODEL MODE");
+    if args.len() != 7 {
+        fail("usage: control-acceptance SOCKET CONFIG_SHA CONFIG_PATH WORKER MODEL MODE");
     }
     let socket = Path::new(&args[1]);
     let config_sha = args[2].clone();
-    let worker_id = args[3].clone();
-    let model = args[4].clone();
-    let mode = &args[5];
+    let config = ServingConfig::load(&args[3]).unwrap_or_else(|e| fail(e));
+    let worker_id = args[4].clone();
+    let model = args[5].clone();
+    let mode = &args[6];
     let instance = "0123456789abcdef0123456789abcdef".to_owned();
     let (mut client, snapshot) =
         Client::connect(socket, instance, config_sha).unwrap_or_else(|e| fail(e));
@@ -176,6 +176,7 @@ fn main() {
     if worker.model != model {
         fail("worker model mismatch");
     }
+    let configured_worker = config.workers.iter().find(|w| w.id == worker_id && w.model == model).unwrap_or_else(|| fail("worker missing from config"));
     let reservation = admission
         .reserve(&ModelId(model.clone()))
         .unwrap_or_else(|e| fail(e));
@@ -207,6 +208,16 @@ fn main() {
     admission
         .apply_control_events(client.take_events(), &mut last_sequence)
         .unwrap_or_else(|e| fail(e));
+    let record = prepared.get("prepared").unwrap_or_else(|| fail("missing preparation record"));
+    let prompt_token_ids = record.get("prompt_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared prompt token IDs")).iter().map(|v| v.as_u64().filter(|n| *n <= u32::MAX as u64).unwrap_or_else(|| fail("invalid prepared prompt token ID"))).collect::<Vec<_>>();
+    let eos_token_ids = record.get("eos_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared EOS IDs")).iter().map(|v| v.as_u64().filter(|n| *n <= u32::MAX as u64).unwrap_or_else(|| fail("invalid prepared EOS ID"))).collect::<Vec<_>>();
+    if prompt_token_ids.len() != 1 || record.get("prompt_tokens").and_then(Value::as_u64) != Some(1)
+        || eos_token_ids.is_empty() || eos_token_ids.windows(2).any(|pair| pair[0] >= pair[1])
+        || ["formatted_prompt_sha256", "chat_template_sha256"].iter().any(|key| record.get(*key).and_then(Value::as_str).is_none_or(|digest| digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())))
+    { fail("invalid preparation record"); }
+    let endpoint = prepared.get("endpoint").and_then(Value::as_str).unwrap_or_else(|| fail("missing endpoint"));
+    if endpoint != configured_worker.endpoint { fail("worker endpoint differs from config"); }
+    let token = std::env::var(&configured_worker.service_token_env).unwrap_or_else(|_| fail("missing worker token"));
     block_on(reservation.wait_ready()).unwrap_or_else(|e| fail(e));
     let mut reservation = reservation;
     reservation
@@ -225,13 +236,7 @@ fn main() {
         // Exit after the authorization boundary without forwarding or releasing either owner.
         std::process::exit(23);
     }
-    let eos_token_ids = prepared.get("eos_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared EOS IDs")).iter().map(|v| v.as_u64().unwrap_or_else(|| fail("invalid prepared EOS ID"))).collect::<Vec<_>>();
-    let prompt_token_ids = prepared.get("prompt_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared prompt token IDs")).iter().map(|v| v.as_u64().unwrap_or_else(|| fail("invalid prepared prompt token ID"))).collect::<Vec<_>>();
-    let endpoint = prepared
-        .get("endpoint")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| fail("missing endpoint"));
-    let (status, body_bytes, _response) = forward(endpoint, &model, request_id, &eos_token_ids, &worker_id, &prompt_token_ids);
+    let (status, body_bytes) = forward(endpoint, &model, request_id, &eos_token_ids, &token, &prompt_token_ids);
     let completed = client.command("complete", json!({
         "worker": worker_id,
         "request": request_id,
@@ -269,7 +274,7 @@ fn main() {
         .get(&WorkerId(worker_id.clone()))
         .unwrap_or_else(|| fail("retired worker disappeared from admission"));
     if retired_worker.generation.0 != 1
-        || retired_worker.state != rust_control_plane::identity::WorkerState::Starting
+        || retired_worker.state != rust_control_plane::identity::WorkerState::Stopped
     {
         fail("Rust admission did not consume Python's retirement event");
     }

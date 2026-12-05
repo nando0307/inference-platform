@@ -37,6 +37,8 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
         raw = json.loads((ROOT / "configs/serving-d.json").read_text())
         for worker in raw["workers"]:
             worker["endpoint"] = f"http://127.0.0.1:{free_port()}"
+            if worker["id"] == "small-0":
+                worker["service_token_env"] = "GATEWAY_TEST_SMALL_SECRET"
         self.config_path = root / "serving.json"
         self.config_bytes = (json.dumps(raw, separators=(",", ":")) + "\n").encode()
         self.config_path.write_bytes(self.config_bytes)
@@ -45,9 +47,10 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
         self.env.update({
             "PYTHONPATH": str(ROOT),
             "XDG_STATE_HOME": str(root / "state"),
-            "WORKER_SMALL_0_TOKEN": "test-service-secret",
+            "GATEWAY_TEST_SMALL_SECRET": "test-service-secret",
             "WORKER_LARGE_0_TOKEN": "test-service-secret-large",
             "GATEWAY_CONTROL_WORKER_MARKER": str(self.marker),
+            "GATEWAY_CONTROL_WORKER_INVALID": "missing_choice" if self._testMethodName == "test_invalid_worker_completion_remains_uncertain_until_retirement" else "",
         })
         self.service = subprocess.Popen(
             [os.environ.get("PYTHON", "python3"), str(ROOT / "tests/gateway_control_service_fixture.py"),
@@ -70,7 +73,7 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
     def run_client(self, mode):
         return subprocess.run(
             [str(self.client), str(self.socket_path), hashlib.sha256(self.config_bytes).hexdigest(),
-             "small-0", SMALL_MODEL, mode], cwd=ROOT, env=self.env,
+             str(self.config_path), "small-0", SMALL_MODEL, mode], cwd=ROOT, env=self.env,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
 
     def stop_service(self):
@@ -94,6 +97,18 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("verified JSON EOF", result.stdout)
         self.assertEqual(self.marker.read_text().splitlines(), ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"])
+
+    def test_invalid_worker_completion_remains_uncertain_until_retirement(self):
+        result = self.run_client("complete")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("completion contract", result.stderr)
+        self.assertEqual(self.marker.read_text().splitlines(), ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"])
+        self.assertNotEqual(self.run_client("owner-probe").returncode, 0)
+        self.service.stdin.write("recover\n")
+        self.service.stdin.flush()
+        recovered = json.loads(self.service.stdout.readline())
+        self.assertEqual(recovered["pins"], 0)
+        self.assertEqual(recovered["recovered_generation"], 1)
 
     def test_gateway_death_after_authorization_retains_pin_until_proven_retirement(self):
         result = self.run_client("failure")

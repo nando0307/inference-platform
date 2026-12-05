@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port = int(sys.argv[1])
 model = sys.argv[2]
+token_env = sys.argv[3]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -27,9 +28,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
         request = json.loads(self.rfile.read(length))
-        expected_token = os.environ.get("WORKER_SMALL_0_TOKEN" if "0.5B" in model
-                                       else "WORKER_LARGE_0_TOKEN")
+        expected_token = os.environ.get(token_env)
         if (self.path != "/v1/chat/completions" or request.get("model") != model
+                or request.get("stop_token_ids") != [7]
                 or self.headers.get("authorization") != f"Bearer {expected_token}"):
             self.send_error(400)
             return
@@ -40,7 +41,11 @@ class Handler(BaseHTTPRequestHandler):
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                          "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-        }).encode()
+            "prompt_token_ids": [11],
+        })
+        if os.environ.get("GATEWAY_CONTROL_WORKER_INVALID") == "missing_choice":
+            result["choices"] = [{"finish_reason": "stop"}]
+        result = json.dumps(result).encode()
         self.server.received = getattr(self.server, "received", 0) + 1
         marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
         if marker:

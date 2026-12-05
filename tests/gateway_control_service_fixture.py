@@ -29,7 +29,7 @@ class ProcessEngine:
         self.model = model
         port = self.definition.endpoint.rsplit(":", 1)[1]
         self.process = subprocess.Popen(
-            [sys.executable, str(WORKER), port, model],
+            [sys.executable, str(WORKER), port, model, self.definition.service_token_env],
             env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if self.on_spawn is not None:
             self.on_spawn(self.process)
@@ -49,7 +49,7 @@ class ProcessEngine:
     async def prepare(self, model, messages, max_tokens):
         if model != self.definition.model or not messages or not 1 <= max_tokens <= 512:
             raise ValueError("invalid test preparation")
-        return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [2],
+        return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [7],
                 "formatted_prompt_sha256": "a" * 64, "chat_template_sha256": "b" * 64}
 
     async def stop(self):
