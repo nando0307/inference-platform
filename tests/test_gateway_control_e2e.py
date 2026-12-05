@@ -154,6 +154,12 @@ class GatewayControlSubprocessAcceptance(unittest.TestCase):
         self.assertEqual(recovered["pins"], 0)
         self.assert_worker_group_gone()
 
+    def test_queued_request_keeps_control_session_alive(self):
+        result = self.run_client("queued")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_forwarded_once()
+        self.assert_worker_group_gone()
+
     def test_slow_operations_keep_control_session_alive(self):
         result = self.run_client("complete")
         self.assertEqual(result.returncode, 0, result.stderr)

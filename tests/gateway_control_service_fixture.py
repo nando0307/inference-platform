@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 from src.gateway_control import ControlServer
+from src.model_router import RoutingRequest
 from src.serving_config import load_config
 from src.worker_manager import MultiWorkerManager
 
@@ -49,10 +50,12 @@ class ProcessEngine:
         raise RuntimeError("HTTP worker failed to start")
 
     async def prepare(self, model, messages, max_tokens):
+        RoutingRequest.model_validate({"model": model, "messages": messages,
+                                       "max_tokens": max_tokens})
+        if model != self.definition.model:
+            raise ValueError("invalid test preparation")
         if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
             await asyncio.sleep(6)
-        if model != self.definition.model or not messages or not 1 <= max_tokens <= 512:
-            raise ValueError("invalid test preparation")
         return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [7],
                 "formatted_prompt_sha256": "a" * 64, "chat_template_sha256": "b" * 64}
 

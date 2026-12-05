@@ -1,5 +1,5 @@
 //! Local subprocess acceptance client for the Python lifecycle control service.
-use rust_control_plane::admission::{Admission, Outcome};
+use rust_control_plane::admission::{Admission, Outcome, Reservation};
 use rust_control_plane::control_protocol::{Client, StrictJson};
 use rust_control_plane::config::ServingConfig;
 use rust_control_plane::identity::{ModelId, WorkerId, WorkerIdentity};
@@ -17,14 +17,21 @@ fn fail(message: impl std::fmt::Display) -> ! {
     std::process::exit(2)
 }
 
-fn block_on<F: Future>(future: F) -> F::Output {
+fn wait_for_capacity(reservation: &Reservation, admission: &Admission, client: &mut Client,
+                     last_sequence: &mut u64, deadline: Instant) {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
-    let mut future = std::pin::pin!(future);
+    let mut future = std::pin::pin!(reservation.wait_ready());
     loop {
+        admission.apply_control_events(client.take_events(), last_sequence).unwrap_or_else(|e| fail(e));
+        if Instant::now() >= deadline { fail("request deadline exceeded while queued"); }
         match future.as_mut().poll(&mut context) {
-            Poll::Ready(value) => return value,
-            Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            Poll::Ready(result) => { result.unwrap_or_else(|e| fail(e)); return; }
+            Poll::Pending => {
+                client.ping_until(deadline).unwrap_or_else(|e| fail(e));
+                admission.apply_control_events(client.take_events(), last_sequence).unwrap_or_else(|e| fail(e));
+                std::thread::sleep(Duration::from_secs(1));
+            }
         }
     }
 }
@@ -186,6 +193,10 @@ fn main() {
     }
     let configured_worker = config.workers.iter().find(|w| w.id == worker_id && w.model == model).unwrap_or_else(|| fail("worker missing from config"));
     let request_deadline = Instant::now() + Duration::from_secs(120);
+    let blockers: Vec<_> = if mode == "queued" {
+        (0..configured_worker.max_sequences).map(|_| admission.reserve(&ModelId(model.clone()))
+            .unwrap_or_else(|e| fail(e))).collect()
+    } else { Vec::new() };
     let reservation = admission
         .reserve(&ModelId(model.clone()))
         .unwrap_or_else(|e| fail(e));
@@ -204,7 +215,7 @@ fn main() {
         .apply_control_events(client.take_events(), &mut last_sequence)
         .unwrap_or_else(|e| fail(e));
     let prepared = client
-        .command(
+        .command_until(
             "prepare",
             json!({
                 "worker": worker_id,
@@ -214,6 +225,7 @@ fn main() {
                 "messages": [{"role":"user", "content":"local acceptance"}],
                 "max_tokens": 1
             }),
+            request_deadline,
         )
         .unwrap_or_else(|e| fail(e));
     check_status(&prepared, "prepared");
@@ -230,7 +242,12 @@ fn main() {
     let endpoint = prepared.get("endpoint").and_then(Value::as_str).unwrap_or_else(|| fail("missing endpoint"));
     if endpoint != configured_worker.endpoint { fail("worker endpoint differs from config"); }
     let token = std::env::var(&configured_worker.service_token_env).unwrap_or_else(|_| fail("missing worker token"));
-    block_on(reservation.wait_ready()).unwrap_or_else(|e| fail(e));
+    let promote = (!blockers.is_empty()).then(|| std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        drop(blockers);
+    }));
+    wait_for_capacity(&reservation, &admission, &mut client, &mut last_sequence, request_deadline);
+    if let Some(promote) = promote { promote.join().unwrap_or_else(|_| fail("FIFO promotion failed")); }
     let mut reservation = reservation;
     reservation
         .mark_possible_dispatch()

@@ -74,6 +74,44 @@ class ControlSocketTests(unittest.IsolatedAsyncioTestCase):
             with open(path, encoding="utf-8") as existing:
                 self.assertEqual(existing.read(), "owned elsewhere")
 
+    async def test_prepare_rejects_invalid_chat_messages_before_tokenization(self):
+        from types import SimpleNamespace
+        from tests.gateway_control_service_fixture import ProcessEngine
+
+        model = "Qwen/Qwen2.5-0.5B-Instruct"
+        definition = SimpleNamespace(model=model, endpoint="http://127.0.0.1:8101")
+        class Lifecycle(_Lifecycle):
+            calls = 0
+
+            async def prepare(self, *_args):
+                self.calls += 1
+                return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [7]}
+
+        lifecycle = Lifecycle()
+        manager = SimpleNamespace(lifecycle=lifecycle, workers={"small-0": SimpleNamespace(definition=definition)})
+        service = ControlServer(manager, "/unused", b"config")
+        request = "a" * 32
+        session = {"requests": {request: {"worker": "small-0", "generation": 0, "state": "pinned"}}}
+        valid = {"worker": "small-0", "request": request, "generation": "0", "model": model,
+                 "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
+        invalid_messages = (
+            [{"role": "user", "content": "ok"}] * 65,
+            [{"role": "tool", "content": "ok"}],
+            [{"role": "user", "content": "   "}],
+            [{"role": "user", "content": 123}],
+            [{"role": "user", "content": "ok", "extra": "x"}],
+            [{"role": "user", "content": "x" * 16385}],
+        )
+        for messages in invalid_messages:
+            with self.subTest(messages=messages[:1]), self.assertRaises(ValueError):
+                await service._dispatch("prepare", {**valid, "messages": messages}, object(), session)
+            with self.assertRaises(ValueError):
+                await ProcessEngine(definition).prepare(model, messages, 1)
+        self.assertEqual(lifecycle.calls, 0)
+        response = await service._dispatch("prepare", valid, object(), session)
+        self.assertEqual(response["status"], "prepared")
+        self.assertEqual(lifecycle.calls, 1)
+
     async def test_handshake_ping_close_over_real_unix_socket(self):
         lifecycle = _Lifecycle()
         manager = type("Manager", (), {"lifecycle": lifecycle, "workers": {}})()

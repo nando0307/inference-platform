@@ -103,7 +103,7 @@ impl Client {
                 config_sha256: config_sha256.clone(),
             },
         )?;
-        let body = read_control_frame(&mut stream, None)?;
+        let body = read_control_frame(&mut stream, None, Instant::now() + Duration::from_secs(5))?;
         let welcome: Welcome = serde_json::from_slice(&body).map_err(io::Error::other)?;
         if welcome.kind != "welcome"
             || welcome.version != 1
@@ -162,6 +162,19 @@ impl Client {
     }
 
     pub fn command<T: Serialize>(&mut self, name: &str, args: T) -> io::Result<serde_json::Value> {
+        self.command_until(name, args, Instant::now() + match name {
+            "prepare" => Duration::from_secs(30),
+            "retire" => Duration::from_secs(60),
+            _ => Duration::from_secs(5),
+        })
+    }
+
+    pub fn command_until<T: Serialize>(&mut self, name: &str, args: T, deadline: Instant) -> io::Result<serde_json::Value> {
+        let deadline = deadline.min(Instant::now() + match name {
+            "prepare" => Duration::from_secs(30),
+            "retire" => Duration::from_secs(60),
+            _ => Duration::from_secs(5),
+        });
         let op = self.next_op.to_string();
         self.next_op = self
             .next_op
@@ -179,11 +192,6 @@ impl Client {
                 args,
             },
         )?;
-        let deadline = Instant::now() + match name {
-            "prepare" => Duration::from_secs(30),
-            "retire" => Duration::from_secs(60),
-            _ => Duration::from_secs(5),
-        };
         let long_command = matches!(name, "prepare" | "retire");
         let mut heartbeats = std::collections::HashMap::new();
         let mut result = None;
@@ -194,7 +202,8 @@ impl Client {
             if result.is_some() && heartbeats.is_empty() {
                 break;
             }
-            self.stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            self.stream.set_read_timeout(Some(Duration::from_secs(2).min(remaining)))?;
             let mut first = [0u8; 1];
             match self.stream.read_exact(&mut first) {
                 Ok(()) => (),
@@ -212,7 +221,7 @@ impl Client {
                 }
                 Err(error) => return Err(error),
             }
-            let body = read_control_frame(&mut self.stream, Some(first[0]))?;
+            let body = read_control_frame(&mut self.stream, Some(first[0]), deadline)?;
             let value: serde_json::Value =
                 serde_json::from_slice(&body).map_err(io::Error::other)?;
             if value.get("type").and_then(|v| v.as_str()) == Some("event") {
@@ -283,7 +292,11 @@ impl Client {
 
     /// Send the fixed v1 idle heartbeat; callers should invoke this at least every five seconds.
     pub fn ping(&mut self) -> io::Result<()> {
-        let result = self.command("ping", serde_json::json!({}))?;
+        self.ping_until(Instant::now() + Duration::from_secs(5))
+    }
+
+    pub fn ping_until(&mut self, deadline: Instant) -> io::Result<()> {
+        let result = self.command_until("ping", serde_json::json!({}), deadline)?;
         if result.get("status").and_then(|value| value.as_str()) != Some("pong") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -435,8 +448,8 @@ pub fn write_frame(mut writer: impl Write, value: &impl Serialize) -> io::Result
     writer.flush()
 }
 
-fn read_control_frame(stream: &mut UnixStream, first: Option<u8>) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+fn read_control_frame(stream: &mut UnixStream, first: Option<u8>, deadline: Instant) -> io::Result<Vec<u8>> {
+    let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
     let mut header = [0u8; 4];
     let offset = if let Some(byte) = first { header[0] = byte; 1 } else { 0 };
     read_control_exact(stream, &mut header[offset..], deadline)?;

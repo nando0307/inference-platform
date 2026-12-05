@@ -306,6 +306,19 @@ impl Admission {
             "unavailable" => WorkerState::Unavailable,
             _ => return Err(Error::Config("Lifecycle state invalid".into())),
         };
+        let notify: Vec<_> = if !worker.allow_accepted_dispatch
+            || !matches!(worker.state, WorkerState::Ready | WorkerState::Draining)
+        {
+            worker.active.iter().chain(worker.queue.iter()).copied().collect()
+        } else {
+            Vec::new()
+        };
+        let wake = notify.into_iter()
+            .filter_map(|id| state.waiters.remove(&id))
+            .flat_map(HashMap::into_values)
+            .collect();
+        drop(state);
+        wake_all(wake);
         Ok(())
     }
     /// Apply every socket event in wire order before processing the next command result.

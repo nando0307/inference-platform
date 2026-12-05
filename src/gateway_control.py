@@ -374,10 +374,13 @@ class ControlServer:
                 raise ControlCommandError("unknown_worker", "Worker is not configured.")
             if args["model"] != self.manager.workers[worker].definition.model:
                 raise ControlCommandError("model_mismatch", "Model does not match the selected worker.")
+            from .model_router import RoutingRequest
+            validated = RoutingRequest.model_validate({"model": args["model"],
+                "messages": args["messages"], "max_tokens": args["max_tokens"]})
             try:
                 prepared = await self.manager.lifecycle.prepare(
-                    lease, worker, generation, request, args["model"],
-                    args["messages"], args["max_tokens"])
+                    lease, worker, generation, request, validated.model,
+                    [message.model_dump() for message in validated.messages], validated.max_tokens)
             except Exception:
                 record.update(state="settled", outcome="preparation_failed")
                 raise ControlCommandError("preparation_failed", "Request preparation failed.") from None
