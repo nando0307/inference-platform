@@ -653,7 +653,8 @@ impl App {
         );
         tracing::info!(request_id=%id,worker=%worker,generation,phase="settled",outcome="completed",duration_ms=owner.admitted.elapsed().as_millis() as u64,"request settled");
         if let (Some(frames), Some(terminal)) = (&stream_frames, terminal_frames) {
-            let write_deadline = deadline.min(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
+            let write_deadline =
+                deadline.min(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
             let mut timed_out = false;
             for frame in terminal {
                 if tokio::time::Instant::now() >= deadline {

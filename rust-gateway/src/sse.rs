@@ -451,7 +451,10 @@ mod tests {
         assert!(v.content_nonempty);
         assert_eq!(v.public["choices"][0]["delta"]["content"], "hi");
         let finish = json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop","token_ids":[7]}]});
-        let held = validator.accept(event(finish.to_string())).unwrap().unwrap();
+        let held = validator
+            .accept(event(finish.to_string()))
+            .unwrap()
+            .unwrap();
         assert!(held.terminal);
         assert!(held.public["choices"][0]["finish_reason"].is_null());
         let usage = json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}});

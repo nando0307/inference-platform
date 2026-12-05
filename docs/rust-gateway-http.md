@@ -1,7 +1,7 @@
 # Rust HTTP gateway
 
-The Rust gateway is an explicit, single-host option for non-streaming and
-streaming chat completions. Python remains the default gateway and owns model processes,
+The Rust gateway is an explicit, single-host option for JSON and streaming chat
+completions. Python remains the default gateway and owns model processes,
 tokenizers, generation identity, health and retirement. Rust owns its HTTP
 listener, admission, forwarding and response delivery. The v1 control protocol
 is described in [gateway-control-protocol.md](gateway-control-protocol.md).
