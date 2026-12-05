@@ -89,16 +89,25 @@ fn lifecycle_revocation_wakes_fifo_without_releasing_uncertain_capacity() {
     let mut wait = Box::pin(queued.wait_ready());
     assert_eq!(poll(wait.as_mut(), &waker), Poll::Pending);
     let revoked = WorkerSnapshot {
-        id: "small-0".into(), model: SMALL.into(), generation: "0".into(),
-        state: "ready".into(), accept_new: false, allow_accepted_dispatch: false,
-        quarantined: true, retired_generations: Vec::new(),
+        id: "small-0".into(),
+        model: SMALL.into(),
+        generation: "0".into(),
+        state: "ready".into(),
+        accept_new: false,
+        allow_accepted_dispatch: false,
+        quarantined: true,
+        retired_generations: Vec::new(),
     };
     a.apply_worker_event(1, 0, "small-0", &revoked).unwrap();
     assert_eq!(wakes(&count), 1);
-    assert_eq!(poll(wait.as_mut(), &waker), Poll::Ready(Err(Error::NotReady)));
+    assert_eq!(
+        poll(wait.as_mut(), &waker),
+        Poll::Ready(Err(Error::NotReady))
+    );
     assert!(!active.release(Outcome::Canceled));
     assert_eq!((snapshot(&a).active, snapshot(&a).queued), (1, 1));
-    a.advance_generation(&WorkerId("small-0".into()), Generation(0)).unwrap();
+    a.advance_generation(&WorkerId("small-0".into()), Generation(0))
+        .unwrap();
     assert_eq!((snapshot(&a).active, snapshot(&a).queued), (0, 0));
 }
 

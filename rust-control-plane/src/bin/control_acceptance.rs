@@ -1,7 +1,7 @@
 //! Local subprocess acceptance client for the Python lifecycle control service.
 use rust_control_plane::admission::{Admission, Outcome, Reservation};
-use rust_control_plane::control_protocol::{Client, StrictJson};
 use rust_control_plane::config::ServingConfig;
+use rust_control_plane::control_protocol::{Client, StrictJson};
 use rust_control_plane::identity::{ModelId, WorkerId, WorkerIdentity};
 use rust_control_plane::routing::Policy;
 use serde_json::{json, Value};
@@ -17,19 +17,33 @@ fn fail(message: impl std::fmt::Display) -> ! {
     std::process::exit(2)
 }
 
-fn wait_for_capacity(reservation: &Reservation, admission: &Admission, client: &mut Client,
-                     last_sequence: &mut u64, deadline: Instant) {
+fn wait_for_capacity(
+    reservation: &Reservation,
+    admission: &Admission,
+    client: &mut Client,
+    last_sequence: &mut u64,
+    deadline: Instant,
+) {
     let waker = Waker::noop();
     let mut context = Context::from_waker(waker);
     let mut future = std::pin::pin!(reservation.wait_ready());
     loop {
-        admission.apply_control_events(client.take_events(), last_sequence).unwrap_or_else(|e| fail(e));
-        if Instant::now() >= deadline { fail("request deadline exceeded while queued"); }
+        admission
+            .apply_control_events(client.take_events(), last_sequence)
+            .unwrap_or_else(|e| fail(e));
+        if Instant::now() >= deadline {
+            fail("request deadline exceeded while queued");
+        }
         match future.as_mut().poll(&mut context) {
-            Poll::Ready(result) => { result.unwrap_or_else(|e| fail(e)); return; }
+            Poll::Ready(result) => {
+                result.unwrap_or_else(|e| fail(e));
+                return;
+            }
             Poll::Pending => {
                 client.ping_until(deadline).unwrap_or_else(|e| fail(e));
-                admission.apply_control_events(client.take_events(), last_sequence).unwrap_or_else(|e| fail(e));
+                admission
+                    .apply_control_events(client.take_events(), last_sequence)
+                    .unwrap_or_else(|e| fail(e));
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
@@ -37,7 +51,10 @@ fn wait_for_capacity(reservation: &Reservation, admission: &Admission, client: &
 }
 
 fn build_admission(config: &ServingConfig) -> Admission {
-    let identities = config.workers.iter().map(|worker| WorkerIdentity::from_config(worker, config.queue_capacity_per_worker));
+    let identities = config
+        .workers
+        .iter()
+        .map(|worker| WorkerIdentity::from_config(worker, config.queue_capacity_per_worker));
     let policy = Policy::try_from(config.policy.as_str()).unwrap_or_else(|e| fail(e));
     Admission::new_unsynchronized(identities, policy).unwrap_or_else(|e| fail(e))
 }
@@ -50,7 +67,28 @@ fn check_status(result: &Value, expected: &str) {
     }
 }
 
-fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64], token: &str, prompt_token_ids: &[u64], deadline: Instant, heartbeat_failed: &std::sync::atomic::AtomicBool) -> (u16, usize) {
+struct ForwardRequest<'a> {
+    endpoint: &'a str,
+    model: &'a str,
+    request_id: &'a str,
+    eos_token_ids: &'a [u64],
+    token: &'a str,
+    prompt_token_ids: &'a [u64],
+    deadline: Instant,
+    heartbeat_failed: &'a std::sync::atomic::AtomicBool,
+}
+
+fn forward(request: ForwardRequest<'_>) -> (u16, usize) {
+    let ForwardRequest {
+        endpoint,
+        model,
+        request_id,
+        eos_token_ids,
+        token,
+        prompt_token_ids,
+        deadline,
+        heartbeat_failed,
+    } = request;
     let address = endpoint
         .strip_prefix("http://127.0.0.1:")
         .unwrap_or_else(|| fail("Python returned a non-loopback endpoint"));
@@ -79,26 +117,43 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         "stream": false
     })
     .to_string();
-    let remaining = deadline.checked_duration_since(Instant::now()).unwrap_or_else(|| fail("request deadline exceeded"));
-    let mut stream = TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), remaining).unwrap_or_else(|e| fail(e));
-    stream.set_write_timeout(Some(remaining)).unwrap_or_else(|e| fail(e));
-    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap_or_else(|e| fail(e));
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or_else(|| fail("request deadline exceeded"));
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        remaining,
+    )
+    .unwrap_or_else(|e| fail(e));
+    stream
+        .set_write_timeout(Some(remaining))
+        .unwrap_or_else(|e| fail(e));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap_or_else(|e| fail(e));
     write!(stream,
         "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-Request-ID: {request_id}\r\nContent-Length: {}\r\n\r\n{}",
         body.len(), body).unwrap_or_else(|e| fail(e));
     let mut response = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline {
+        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline
+        {
             fail("control heartbeat or request deadline exceeded");
         }
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
-                if response.len() + n > 1_048_576 { fail("worker response exceeds 1 MiB"); }
+                if response.len() + n > 1_048_576 {
+                    fail("worker response exceeds 1 MiB");
+                }
                 response.extend_from_slice(&chunk[..n]);
             }
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => (),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
             Err(error) => fail(error),
         }
     }
@@ -114,14 +169,25 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or_else(|| fail("invalid HTTP status"));
     let bytes = &response[split + 4..];
-    let lengths: Vec<_> = headers.lines().filter_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        key.eq_ignore_ascii_case("content-length").then_some(value.trim())
-    }).collect();
-    if lengths.len() != 1 || headers.lines().any(|line| line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"))) {
+    let lengths: Vec<_> = headers
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then_some(value.trim())
+        })
+        .collect();
+    if lengths.len() != 1
+        || headers.lines().any(|line| {
+            line.split_once(':')
+                .is_some_and(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding"))
+        })
+    {
         fail("ambiguous worker HTTP framing");
     }
-    let content_length = lengths[0].parse::<usize>().unwrap_or_else(|_| fail("invalid Content-Length"));
+    let content_length = lengths[0]
+        .parse::<usize>()
+        .unwrap_or_else(|_| fail("invalid Content-Length"));
     if content_length != bytes.len() {
         fail("worker HTTP body was truncated or ambiguous");
     }
@@ -134,16 +200,63 @@ fn forward(endpoint: &str, model: &str, request_id: &str, eos_token_ids: &[u64],
         || value.get("model").and_then(Value::as_str) != Some(model)
         || value.get("id").and_then(Value::as_str)
             != Some(format!("chatcmpl-{request_id}").as_str())
-        || value.get("choices").and_then(Value::as_array).is_none_or(|c| c.len() != 1)
+        || value
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_none_or(|c| c.len() != 1)
         || value.pointer("/choices/0/index").and_then(Value::as_u64) != Some(0)
-        || value.pointer("/choices/0/message/role").and_then(Value::as_str) != Some("assistant")
-        || value.pointer("/choices/0/message/content").and_then(Value::as_str).is_none()
-        || ["reasoning_content", "reasoning", "tool_calls"].iter().any(|field| value.pointer(&format!("/choices/0/message/{field}")).is_some_and(|value| !value.is_null() && value != "" && value != &json!([])))
-        || !matches!(value.pointer("/choices/0/finish_reason").and_then(Value::as_str), Some("stop" | "length"))
-        || value.pointer("/usage/prompt_tokens").and_then(Value::as_u64) != Some(prompt_token_ids.len() as u64)
-        || value.pointer("/usage/completion_tokens").and_then(Value::as_u64).is_none_or(|n| n == 0 || n > 1)
-        || value.pointer("/usage/total_tokens").and_then(Value::as_u64) != Some(value.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0) + value.pointer("/usage/completion_tokens").and_then(Value::as_u64).unwrap_or(0))
-        || value.pointer("/prompt_token_ids").and_then(Value::as_array).is_none_or(|ids| ids.len() != prompt_token_ids.len() || ids.iter().map(Value::as_u64).collect::<Option<Vec<_>>>().as_deref() != Some(prompt_token_ids))
+        || value
+            .pointer("/choices/0/message/role")
+            .and_then(Value::as_str)
+            != Some("assistant")
+        || value
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .is_none()
+        || ["reasoning_content", "reasoning", "tool_calls"]
+            .iter()
+            .any(|field| {
+                value
+                    .pointer(&format!("/choices/0/message/{field}"))
+                    .is_some_and(|value| !value.is_null() && value != "" && value != &json!([]))
+            })
+        || !matches!(
+            value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str),
+            Some("stop" | "length")
+        )
+        || value
+            .pointer("/usage/prompt_tokens")
+            .and_then(Value::as_u64)
+            != Some(prompt_token_ids.len() as u64)
+        || value
+            .pointer("/usage/completion_tokens")
+            .and_then(Value::as_u64)
+            .is_none_or(|n| n == 0 || n > 1)
+        || value.pointer("/usage/total_tokens").and_then(Value::as_u64)
+            != Some(
+                value
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+                    + value
+                        .pointer("/usage/completion_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+            )
+        || value
+            .pointer("/prompt_token_ids")
+            .and_then(Value::as_array)
+            .is_none_or(|ids| {
+                ids.len() != prompt_token_ids.len()
+                    || ids
+                        .iter()
+                        .map(Value::as_u64)
+                        .collect::<Option<Vec<_>>>()
+                        .as_deref()
+                        != Some(prompt_token_ids)
+            })
     {
         fail("worker response failed the local completion contract");
     }
@@ -191,12 +304,23 @@ fn main() {
     if worker.model != model {
         fail("worker model mismatch");
     }
-    let configured_worker = config.workers.iter().find(|w| w.id == worker_id && w.model == model).unwrap_or_else(|| fail("worker missing from config"));
+    let configured_worker = config
+        .workers
+        .iter()
+        .find(|w| w.id == worker_id && w.model == model)
+        .unwrap_or_else(|| fail("worker missing from config"));
     let request_deadline = Instant::now() + Duration::from_secs(120);
     let blockers: Vec<_> = if mode == "queued" {
-        (0..configured_worker.max_sequences).map(|_| admission.reserve(&ModelId(model.clone()))
-            .unwrap_or_else(|e| fail(e))).collect()
-    } else { Vec::new() };
+        (0..configured_worker.max_sequences)
+            .map(|_| {
+                admission
+                    .reserve(&ModelId(model.clone()))
+                    .unwrap_or_else(|e| fail(e))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let reservation = admission
         .reserve(&ModelId(model.clone()))
         .unwrap_or_else(|e| fail(e));
@@ -232,22 +356,78 @@ fn main() {
     admission
         .apply_control_events(client.take_events(), &mut last_sequence)
         .unwrap_or_else(|e| fail(e));
-    let record = prepared.get("prepared").unwrap_or_else(|| fail("missing preparation record"));
-    let prompt_token_ids = record.get("prompt_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared prompt token IDs")).iter().map(|v| v.as_u64().filter(|n| *n <= u32::MAX as u64).unwrap_or_else(|| fail("invalid prepared prompt token ID"))).collect::<Vec<_>>();
-    let eos_token_ids = record.get("eos_token_ids").and_then(Value::as_array).unwrap_or_else(|| fail("missing prepared EOS IDs")).iter().map(|v| v.as_u64().filter(|n| *n <= u32::MAX as u64).unwrap_or_else(|| fail("invalid prepared EOS ID"))).collect::<Vec<_>>();
-    if prompt_token_ids.len() != 1 || record.get("prompt_tokens").and_then(Value::as_u64) != Some(1)
-        || eos_token_ids.is_empty() || eos_token_ids.windows(2).any(|pair| pair[0] >= pair[1])
-        || ["formatted_prompt_sha256", "chat_template_sha256"].iter().any(|key| record.get(*key).and_then(Value::as_str).is_none_or(|digest| digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())))
-    { fail("invalid preparation record"); }
-    let endpoint = prepared.get("endpoint").and_then(Value::as_str).unwrap_or_else(|| fail("missing endpoint"));
-    if endpoint != configured_worker.endpoint { fail("worker endpoint differs from config"); }
-    let token = std::env::var(&configured_worker.service_token_env).unwrap_or_else(|_| fail("missing worker token"));
-    let promote = (!blockers.is_empty()).then(|| std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(6));
-        drop(blockers);
-    }));
-    wait_for_capacity(&reservation, &admission, &mut client, &mut last_sequence, request_deadline);
-    if let Some(promote) = promote { promote.join().unwrap_or_else(|_| fail("FIFO promotion failed")); }
+    let record = prepared
+        .get("prepared")
+        .unwrap_or_else(|| fail("missing preparation record"));
+    let prompt_token_ids = record
+        .get("prompt_token_ids")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| fail("missing prepared prompt token IDs"))
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= u32::MAX as u64)
+                .unwrap_or_else(|| fail("invalid prepared prompt token ID"))
+        })
+        .collect::<Vec<_>>();
+    let eos_token_ids = record
+        .get("eos_token_ids")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| fail("missing prepared EOS IDs"))
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= u32::MAX as u64)
+                .unwrap_or_else(|| fail("invalid prepared EOS ID"))
+        })
+        .collect::<Vec<_>>();
+    if prompt_token_ids.len() != 1
+        || record.get("prompt_tokens").and_then(Value::as_u64) != Some(1)
+        || eos_token_ids.is_empty()
+        || eos_token_ids.windows(2).any(|pair| pair[0] >= pair[1])
+        || ["formatted_prompt_sha256", "chat_template_sha256"]
+            .iter()
+            .any(|key| {
+                record
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .is_none_or(|digest| {
+                        digest.len() != 64
+                            || !digest
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                    })
+            })
+    {
+        fail("invalid preparation record");
+    }
+    let endpoint = prepared
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| fail("missing endpoint"));
+    if endpoint != configured_worker.endpoint {
+        fail("worker endpoint differs from config");
+    }
+    let token = std::env::var(&configured_worker.service_token_env)
+        .unwrap_or_else(|_| fail("missing worker token"));
+    let promote = (!blockers.is_empty()).then(|| {
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            drop(blockers);
+        })
+    });
+    wait_for_capacity(
+        &reservation,
+        &admission,
+        &mut client,
+        &mut last_sequence,
+        request_deadline,
+    );
+    if let Some(promote) = promote {
+        promote
+            .join()
+            .unwrap_or_else(|_| fail("FIFO promotion failed"));
+    }
     let mut reservation = reservation;
     reservation
         .mark_possible_dispatch()
@@ -279,14 +459,31 @@ fn main() {
                 }
             }
         });
-        let result = forward(endpoint, &model, request_id, &eos_token_ids, &token, &prompt_token_ids, request_deadline, &heartbeat_failed);
+        let result = forward(ForwardRequest {
+            endpoint,
+            model: &model,
+            request_id,
+            eos_token_ids: &eos_token_ids,
+            token: &token,
+            prompt_token_ids: &prompt_token_ids,
+            deadline: request_deadline,
+            heartbeat_failed: &heartbeat_failed,
+        });
         stop_tx.send(()).unwrap_or_else(|e| fail(e));
-        heartbeat.join().unwrap_or_else(|_| fail("control heartbeat failed"));
-        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) { fail("control heartbeat failed"); }
+        heartbeat
+            .join()
+            .unwrap_or_else(|_| fail("control heartbeat failed"));
+        if heartbeat_failed.load(std::sync::atomic::Ordering::Relaxed) {
+            fail("control heartbeat failed");
+        }
         result
     });
-    admission.apply_control_events(client.take_events(), &mut last_sequence).unwrap_or_else(|e| fail(e));
-    if Instant::now() >= request_deadline { fail("request deadline exceeded"); }
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    if Instant::now() >= request_deadline {
+        fail("request deadline exceeded");
+    }
     let completed = client.command("complete", json!({
         "worker": worker_id,
         "request": request_id,

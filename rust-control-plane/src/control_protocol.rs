@@ -162,19 +162,32 @@ impl Client {
     }
 
     pub fn command<T: Serialize>(&mut self, name: &str, args: T) -> io::Result<serde_json::Value> {
-        self.command_until(name, args, Instant::now() + match name {
-            "prepare" => Duration::from_secs(30),
-            "retire" => Duration::from_secs(60),
-            _ => Duration::from_secs(5),
-        })
+        self.command_until(
+            name,
+            args,
+            Instant::now()
+                + match name {
+                    "prepare" => Duration::from_secs(30),
+                    "retire" => Duration::from_secs(60),
+                    _ => Duration::from_secs(5),
+                },
+        )
     }
 
-    pub fn command_until<T: Serialize>(&mut self, name: &str, args: T, deadline: Instant) -> io::Result<serde_json::Value> {
-        let deadline = deadline.min(Instant::now() + match name {
-            "prepare" => Duration::from_secs(30),
-            "retire" => Duration::from_secs(60),
-            _ => Duration::from_secs(5),
-        });
+    pub fn command_until<T: Serialize>(
+        &mut self,
+        name: &str,
+        args: T,
+        deadline: Instant,
+    ) -> io::Result<serde_json::Value> {
+        let deadline = deadline.min(
+            Instant::now()
+                + match name {
+                    "prepare" => Duration::from_secs(30),
+                    "retire" => Duration::from_secs(60),
+                    _ => Duration::from_secs(5),
+                },
+        );
         let op = self.next_op.to_string();
         self.next_op = self
             .next_op
@@ -196,26 +209,57 @@ impl Client {
         let mut heartbeats = std::collections::HashMap::new();
         let mut result = None;
         loop {
-            if Instant::now() >= deadline || heartbeats.values().any(|sent: &Instant| sent.elapsed() >= Duration::from_secs(5)) {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "control command or heartbeat deadline exceeded"));
+            if Instant::now() >= deadline
+                || heartbeats
+                    .values()
+                    .any(|sent: &Instant| sent.elapsed() >= Duration::from_secs(5))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "control command or heartbeat deadline exceeded",
+                ));
             }
             if result.is_some() && heartbeats.is_empty() {
                 break;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            self.stream.set_read_timeout(Some(Duration::from_secs(2).min(remaining)))?;
+            self.stream
+                .set_read_timeout(Some(Duration::from_secs(2).min(remaining)))?;
             let mut first = [0u8; 1];
             match self.stream.read_exact(&mut first) {
                 Ok(()) => (),
-                Err(error) if result.is_some() && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => continue,
-                Err(error) if long_command && matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                Err(error)
+                    if result.is_some()
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                {
+                    continue
+                }
+                Err(error)
+                    if long_command
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                {
                     let heartbeat_op = self.next_op.to_string();
-                    self.next_op = self.next_op.checked_add(1).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "control op exhausted"))?;
-                    write_frame(&mut self.stream, &Command {
-                        kind: "command".into(), session: self.session.clone(), epoch: self.epoch.clone(),
-                        fence: self.fence.clone(), op: heartbeat_op.clone(), name: "ping".into(),
-                        args: serde_json::json!({}),
+                    self.next_op = self.next_op.checked_add(1).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "control op exhausted")
                     })?;
+                    write_frame(
+                        &mut self.stream,
+                        &Command {
+                            kind: "command".into(),
+                            session: self.session.clone(),
+                            epoch: self.epoch.clone(),
+                            fence: self.fence.clone(),
+                            op: heartbeat_op.clone(),
+                            name: "ping".into(),
+                            args: serde_json::json!({}),
+                        },
+                    )?;
                     heartbeats.insert(heartbeat_op, Instant::now());
                     continue;
                 }
@@ -250,19 +294,35 @@ impl Client {
             }
             let reply: Reply = serde_json::from_value(value).map_err(io::Error::other)?;
             if reply.name == "ping" && heartbeats.remove(&reply.op).is_some() {
-                if reply.kind != "reply" || reply.session != self.session || reply.epoch != self.epoch
-                    || reply.fence != self.fence || reply.error.is_some()
-                    || reply.result.as_ref().and_then(|r| r.get("status")).and_then(|s| s.as_str()) != Some("pong") {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "control heartbeat reply invalid"));
+                if reply.kind != "reply"
+                    || reply.session != self.session
+                    || reply.epoch != self.epoch
+                    || reply.fence != self.fence
+                    || reply.error.is_some()
+                    || reply
+                        .result
+                        .as_ref()
+                        .and_then(|r| r.get("status"))
+                        .and_then(|s| s.as_str())
+                        != Some("pong")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "control heartbeat reply invalid",
+                    ));
                 }
                 continue;
             }
             if result.is_some() || reply.op != op || reply.name != name {
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected control reply"));
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected control reply",
+                ));
             }
             result = Some(reply);
         }
-        let reply = result.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control reply"))?;
+        let reply = result
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing control reply"))?;
         if reply.kind != "reply"
             || reply.op != op
             || reply.session != self.session
@@ -448,14 +508,26 @@ pub fn write_frame(mut writer: impl Write, value: &impl Serialize) -> io::Result
     writer.flush()
 }
 
-fn read_control_frame(stream: &mut UnixStream, first: Option<u8>, deadline: Instant) -> io::Result<Vec<u8>> {
+fn read_control_frame(
+    stream: &mut UnixStream,
+    first: Option<u8>,
+    deadline: Instant,
+) -> io::Result<Vec<u8>> {
     let deadline = deadline.min(Instant::now() + Duration::from_secs(5));
     let mut header = [0u8; 4];
-    let offset = if let Some(byte) = first { header[0] = byte; 1 } else { 0 };
+    let offset = if let Some(byte) = first {
+        header[0] = byte;
+        1
+    } else {
+        0
+    };
     read_control_exact(stream, &mut header[offset..], deadline)?;
     let size = u32::from_be_bytes(header) as usize;
     if size == 0 || size > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "control frame size invalid"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control frame size invalid",
+        ));
     }
     let mut body = vec![0; size];
     read_control_exact(stream, &mut body, deadline)?;
@@ -463,14 +535,29 @@ fn read_control_frame(stream: &mut UnixStream, first: Option<u8>, deadline: Inst
     Ok(body)
 }
 
-fn read_control_exact(stream: &mut UnixStream, mut data: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_control_exact(
+    stream: &mut UnixStream,
+    mut data: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !data.is_empty() {
-        let remaining = deadline.checked_duration_since(Instant::now())
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
             .filter(|time| !time.is_zero())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "partial control frame deadline exceeded"))?;
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "partial control frame deadline exceeded",
+                )
+            })?;
         stream.set_read_timeout(Some(remaining))?;
         match stream.read(data)? {
-            0 => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "partial control frame")),
+            0 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "partial control frame",
+                ))
+            }
             n => data = &mut data[n..],
         }
     }

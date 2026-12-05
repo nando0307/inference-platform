@@ -90,9 +90,16 @@ fn retirement_event_clears_uncertain_capacity_only_after_generation_proof() {
     assert_eq!(row.state, WorkerState::Stopped);
     assert_eq!((row.active, row.queued, row.counters.failed), (0, 0, 1));
 
-    assert!(a.set_state(&WorkerId("small-0".into()), Generation(5), WorkerState::Ready).is_err());
+    assert!(a
+        .set_state(
+            &WorkerId("small-0".into()),
+            Generation(5),
+            WorkerState::Ready
+        )
+        .is_err());
     assert_eq!(
-        a.reserve(&ModelId(initial.workers["small-0"].model.clone())).unwrap_err(),
+        a.reserve(&ModelId(initial.workers["small-0"].model.clone()))
+            .unwrap_err(),
         Error::NotReady
     );
     assert!(!reservation.release(Outcome::Completed));
@@ -103,7 +110,9 @@ fn revocation_after_authorization_prevents_dispatch() {
     let a = admission();
     let initial = snapshot("0", "ready", true, true);
     a.synchronize(&initial).unwrap();
-    let mut reservation = a.reserve(&ModelId(initial.workers["small-0"].model.clone())).unwrap();
+    let mut reservation = a
+        .reserve(&ModelId(initial.workers["small-0"].model.clone()))
+        .unwrap();
     reservation.mark_possible_dispatch().unwrap();
     let mut revoked = initial.workers["small-0"].clone();
     revoked.allow_accepted_dispatch = false;

@@ -1,10 +1,10 @@
-# Local gateway control protocol proposal
+# Local gateway control protocol
 
-Status: contract-first proposal, version 1. This document must merge and its
-acceptance scenarios must be implemented before a separate integration PR can
-enable a Rust gateway. This shipment contains no listener, codec, runtime switch,
-or migration. Today's Python admission and optional stateless Rust selector are
-unchanged. This proposal covers one host with Python-managed local workers only.
+Status: implemented local v1 control protocol; detailed contract and safety
+reference. The Python gateway remains the default request path; this does not
+enable a Rust HTTP listener or deployment migration. See the
+[implementation and local acceptance guide](gateway-control-integration.md).
+This contract covers one host with Python-managed local workers only.
 
 ## Authority and safety invariants
 
@@ -74,7 +74,7 @@ SHA-256 of the exact validated UTF-8 serving-config file bytes supplied to both
 processes, including whitespace. Both sides must validate the same schema and
 all referenced model/tokenizer revisions. Configuration changes require a new
 quiescent session; no hot membership change is supported in v1. Current live
-placement integration must therefore remain disabled for this first integration.
+live placement integration remains disabled.
 
 Python validates credentials, version, digest and all limits before calling
 `WorkerLifecycle.acquire(instance, native=False)`. That call must atomically
@@ -120,10 +120,8 @@ possibly dispatched requests retain ownership. Flags cannot reopen in the same
 generation after revocation. Graceful drain waits for accepted pins to finish
 before stopping; a bounded forced stop instead uses proven retirement.
 
-Current Rust `set_state(non-Ready)` fails queues and `dispatchable()` requires
-Ready, while Python `_can_finish` preserves accepted placement work. Integration
-must introduce separate admission eligibility and accepted-dispatch authority;
-mirroring `draining` to today's Rust state violates this contract. Python's
+Rust admission separates new-work eligibility from accepted-dispatch authority;
+mirroring `draining` to a terminal state would violate this contract. Python's
 `draining` collection for forced lifecycle cleanup must not be confused with a
 worker's graceful placement-draining state.
 
@@ -178,9 +176,8 @@ worker credential to that exact configured scheme/host/port origin and fixed
 completion path. A redirect response is uncertain completion, never permission
 to contact its Location target. The gateway obtains worker credentials
 from its existing worker service-token environment mapping. Credentials never
-cross control messages or enter logs. The integration PR must verify this exact
-schema and fixed forwarding mapping against the pinned engine before codecs;
-changes require an explicit contract revision.
+cross control messages or enter logs. Changes to this schema and fixed
+forwarding mapping require an explicit contract revision.
 
 Rust reserves and immediately pins before any await that could dispatch or
 prepare. Pin rejection releases its unexecuted reservation without committing

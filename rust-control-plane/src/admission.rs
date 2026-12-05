@@ -288,7 +288,11 @@ impl Admission {
             drop(state);
             self.advance_generation(&WorkerId(worker_id.to_owned()), old_generation)?;
             let mut state = self.inner.lock().expect("admission state poisoned");
-            let worker = state.registry.workers.get_mut(&WorkerId(worker_id.to_owned())).ok_or(Error::NotReady)?;
+            let worker = state
+                .registry
+                .workers
+                .get_mut(&WorkerId(worker_id.to_owned()))
+                .ok_or(Error::NotReady)?;
             worker.generation = Generation(generation);
             worker.accept_new = incoming.accept_new;
             worker.allow_accepted_dispatch = incoming.allow_accepted_dispatch;
@@ -309,11 +313,17 @@ impl Admission {
         let notify: Vec<_> = if !worker.allow_accepted_dispatch
             || !matches!(worker.state, WorkerState::Ready | WorkerState::Draining)
         {
-            worker.active.iter().chain(worker.queue.iter()).copied().collect()
+            worker
+                .active
+                .iter()
+                .chain(worker.queue.iter())
+                .copied()
+                .collect()
         } else {
             Vec::new()
         };
-        let wake = notify.into_iter()
+        let wake = notify
+            .into_iter()
             .filter_map(|id| state.waiters.remove(&id))
             .flat_map(HashMap::into_values)
             .collect();

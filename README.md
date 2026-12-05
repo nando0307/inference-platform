@@ -32,7 +32,7 @@ Run the CPU test suite with:
 ## Project guides
 
 - [Request routing](docs/request-routing.md): static worker policies, admission behavior, and CPU-only simulation.
-- [Gateway control protocol proposal](docs/gateway-control-protocol.md): contract-first Python/Rust ownership boundary, pending integration.
+- [Gateway control protocol](docs/gateway-control-protocol.md): Python/Rust ownership contract; see the [implementation and local acceptance guide](docs/gateway-control-integration.md).
 - [Local worker lifecycle recovery](docs/worker-lifecycle-recovery.md): GPU ownership locks, restart recovery, and cleanup behavior.
 - [Adaptive placement](docs/adaptive-placement.md): placement planning and its constraints.
 - [Live placement adapter](docs/live-placement-adapter.md): experimental operator-controlled D/B transitions and validation limits.
