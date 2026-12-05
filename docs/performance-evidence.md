@@ -1,5 +1,22 @@
 # Performance evidence index
 
+## Rust HTTP gateway implementation status - 2026-12-05
+
+| Field | Status |
+|---|---|
+| Implementation status | Implemented as an opt-in non-streaming HTTP gateway; Python remains the default |
+| Automated acceptance status | Local unit tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance pass; Linux CI pending |
+| Verified commit | Pending final pushed-head verification |
+| PR | Pending publication |
+| GPU validation status | Not run; the tests use controlled CPU HTTP workers |
+| Performance measurement status | Not measured; this work makes no performance or production-readiness claim |
+
+The local acceptance completes real non-streaming requests to both configured
+models, rejects schema/auth/streaming cases before worker forwarding, retains
+ownership after an invalid worker response until Python proves generation
+retirement, and releases an unexecuted request after client disconnect during
+preparation. See the [operator and acceptance guide](rust-gateway-http.md).
+
 ## D low-rate calibration - 2026-12-04
 
 Operator run `20261204T201004Z-5ab99832` completed both model sweeps and cleanup; provider confirmed app `ap-I0Ra2xQNzuy8JzYIbH1KQB` STOPPED. Two Tesla T4s were allocated; both workers shared GPU 0. Models were measured sequentially, not concurrently.

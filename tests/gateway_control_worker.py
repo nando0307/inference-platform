@@ -62,6 +62,10 @@ class Handler(BaseHTTPRequestHandler):
             with open(marker, "a", encoding="utf-8") as evidence:
                 evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
                                            "request": request}) + "\n")
+        order_marker = os.environ.get("GATEWAY_CONTROL_ORDER_MARKER")
+        if order_marker:
+            with open(order_marker, "a", encoding="utf-8") as evidence:
+                evidence.write(json.dumps({"event": "forwarded", "request": self.headers.get("x-request-id", "missing")}) + "\n")
         if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
             time.sleep(6)
         self.send_response(200)

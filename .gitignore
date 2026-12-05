@@ -8,6 +8,7 @@ venv/
 build-env/
 dist/
 rust-python-selector/target/
+rust-gateway/target/
 
 # Local environment files and secrets
 .env
