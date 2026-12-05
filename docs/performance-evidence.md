@@ -29,6 +29,27 @@ Limits: short, fixed-prompt, low-load experiment with 21 measured completions pe
 
 Earlier run `20261204T200020Z-ac429ff7` reported both calibrations complete but final status failed because protocol-only telemetry acceptance was applied. Preserve it as failed; do not relabel its outcome.
 
+## D low-rate calibration on merged PR #23 - 2026-12-05
+
+Operator run `20261205T010103Z-3fdd16bf` completed both sequential model sweeps. The local final summary reports `completed`, both `gateway_ready` and `both_model_calibrations` checks true, cleanup complete with no owned processes or GPU processes remaining, and Modal app `ap-ZNUIwjMApul4la9dqqktGt` confirmed `STOPPED`. The run used merged repository commit `02806b97b3944f55af8152fb6bc26e3280086532`; copied-source bundle SHA-256: `9fc6fb7f570fa40a40af2fad2d3a04444965d16b2b547349133958159f774b3a`.
+
+Hardware/runtime: two Tesla T4 GPUs, four CPU cores, 8 GiB memory; both sequential model workers were placed on GPU 0 while GPU 1 remained idle. Python 3.12.3, torch 2.14.0+cu130, vLLM 0.33.0, CUDA 13.0, router backend `python`, image `vllm/vllm-openai@sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3`.
+
+The workload and rate durations match the 2026-12-04 run above: fixed prompt, max 32 output tokens, temperature 0, top-p 1, three warmups per model, 30 seconds at each of 0.1/0.2/0.4 requests/s, four in-flight requests, eight pending, 20-second request timeout, and 10-second SLO. Model revisions were `7ae557604adf67be50417f59c2c2f167def9a775` (Qwen2.5-0.5B-Instruct) and `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e` (Qwen3-1.7B).
+
+| Model | Offered requests/s | Offered / completed | SLO goodput requests/s | Reported p95 latency ms |
+|---|---:|---:|---:|---:|
+| Small | 0.1 | 3 / 3 | 0.1 | 243.29 |
+| Small | 0.2 | 6 / 6 | 0.2 | 195.16 |
+| Small | 0.4 | 12 / 12 | 0.4 | 257.77 |
+| Large | 0.1 | 3 / 3 | 0.1 | 146.70 |
+| Large | 0.2 | 6 / 6 | 0.2 | 180.73 |
+| Large | 0.4 | 12 / 12 | 0.4 | 146.36 |
+
+Every measured request completed within the 10-second SLO; both raw files report `complete=true`, with zero rejections, failures, timeouts, or generator drops. The local summary's before-load, after-load-before-traffic, post-sweep, and after-cleanup GPU observations were present. Post-sweep samples are explicitly labeled `after_calibration`; they do not measure GPU utilization during traffic. Raw per-model JSON and logs are retained owner-only on the operator machine under `two-gpu-validation-results/20261205T010103Z-3fdd16bf/capacity-calibration/` and on Modal Volume `inference-two-gpu-validation-evidence/20261205T010103Z-3fdd16bf/capacity-calibration/`. The finalized local summary is `two-gpu-validation-results/20261205T010103Z-3fdd16bf/summary-v1.json`.
+
+Limits: this is a successful live validation of the merged D calibration orchestration at low offered rates, not a saturation search or maximum-capacity result. Each percentile is based on only 3, 6, or 12 measured requests. Models ran sequentially, not concurrently. It does not validate adaptive placement, mixed-model contention, the live-placement adapter, or a Rust gateway. Actual billed cost was not measured from this run.
+
 ## Other evidence
 
 - [Static A-D hardware runs](two-gpu-validation-results.md), with commit-specific limitations.
