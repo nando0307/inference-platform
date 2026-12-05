@@ -1,0 +1,279 @@
+//! Local subprocess acceptance client for the Python lifecycle control service.
+use num_bigint::BigUint;
+use rust_control_plane::admission::{Admission, Outcome};
+use rust_control_plane::control_protocol::{Client, Snapshot};
+use rust_control_plane::identity::{ModelId, WorkerId, WorkerIdentity};
+use rust_control_plane::routing::Policy;
+use serde_json::{json, Value};
+use std::future::Future;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::task::{Context, Poll, Waker};
+use std::time::Duration;
+
+fn fail(message: impl std::fmt::Display) -> ! {
+    eprintln!("control acceptance failed: {message}");
+    std::process::exit(2)
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::noop();
+    let mut context = Context::from_waker(waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        match future.as_mut().poll(&mut context) {
+            Poll::Ready(value) => return value,
+            Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+fn build_admission(snapshot: &Snapshot) -> Admission {
+    let identities = snapshot.workers.values().map(|worker| WorkerIdentity {
+        id: WorkerId(worker.id.clone()),
+        model: ModelId(worker.model.clone()),
+        host: "local".into(),
+        gpu_uuid: "GPU-00000000-0000-0000-0000-000000000001".into(),
+        cuda_device: 0,
+        max_sequences: 2,
+        queue_capacity: 2,
+        weight: BigUint::from(1u8),
+    });
+    Admission::new_unsynchronized(identities, Policy::LeastInflight).unwrap_or_else(|e| fail(e))
+}
+
+fn check_status(result: &Value, expected: &str) {
+    if result.get("status").and_then(Value::as_str) != Some(expected) {
+        fail(format!(
+            "unexpected control result for {expected}: {result}"
+        ));
+    }
+}
+
+fn forward(endpoint: &str, model: &str, request_id: &str) -> (u16, usize, Value) {
+    let address = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .unwrap_or_else(|| fail("Python returned a non-loopback endpoint"));
+    let port = address
+        .parse::<u16>()
+        .unwrap_or_else(|_| fail("invalid endpoint port"));
+    let token =
+        std::env::var("WORKER_SMALL_0_TOKEN").unwrap_or_else(|_| fail("missing worker token"));
+    let body = json!({
+        "model": model,
+        "messages": [{"role":"user", "content":"local acceptance"}],
+        "max_tokens": 1,
+        "n": 1,
+        "seed": 0,
+        "top_k": -1,
+        "min_p": 0.0,
+        "presence_penalty": 0.0,
+        "frequency_penalty": 0.0,
+        "repetition_penalty": 1.0,
+        "ignore_eos": false,
+        "min_tokens": 0,
+        "stop_token_ids": [2],
+        "skip_special_tokens": true,
+        "return_token_ids": true,
+        "chat_template_kwargs": {"enable_thinking": false},
+        "stream": false
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap_or_else(|e| fail(e));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap_or_else(|e| fail(e));
+    write!(stream,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAuthorization: Bearer {token}\r\nX-Request-ID: {request_id}\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(), body).unwrap_or_else(|e| fail(e));
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .unwrap_or_else(|e| fail(e));
+    let split = response
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| fail("worker response has no HTTP header terminator"));
+    let headers = std::str::from_utf8(&response[..split]).unwrap_or_else(|e| fail(e));
+    let status = headers
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or_else(|| fail("invalid HTTP status"));
+    let bytes = &response[split + 4..];
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or_else(|| fail("missing Content-Length"));
+    if content_length != bytes.len() {
+        fail("worker HTTP body was truncated or ambiguous");
+    }
+    let value: Value = serde_json::from_slice(bytes).unwrap_or_else(|e| fail(e));
+    if status != 200
+        || value.get("model").and_then(Value::as_str) != Some(model)
+        || value.get("id").and_then(Value::as_str)
+            != Some(format!("chatcmpl-{request_id}").as_str())
+        || value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            != Some("stop")
+        || value
+            .pointer("/usage/total_tokens")
+            .and_then(Value::as_u64)
+            .is_none()
+    {
+        fail("worker response failed the local completion contract");
+    }
+    (status, bytes.len(), value)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() != 6 {
+        fail("usage: control-acceptance SOCKET CONFIG_SHA WORKER MODEL MODE");
+    }
+    let socket = Path::new(&args[1]);
+    let config_sha = args[2].clone();
+    let worker_id = args[3].clone();
+    let model = args[4].clone();
+    let mode = &args[5];
+    let instance = "0123456789abcdef0123456789abcdef".to_owned();
+    let (mut client, snapshot) =
+        Client::connect(socket, instance, config_sha).unwrap_or_else(|e| fail(e));
+    if mode == "owner-probe" {
+        println!("connected to an available lifecycle owner");
+        return;
+    }
+    let admission = build_admission(&snapshot);
+    client.synchronize(&snapshot).unwrap_or_else(|e| fail(e));
+    admission.synchronize(&snapshot).unwrap_or_else(|e| fail(e));
+    let mut last_sequence = snapshot.sequence.parse::<u64>().unwrap_or_else(|e| fail(e));
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    client.ping().unwrap_or_else(|e| fail(e));
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    let request_id = if mode == "failure" {
+        "ffffffffffffffffffffffffffffffff"
+    } else {
+        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    };
+    let worker = snapshot
+        .workers
+        .get(&worker_id)
+        .unwrap_or_else(|| fail("worker missing from snapshot"));
+    if worker.model != model {
+        fail("worker model mismatch");
+    }
+    let reservation = admission
+        .reserve(&ModelId(model.clone()))
+        .unwrap_or_else(|e| fail(e));
+    let generation = reservation.generation().0.to_string();
+    let identity = json!({"worker": worker_id, "request": request_id, "generation": generation});
+    check_status(
+        &client
+            .command("pin", identity.clone())
+            .unwrap_or_else(|e| fail(e)),
+        "pinned",
+    );
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    let prepared = client
+        .command(
+            "prepare",
+            json!({
+                "worker": worker_id,
+                "request": request_id,
+                "generation": generation,
+                "model": model,
+                "messages": [{"role":"user", "content":"local acceptance"}],
+                "max_tokens": 1
+            }),
+        )
+        .unwrap_or_else(|e| fail(e));
+    check_status(&prepared, "prepared");
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    block_on(reservation.wait_ready()).unwrap_or_else(|e| fail(e));
+    let mut reservation = reservation;
+    reservation
+        .mark_possible_dispatch()
+        .unwrap_or_else(|e| fail(e));
+    check_status(
+        &client
+            .command("authorize_dispatch", identity.clone())
+            .unwrap_or_else(|e| fail(e)),
+        "authorized",
+    );
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    if mode == "failure" {
+        // Exit after the authorization boundary without forwarding or releasing either owner.
+        std::process::exit(23);
+    }
+    let endpoint = prepared
+        .get("endpoint")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| fail("missing endpoint"));
+    let (status, body_bytes, _response) = forward(endpoint, &model, request_id);
+    let completed = client.command("complete", json!({
+        "worker": worker_id,
+        "request": request_id,
+        "generation": generation,
+        "outcome": "completed",
+        "evidence": {"kind":"json_eof", "status": status, "request": request_id,
+                     "model": model, "body_bytes": body_bytes, "parser_outcome":"valid_terminal"}
+    })).unwrap_or_else(|e| fail(e));
+    check_status(&completed, "released");
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    if !reservation.release_verified(Outcome::Completed) {
+        fail("Rust reservation did not settle");
+    }
+    if client.command("pin", identity.clone()).is_ok() {
+        fail("settled request ID was reused in the same control session");
+    }
+    let retired = client
+        .command(
+            "retire",
+            json!({"worker": worker_id, "generation": generation}),
+        )
+        .unwrap_or_else(|e| fail(e));
+    check_status(&retired, "retired");
+    if retired.get("next_generation").and_then(Value::as_str) != Some("1") {
+        fail("Python did not acknowledge the proven next generation");
+    }
+    admission
+        .apply_control_events(client.take_events(), &mut last_sequence)
+        .unwrap_or_else(|e| fail(e));
+    let (admission_state, _) = admission.snapshot();
+    let retired_worker = admission_state
+        .0
+        .get(&WorkerId(worker_id.clone()))
+        .unwrap_or_else(|| fail("retired worker disappeared from admission"));
+    if retired_worker.generation.0 != 1
+        || retired_worker.state != rust_control_plane::identity::WorkerState::Starting
+    {
+        fail("Rust admission did not consume Python's retirement event");
+    }
+    check_status(
+        &client
+            .command("close", json!({}))
+            .unwrap_or_else(|e| fail(e)),
+        "closed",
+    );
+    println!("completed request {request_id} with verified JSON EOF");
+}

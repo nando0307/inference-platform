@@ -43,6 +43,7 @@ class WorkerLifecycle:
 
     def __init__(self, manager):
         self.manager = manager
+        self.control_listeners = set()
         # GPU UUIDs are physical resource identities, independent of ports, worker names,
         # pool membership, and host aliases. Lock each resource to cover partial overlap.
         self._resources = sorted({row.gpu_uuid for row in manager.config.workers})
@@ -293,6 +294,25 @@ class WorkerLifecycle:
         return (not self.manager.closing and worker.state == "ready"
                 and worker_id not in self.draining and worker_id not in self.quarantined)
 
+    def publish_control_state(self, worker_id):
+        worker = self.manager.workers.get(worker_id)
+        if worker is None:
+            return
+        record = {"id": worker_id, "model": worker.definition.model,
+                  "generation": str(worker.generation), "state": worker.state,
+                  "accept_new": self._ready(worker_id, worker),
+                  "allow_accepted_dispatch": self._can_finish(worker_id, worker),
+                  "quarantined": worker_id in self.quarantined,
+                  "retired_generations": [str(g) for g in self.generations[worker_id]]}
+        for queue in tuple(self.control_listeners):
+            try:
+                queue.put_nowait(record)
+            except asyncio.QueueFull:
+                while not queue.empty():
+                    queue.get_nowait()
+                    queue.task_done()
+                queue.put_nowait(None)
+
     def _can_finish(self, worker_id, worker):
         # Placement draining fences new pins, while accepted pins retain authority.
         return (not self.manager.closing and worker.state in {"ready", "draining"}
@@ -440,6 +460,7 @@ class WorkerLifecycle:
             self.quarantined.add(worker_id)
             if worker.state == "ready":
                 worker.state = "draining"
+            self.publish_control_state(worker_id)
             task = asyncio.create_task(self._drain_worker(worker_id, worker, generation))
             self._drain_tasks[worker_id] = (generation, task)
         return await asyncio.shield(task)
@@ -481,6 +502,7 @@ class WorkerLifecycle:
                 self.pins.pop(key)
         self.draining.discard(worker_id)
         self.quarantined.discard(worker_id)
+        self.publish_control_state(worker_id)
         return worker.generation
 
     def snapshot(self):

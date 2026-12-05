@@ -203,6 +203,10 @@ class MultiWorkerManager:
     def emit(self, event, worker=None, **fields):
         self.events.append({"timestamp": perf_counter(), "event": event,
                             "worker": worker.definition.id if worker else None, **fields})
+        if worker is not None and event in {
+            "ready", "startup_failed", "cleanup_failed", "unready", "worker_failed"
+        }:
+            self.lifecycle.publish_control_state(worker.definition.id)
         if event in {"startup_failed", "unready", "worker_failed"}:
             logger.warning("worker %s %s %s", worker.definition.id if worker else None,
                            event, " ".join(f"{key}={value}" for key, value in fields.items()))

@@ -1,0 +1,121 @@
+"""Cross-process Rust admission through Python lifecycle to a local HTTP worker."""
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT / "rust-control-plane"
+SMALL_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class GatewayControlSubprocessAcceptance(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        subprocess.run(["cargo", "build", "--locked", "--manifest-path", str(RUST / "Cargo.toml"),
+                        "--bin", "control_acceptance"], cwd=ROOT, check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        cls.client = RUST / "target/debug/control_acceptance"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="gateway-control-e2e-")
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.marker = root / "worker-requests.log"
+        raw = json.loads((ROOT / "configs/serving-d.json").read_text())
+        for worker in raw["workers"]:
+            worker["endpoint"] = f"http://127.0.0.1:{free_port()}"
+        self.config_path = root / "serving.json"
+        self.config_bytes = (json.dumps(raw, separators=(",", ":")) + "\n").encode()
+        self.config_path.write_bytes(self.config_bytes)
+        self.socket_path = root / "control.sock"
+        self.env = os.environ.copy()
+        self.env.update({
+            "PYTHONPATH": str(ROOT),
+            "XDG_STATE_HOME": str(root / "state"),
+            "WORKER_SMALL_0_TOKEN": "test-service-secret",
+            "WORKER_LARGE_0_TOKEN": "test-service-secret-large",
+            "GATEWAY_CONTROL_WORKER_MARKER": str(self.marker),
+        })
+        self.service = subprocess.Popen(
+            [os.environ.get("PYTHON", "python3"), str(ROOT / "tests/gateway_control_service_fixture.py"),
+             str(self.config_path), str(self.socket_path)], cwd=ROOT, env=self.env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True)
+        self.addCleanup(self.stop_service)
+        ready_path = Path(str(self.socket_path) + ".ready")
+        deadline = time.monotonic() + 30
+        while not ready_path.exists() and self.service.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not ready_path.exists():
+            os.killpg(self.service.pid, signal.SIGKILL)
+            _out, err = self.service.communicate(timeout=5)
+            self.fail(f"Python service fixture did not become ready; stderr={err}")
+        ready = self.service.stdout.readline()
+        self.assertTrue(ready, "Python lifecycle fixture exited before readiness.")
+        self.assertTrue(json.loads(ready)["ready"])
+
+    def run_client(self, mode):
+        return subprocess.run(
+            [str(self.client), str(self.socket_path), hashlib.sha256(self.config_bytes).hexdigest(),
+             "small-0", SMALL_MODEL, mode], cwd=ROOT, env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+
+    def stop_service(self):
+        if self.service.poll() is None:
+            try:
+                self.service.stdin.write("stop\n")
+                self.service.stdin.flush()
+                self.service.wait(timeout=30)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                os.killpg(self.service.pid, signal.SIGKILL)
+                self.service.wait()
+        _stdout, stderr = self.service.communicate()
+        for stream in (self.service.stdin, self.service.stdout, self.service.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+        if self.service.returncode not in (0, None):
+            self.fail(f"Python lifecycle fixture failed: {stderr}")
+
+    def test_authorized_dispatch_reaches_worker_once_and_settles_both_owners(self):
+        result = self.run_client("complete")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verified JSON EOF", result.stdout)
+        self.assertEqual(self.marker.read_text().splitlines(), ["eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"])
+
+    def test_gateway_death_after_authorization_retains_pin_until_proven_retirement(self):
+        result = self.run_client("failure")
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertFalse(self.marker.exists(), "worker received bytes before a forwarding step")
+
+        # The failed owner cannot be replaced while the authorized pin is uncertain.
+        rejected = None
+        for _ in range(50):
+            rejected = self.run_client("owner-probe")
+            if rejected.returncode != 0:
+                break
+            time.sleep(0.02)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stdout)
+
+        self.service.stdin.write("recover\n")
+        self.service.stdin.flush()
+        recovered = json.loads(self.service.stdout.readline())
+        self.assertEqual(recovered["recovered_generation"], 1)
+        self.assertEqual(recovered["pins"], 0)
+        self.assertEqual(recovered["quarantined"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
