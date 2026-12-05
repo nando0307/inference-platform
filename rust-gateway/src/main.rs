@@ -312,6 +312,7 @@ impl App {
                 return control_error(f, &id, "pin failed");
             }
             _ => {
+                self.control.fence().await;
                 self.retain_uncertain(&mut owner).await;
                 return error_value(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -345,12 +346,8 @@ impl App {
                     return control_error(f, &id, "preparation failed");
                 }
                 _ => {
-                    if !self
-                        .release_before_dispatch(&mut owner, Outcome::Timeout)
-                        .await
-                    {
-                        self.retain_uncertain(&mut owner).await;
-                    }
+                    self.control.fence().await;
+                    self.retain_uncertain(&mut owner).await;
                     return error_value(
                         StatusCode::GATEWAY_TIMEOUT,
                         "request_timeout",
@@ -464,6 +461,7 @@ impl App {
                 return control_error(f, &id, "dispatch authorization failed");
             }
             _ => {
+                self.control.fence().await;
                 self.retain_uncertain(&mut owner).await;
                 return error_value(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -591,10 +589,15 @@ impl App {
         let evidence = json!({"kind":if terminal_frames.is_some(){"sse_eof"}else{"json_eof"},"status":upstream_status,"request":id,"model":request.model,"body_bytes":body_bytes,"parser_outcome":"valid_terminal"});
         let complete = json!({"worker":worker,"request":id,"generation":generation.to_string(),"outcome":"completed","evidence":evidence});
         let completion_ack = self.control.command("complete", complete);
-        let completion_result = tokio::time::timeout_at(deadline, completion_ack).await;
+        let completion_result = if stream_frames.is_some() {
+            Ok(completion_ack.await)
+        } else {
+            tokio::time::timeout_at(deadline, completion_ack).await
+        };
         match completion_result {
             Ok(Ok(value)) if value.get("status").and_then(Value::as_str) == Some("released") => {}
             _ => {
+                self.control.fence().await;
                 if stream_frames.is_some() {
                     self.metrics
                         .stream_control_failures
@@ -649,9 +652,33 @@ impl App {
             owner.queue_wait_ms,
         );
         tracing::info!(request_id=%id,worker=%worker,generation,phase="settled",outcome="completed",duration_ms=owner.admitted.elapsed().as_millis() as u64,"request settled");
+        if stream_frames.is_some() && tokio::time::Instant::now() >= deadline {
+            self.metrics
+                .stream_service_timeouts
+                .fetch_add(1, Ordering::Relaxed);
+            if stream_start.is_none() {
+                let _ = tokio::time::timeout(
+                    api::RESPONSE_WRITE_BUDGET,
+                    stream_frames.as_ref().unwrap().send(bytes::Bytes::from(format!(
+                        "data: {}\n\n",
+                        json!({"error":{"code":"request_timeout","message":"The request exceeded its deadline.","request_id":id}})
+                    ))),
+                ).await;
+            }
+            return error_value(
+                StatusCode::GATEWAY_TIMEOUT,
+                "request_timeout",
+                "Request deadline expired.",
+                &id,
+            );
+        }
         if let (Some(frames), Some(terminal)) = (&stream_frames, terminal_frames) {
-            let write_deadline = tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET;
+            let write_deadline = deadline.min(tokio::time::Instant::now() + api::RESPONSE_WRITE_BUDGET);
             for frame in terminal {
+                if tokio::time::Instant::now() >= deadline {
+                    self.metrics.stream_service_timeouts.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
                 match tokio::time::timeout_at(
                     write_deadline,
                     frames.send(bytes::Bytes::from(frame)),

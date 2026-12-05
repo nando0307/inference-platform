@@ -78,7 +78,7 @@ class AcceptanceControlServer(ControlServer):
         if name == "complete" and os.environ.get("GATEWAY_CONTROL_DELAY_COMPLETE"):
             marker = Path(os.environ["GATEWAY_CONTROL_STREAM_HOLD"]) / "complete-ack-pending"
             marker.touch()
-            await asyncio.sleep(1)
+            await asyncio.sleep(3 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 1)
         if name == "authorize_dispatch":
             marker = os.environ.get("GATEWAY_CONTROL_ORDER_MARKER")
             if marker:

@@ -62,7 +62,8 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
             "GATEWAY_CONTROL_ORDER_MARKER": str(self.order_marker),
             "GATEWAY_CONTROL_STREAM_HOLD": str(self.stream_hold),
             "GATEWAY_CONTROL_STREAM_CHUNKED": "1" if self._testMethodName == "test_streaming_delivers_text_before_worker_terminal_and_settles" else "",
-            "GATEWAY_CONTROL_DELAY_COMPLETE": "1" if self._testMethodName == "test_streaming_delivers_text_before_worker_terminal_and_settles" else "",
+            "GATEWAY_CONTROL_LATE_COMPLETE": "1" if self._testMethodName == "test_late_completion_ack_settles_without_success_frames" else "",
+            "GATEWAY_CONTROL_DELAY_COMPLETE": "1" if self._testMethodName in ("test_streaming_delivers_text_before_worker_terminal_and_settles", "test_late_completion_ack_settles_without_success_frames") else "",
             "GATEWAY_CONTROL_WORKER_INVALID": "missing_choice" if self._testMethodName == "test_invalid_worker_response_keeps_ownership_until_retirement" else "",
             "GATEWAY_CONTROL_STREAM_INVALID": (
                 "wrong_model" if self._testMethodName == "test_stream_invalid_after_text_errors_without_done_and_keeps_ownership"
@@ -256,6 +257,37 @@ class RustGatewayHttpAcceptance(unittest.TestCase):
         self.assertEqual(metrics["streaming"]["started"], 2)
         self.assertEqual(metrics["streaming"]["settled"], 2)
         self.assertEqual(metrics["streaming"]["bodies_with_terminal_sequence_produced"], 2)
+
+    def test_late_completion_ack_settles_without_success_frames(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=130)
+        body = json.dumps({"model": SMALL, "messages": [{"role": "user", "content": "late acknowledgement"}],
+                           "max_tokens": 1, "stream": True}).encode()
+        connection.request("POST", "/v1/chat/completions", body=body, headers={
+            "Content-Type": "application/json", "Authorization": "Bearer public-api-secret"})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        self.assertIn(b'"content":"ok"', response.readline())
+        self.assertEqual(response.readline(), b"\n")
+        deadline = time.monotonic() + 5
+        while not (self.stream_hold / "started").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue((self.stream_hold / "started").exists())
+        time.sleep(118)
+        (self.stream_hold / "release").write_text("release", encoding="utf-8")
+        output = response.read()
+        connection.close()
+        self.assertIn(b'"code":"request_timeout"', output)
+        self.assertNotIn(b'"finish_reason":"stop"', output)
+        self.assertNotIn(b'"completion_tokens":1', output)
+        self.assertNotIn(b"data: [DONE]", output)
+        request = Request(self.base + "/metrics", headers={"authorization": "Bearer public-api-secret"})
+        with urlopen(request, timeout=5) as result:
+            metrics = json.loads(result.read())
+        self.assertEqual(metrics["uncertain_requests"], 0)
+        self.assertEqual(metrics["workers"]["small-0"]["active"], 0)
+        self.assertEqual(metrics["streaming"]["settled"], 1)
+        with urlopen(self.base + "/ready", timeout=5) as result:
+            self.assertEqual(result.status, 200)
 
     def test_stream_invalid_after_text_errors_without_done_and_keeps_ownership(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
