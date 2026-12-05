@@ -11,6 +11,7 @@ pub struct Generation(pub u64);
 pub enum WorkerState {
     Starting,
     Ready,
+    Draining,
     Unavailable,
     Stopped,
     CleanupFailed,

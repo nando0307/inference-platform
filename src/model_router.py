@@ -713,9 +713,27 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None,
                     manager.start()
                 else:
                     await manager.start()
+                control_server = None
                 try:
+                    control_path = os.environ.get("INFERENCE_CONTROL_SOCKET")
+                    if control_path:
+                        if config is None or mode != "local":
+                            raise RuntimeError("Control integration requires a local managed worker config.")
+                        from .gateway_control import ControlServer
+                        config_path = os.environ.get("MULTI_GPU_CONFIG")
+                        if not config_path:
+                            raise RuntimeError("MULTI_GPU_CONFIG is required for control integration.")
+                        from .serving_config import load_config
+                        if load_config(config_path) != config:
+                            raise RuntimeError("Control config differs from the worker manager config.")
+                        with open(config_path, "rb") as config_file:
+                            config_bytes = config_file.read()
+                        control_server = ControlServer(manager, control_path, config_bytes)
+                        await control_server.start()
                     yield
                 finally:
+                    if control_server is not None:
+                        await control_server.close()
                     await manager.shutdown()
         finally:
             app.state.auth_token = None

@@ -19,6 +19,8 @@ pub struct WorkerRecord {
     pub active: HashSet<u64>,
     pub queue: std::collections::VecDeque<u64>,
     pub counters: Counters,
+    pub accept_new: bool,
+    pub allow_accepted_dispatch: bool,
 }
 impl WorkerRecord {
     pub fn inflight(&self) -> usize {
@@ -26,6 +28,7 @@ impl WorkerRecord {
     }
     pub fn candidate(&self) -> Option<Candidate> {
         (self.state == WorkerState::Ready
+            && self.accept_new
             && (self.active.len() < self.identity.max_sequences
                 || self.queue.len() < self.identity.queue_capacity))
             .then(|| Candidate {
@@ -64,6 +67,8 @@ impl Registry {
                         active: HashSet::new(),
                         queue: Default::default(),
                         counters: Counters::default(),
+                        accept_new: true,
+                        allow_accepted_dispatch: true,
                     },
                 )
                 .is_some()

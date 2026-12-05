@@ -1,0 +1,77 @@
+"""Small HTTP worker process used by the Python/Rust control acceptance test."""
+import json
+import sys
+import os
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+port = int(sys.argv[1])
+model = sys.argv[2]
+token_env = sys.argv[3]
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            result = b'{"status":"ok"}'
+        elif self.path == "/v1/models":
+            result = json.dumps({"data": [{"id": model}]}).encode()
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
+
+    def do_POST(self):
+        length = int(self.headers.get("content-length", "0"))
+        request = json.loads(self.rfile.read(length))
+        expected_token = os.environ.get(token_env)
+        if (self.path != "/v1/chat/completions" or request.get("model") != model
+                or request.get("stop_token_ids") != [7]
+                or request.get("temperature") != 0 or request.get("top_p") != 1
+                or self.headers.get("authorization") != f"Bearer {expected_token}"):
+            self.send_error(400)
+            return
+        result = {
+            "id": "chatcmpl-" + self.headers.get("x-request-id", "missing"),
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "prompt_token_ids": [11],
+        }
+        invalid = os.environ.get("GATEWAY_CONTROL_WORKER_INVALID")
+        if invalid == "missing_choice":
+            result["choices"] = [{"finish_reason": "stop"}]
+        elif invalid == "reasoning":
+            result["choices"][0]["message"]["reasoning_content"] = "hidden"
+        elif invalid == "inconsistent_usage":
+            result["usage"]["completion_tokens"] = 0
+        result = json.dumps(result)
+        if invalid == "duplicate":
+            result = result.replace('"object": "chat.completion"', '"object": "chat.completion", "object": "chat.completion"')
+        result = result.encode()
+        self.server.received = getattr(self.server, "received", 0) + 1
+        marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
+        if marker:
+            with open(marker, "a", encoding="utf-8") as evidence:
+                evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
+                                           "request": request}) + "\n")
+        if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
+            time.sleep(6)
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
+
+    def log_message(self, *_args):
+        pass
+
+
+ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()

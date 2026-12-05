@@ -89,7 +89,10 @@ fn finish(
             .into_iter()
             .flat_map(HashMap::into_values),
     );
-    if active && w.state == WorkerState::Ready {
+    if active
+        && matches!(w.state, WorkerState::Ready | WorkerState::Draining)
+        && w.allow_accepted_dispatch
+    {
         while w.active.len() < w.identity.max_sequences {
             let Some(next) = w.queue.pop_front() else {
                 break;
@@ -112,6 +115,15 @@ fn wake_all(wakers: Vec<Waker>) {
     }
 }
 impl Admission {
+    /// Construct a fail-closed registry that cannot reserve until Python's snapshot is applied.
+    pub fn new_unsynchronized(
+        identities: impl IntoIterator<Item = WorkerIdentity>,
+        policy: Policy,
+    ) -> Result<Self, Error> {
+        let admission = Self::new(identities, policy)?;
+        admission.stop_accepting();
+        Ok(admission)
+    }
     pub fn new(
         identities: impl IntoIterator<Item = WorkerIdentity>,
         policy: Policy,
@@ -187,6 +199,162 @@ impl Admission {
             possible_dispatch: false,
         })
     }
+    /// Apply Python's authoritative initial state before the native gateway accepts traffic.
+    pub fn synchronize(&self, snapshot: &crate::control_protocol::Snapshot) -> Result<(), Error> {
+        let mut state = self.inner.lock().expect("admission state poisoned");
+        state.registry.accepting = false;
+        if state.registry.workers.len() != snapshot.workers.len()
+            || state.registry.workers.values().any(|w| w.inflight() != 0)
+        {
+            return Err(Error::Config(
+                "Snapshot does not match a quiescent worker registry".into(),
+            ));
+        }
+        for (id, incoming) in &snapshot.workers {
+            let worker = state
+                .registry
+                .workers
+                .get_mut(&WorkerId(id.clone()))
+                .ok_or_else(|| Error::Config("Snapshot contains an unknown worker".into()))?;
+            if worker.identity.model.0 != incoming.model {
+                return Err(Error::Config("Snapshot model identity mismatch".into()));
+            }
+            let generation = crate::control_protocol::parse_counter(&incoming.generation, true)
+                .ok_or_else(|| Error::Config("Snapshot generation is invalid".into()))?;
+            worker.generation = Generation(generation);
+            worker.accept_new = incoming.accept_new;
+            worker.allow_accepted_dispatch = incoming.allow_accepted_dispatch;
+            worker.state = match incoming.state.as_str() {
+                "ready" if incoming.accept_new => WorkerState::Ready,
+                "draining" => WorkerState::Draining,
+                "starting" => WorkerState::Starting,
+                "stopped" => WorkerState::Stopped,
+                "cleanup_failed" => WorkerState::CleanupFailed,
+                "unavailable" => WorkerState::Unavailable,
+                _ => return Err(Error::Config("Snapshot lifecycle flags are invalid".into())),
+            };
+        }
+        state.registry.accepting = true;
+        Ok(())
+    }
+    /// Apply an ordered authoritative lifecycle update. Sequence gaps fail closed.
+    pub fn apply_worker_event(
+        &self,
+        sequence: u64,
+        expected_sequence: u64,
+        worker_id: &str,
+        incoming: &crate::control_protocol::WorkerSnapshot,
+    ) -> Result<(), Error> {
+        if sequence
+            != expected_sequence
+                .checked_add(1)
+                .ok_or_else(|| Error::Config("Lifecycle sequence exhausted".into()))?
+        {
+            self.stop_accepting();
+            return Err(Error::Config("Lifecycle event sequence gap".into()));
+        }
+        let mut state = self.inner.lock().expect("admission state poisoned");
+        let worker = state
+            .registry
+            .workers
+            .get_mut(&WorkerId(worker_id.to_owned()))
+            .ok_or(Error::NotReady)?;
+        let generation = crate::control_protocol::parse_counter(&incoming.generation, true)
+            .ok_or_else(|| Error::Config("Lifecycle generation invalid".into()))?;
+        if generation != worker.generation.0 {
+            let expected_next = worker
+                .generation
+                .0
+                .checked_add(1)
+                .ok_or_else(|| Error::Config("Worker generation exhausted".into()))?;
+            if generation != expected_next
+                || !incoming.retired_generations.iter().any(|value| {
+                    crate::control_protocol::parse_counter(value, true) == Some(worker.generation.0)
+                })
+            {
+                state.registry.accepting = false;
+                return Err(Error::StaleGeneration);
+            }
+            let old_generation = worker.generation;
+            let next_state = match incoming.state.as_str() {
+                "ready" => WorkerState::Ready,
+                "draining" => WorkerState::Draining,
+                "starting" => WorkerState::Starting,
+                "stopped" => WorkerState::Stopped,
+                "cleanup_failed" => WorkerState::CleanupFailed,
+                "unavailable" => WorkerState::Unavailable,
+                _ => return Err(Error::Config("Lifecycle state invalid".into())),
+            };
+            drop(state);
+            self.advance_generation(&WorkerId(worker_id.to_owned()), old_generation)?;
+            let mut state = self.inner.lock().expect("admission state poisoned");
+            let worker = state
+                .registry
+                .workers
+                .get_mut(&WorkerId(worker_id.to_owned()))
+                .ok_or(Error::NotReady)?;
+            worker.generation = Generation(generation);
+            worker.accept_new = incoming.accept_new;
+            worker.allow_accepted_dispatch = incoming.allow_accepted_dispatch;
+            worker.state = next_state;
+            return Ok(());
+        }
+        worker.accept_new = incoming.accept_new;
+        worker.allow_accepted_dispatch = incoming.allow_accepted_dispatch;
+        worker.state = match incoming.state.as_str() {
+            "ready" => WorkerState::Ready,
+            "draining" => WorkerState::Draining,
+            "starting" => WorkerState::Starting,
+            "stopped" => WorkerState::Stopped,
+            "cleanup_failed" => WorkerState::CleanupFailed,
+            "unavailable" => WorkerState::Unavailable,
+            _ => return Err(Error::Config("Lifecycle state invalid".into())),
+        };
+        let notify: Vec<_> = if !worker.allow_accepted_dispatch
+            || !matches!(worker.state, WorkerState::Ready | WorkerState::Draining)
+        {
+            worker
+                .active
+                .iter()
+                .chain(worker.queue.iter())
+                .copied()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let wake = notify
+            .into_iter()
+            .filter_map(|id| state.waiters.remove(&id))
+            .flat_map(HashMap::into_values)
+            .collect();
+        drop(state);
+        wake_all(wake);
+        Ok(())
+    }
+    /// Apply every socket event in wire order before processing the next command result.
+    pub fn apply_control_events(
+        &self,
+        events: impl IntoIterator<Item = crate::control_protocol::LifecycleEvent>,
+        last_sequence: &mut u64,
+    ) -> Result<(), Error> {
+        for event in events {
+            let sequence = match crate::control_protocol::parse_counter(&event.sequence, false) {
+                Some(sequence) => sequence,
+                None => {
+                    self.stop_accepting();
+                    return Err(Error::Config("Lifecycle sequence invalid".into()));
+                }
+            };
+            if let Err(error) =
+                self.apply_worker_event(sequence, *last_sequence, &event.worker.id, &event.worker)
+            {
+                self.stop_accepting();
+                return Err(error);
+            }
+            *last_sequence = sequence;
+        }
+        Ok(())
+    }
     /// Caller supplies the generation observed before external health/lifecycle work.
     /// Repeated or stale updates cannot resurrect a worker or an old reservation.
     pub fn set_state(
@@ -211,8 +379,12 @@ impl Admission {
             return Err(Error::StaleGeneration);
         }
         w.state = next;
+        w.accept_new = next == WorkerState::Ready;
+        if next != WorkerState::Draining {
+            w.allow_accepted_dispatch = next == WorkerState::Ready;
+        }
         let mut notify = Vec::new();
-        if next != WorkerState::Ready {
+        if !matches!(next, WorkerState::Ready | WorkerState::Draining) {
             while let Some(id) = w.queue.pop_front() {
                 count(&mut w.counters, Outcome::Failed);
                 notify.push(id);
@@ -260,6 +432,8 @@ impl Admission {
         }
         w.state = WorkerState::Starting;
         w.generation = next;
+        w.accept_new = false;
+        w.allow_accepted_dispatch = false;
         let wake = notify
             .into_iter()
             .filter_map(|id| state.waiters.remove(&id))
@@ -338,7 +512,11 @@ impl Reservation {
         if w.generation != self.generation {
             return Err(Error::StaleGeneration);
         }
-        if self.released || w.state != WorkerState::Ready || !w.active.contains(&self.id) {
+        if self.released
+            || !w.allow_accepted_dispatch
+            || !matches!(w.state, WorkerState::Ready | WorkerState::Draining)
+            || !w.active.contains(&self.id)
+        {
             return Err(Error::NotReady);
         }
         Ok(())
@@ -364,7 +542,12 @@ impl Reservation {
                     None => Some(Err(Error::NotReady)),
                     Some(w) if w.generation != generation => Some(Err(Error::StaleGeneration)),
                     Some(_) if released => Some(Err(Error::NotReady)),
-                    Some(w) if w.state != WorkerState::Ready => Some(Err(Error::NotReady)),
+                    Some(w)
+                        if !w.allow_accepted_dispatch
+                            || !matches!(w.state, WorkerState::Ready | WorkerState::Draining) =>
+                    {
+                        Some(Err(Error::NotReady))
+                    }
                     Some(w) if w.active.contains(&waiting.reservation) => Some(Ok(())),
                     Some(w) if !w.queue.contains(&waiting.reservation) => {
                         Some(Err(Error::NotReady))
