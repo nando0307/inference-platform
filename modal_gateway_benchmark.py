@@ -1,8 +1,8 @@
 """Run the matched six-arm Python/Rust gateway comparison on one Modal T4:2 host.
 
 The local entrypoint requires the exact text ``RUN-T4-COMPARISON`` before it
-starts the paid allocation. The remote function then runs the entire comparison
-inside one container so all arms share the same observed GPUs and config bytes.
+starts a GPU Sandbox. The Sandbox runs the comparison inside one container so
+all arms share the same observed GPUs and config bytes.
 """
 
 import hashlib
@@ -71,6 +71,7 @@ image = (
     .add_local_dir(ROOT, str(CONTAINER_PROJECT_ROOT), copy=True,
                    ignore=lambda path: _ignore_source_path(Path(path)))
     .add_local_python_source("modal_hf_cache")
+    .uv_pip_install("modal")
     .apt_install("curl", "build-essential")
     .run_commands(
         "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain " + RUST_VERSION,
@@ -463,14 +464,25 @@ def _run_comparison(source_commit):
             "comparison": summary.get("comparison")}
 
 
-@app.function(image=image, gpu="T4:2", cpu=4, memory=8192, max_containers=1,
-              min_containers=0, scaledown_window=2, timeout=APP_TIMEOUT_SECONDS + 58,
-              retries=0, volumes={"/opt/huggingface": cache_volume,
-                                  "/opt/validation-runs": result_volume})
 def benchmark(source_commit: str, approval: str):
     if approval != "RUN-T4-COMPARISON":
         raise ValueError("Comparison not approved.")
-    return _run_comparison(source_commit)
+    sandbox = modal.Sandbox.create(
+        "python", "-c",
+        "import json, sys; from modal_gateway_benchmark import _run_comparison; "
+        "print(json.dumps(_run_comparison(sys.argv[1])))",
+        source_commit, app=app, image=image, gpu="T4:2", cpu=4, memory=8192,
+        timeout=APP_TIMEOUT_SECONDS + 58,
+        volumes={"/opt/huggingface": cache_volume, "/opt/validation-runs": result_volume},
+    )
+    try:
+        output = sandbox.stdout.read()
+        sandbox.wait()
+        if sandbox.poll() != 0:
+            raise RuntimeError("Comparison Sandbox failed; inspect its logs and result Volume.")
+        return json.loads(output)
+    finally:
+        sandbox.terminate()
 
 
 @app.local_entrypoint()
@@ -485,4 +497,4 @@ def main():
     if status.strip():
         raise SystemExit("Refusing to benchmark a dirty source tree. Commit or remove local changes first.")
     source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    print(json.dumps(benchmark.remote(source_commit, approval), indent=2, sort_keys=True))
+    print(json.dumps(benchmark(source_commit, approval), indent=2, sort_keys=True))

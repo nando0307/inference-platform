@@ -23,9 +23,9 @@ def load_runner():
 
     modal.Image = Image
     modal.App = lambda name: types.SimpleNamespace(
-        function=lambda **kwargs: lambda function: function,
         local_entrypoint=lambda: lambda function: function,
     )
+    modal.Sandbox = types.SimpleNamespace(create=Mock())
     modal.Volume = types.SimpleNamespace(
         from_name=lambda *args, **kwargs: types.SimpleNamespace(commit=lambda: None))
     saved = sys.modules.get("modal")
@@ -92,48 +92,49 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             self.assertEqual(digest, runner.hashlib.sha256(raw).hexdigest())
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
-    def test_nonapproval_exits_before_calling_modal(self):
-        remote = Mock()
-        original = runner.benchmark
-        runner.benchmark = types.SimpleNamespace(remote=remote)
-        try:
-            with patch.object(builtins, "input", return_value="no"):
-                with self.assertRaisesRegex(SystemExit, "not started"):
-                    runner.main()
-            remote.assert_not_called()
-        finally:
-            runner.benchmark = original
+    def test_direct_admission_rejects_wrong_and_whitespace_approval_without_gpu(self):
+        with patch.object(runner.modal.Sandbox, "create") as create:
+            for approval in ("no", " RUN-T4-COMPARISON", "RUN-T4-COMPARISON "):
+                with self.subTest(approval=approval), self.assertRaisesRegex(ValueError, "not approved"):
+                    runner.benchmark("commit", approval)
+            create.assert_not_called()
 
-    def test_whitespace_wrapped_approval_exits_before_calling_modal(self):
-        remote = Mock()
-        original = runner.benchmark
-        runner.benchmark = types.SimpleNamespace(remote=remote)
-        try:
-            with patch.object(builtins, "input", return_value=" RUN-T4-COMPARISON "):
-                with self.assertRaisesRegex(SystemExit, "not started"):
-                    runner.main()
-            remote.assert_not_called()
-        finally:
-            runner.benchmark = original
+    def test_local_prompt_rejects_wrong_and_whitespace_approval_without_gpu(self):
+        with patch.object(runner.modal.Sandbox, "create") as create:
+            for approval in ("no", " RUN-T4-COMPARISON", "RUN-T4-COMPARISON "):
+                with self.subTest(approval=approval), patch.object(builtins, "input", return_value=approval):
+                    with self.assertRaisesRegex(SystemExit, "not started"):
+                        runner.main()
+            create.assert_not_called()
 
-    def test_direct_remote_entry_rejects_wrong_approval_before_allocation(self):
-        with patch.object(runner, "_run_comparison") as run:
-            with self.assertRaisesRegex(ValueError, "not approved"):
-                runner.benchmark("commit", " RUN-T4-COMPARISON ")
-            run.assert_not_called()
+    def test_exact_approval_creates_one_gpu_sandbox_and_returns_status(self):
+        sandbox = Mock()
+        sandbox.stdout.read.return_value = '{"run_id":"example","status":"completed"}'
+        sandbox.poll.return_value = 0
+        with patch.object(runner.modal.Sandbox, "create", return_value=sandbox) as create:
+            result = runner.benchmark("commit", "RUN-T4-COMPARISON")
+        self.assertEqual(result, {"run_id": "example", "status": "completed"})
+        self.assertEqual(create.call_count, 1)
+        self.assertEqual(create.call_args.args[-1], "commit")
+        self.assertEqual(create.call_args.kwargs["gpu"], "T4:2")
+        sandbox.wait.assert_called_once_with()
+        sandbox.poll.assert_called_once_with()
+        sandbox.terminate.assert_called_once_with()
+
+    def test_local_approval_passes_exact_phrase_to_admission(self):
+        with patch.object(builtins, "input", return_value="RUN-T4-COMPARISON"), \
+                patch.object(runner.subprocess, "check_output", side_effect=["", "commit\n"]), \
+                patch.object(runner, "benchmark", return_value={"status": "completed"}) as admit:
+            runner.main()
+        admit.assert_called_once_with("commit", "RUN-T4-COMPARISON")
 
     def test_dirty_checkout_exits_before_calling_modal(self):
-        remote = Mock()
-        original = runner.benchmark
-        runner.benchmark = types.SimpleNamespace(remote=remote)
-        try:
-            with patch.object(builtins, "input", return_value="RUN-T4-COMPARISON"), \
-                    patch.object(runner.subprocess, "check_output", return_value=" M tracked.py\n"):
-                with self.assertRaisesRegex(SystemExit, "dirty source tree"):
-                    runner.main()
-            remote.assert_not_called()
-        finally:
-            runner.benchmark = original
+        with patch.object(runner.modal.Sandbox, "create") as create, \
+                patch.object(builtins, "input", return_value="RUN-T4-COMPARISON"), \
+                patch.object(runner.subprocess, "check_output", return_value=" M tracked.py\n"):
+            with self.assertRaisesRegex(SystemExit, "dirty source tree"):
+                runner.main()
+            create.assert_not_called()
 
 
 if __name__ == "__main__":
