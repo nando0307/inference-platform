@@ -467,7 +467,9 @@ def _run_comparison(source_commit):
               min_containers=0, scaledown_window=2, timeout=APP_TIMEOUT_SECONDS + 58,
               retries=0, volumes={"/opt/huggingface": cache_volume,
                                   "/opt/validation-runs": result_volume})
-def benchmark(source_commit: str):
+def benchmark(source_commit: str, approval: str):
+    if approval != "RUN-T4-COMPARISON":
+        raise ValueError("Comparison not approved.")
     return _run_comparison(source_commit)
 
 
@@ -476,10 +478,11 @@ def main():
     print("This run allocates T4:2, 4 CPU, and 8 GiB RAM for up to 3 hours.")
     print("It performs six 15-minute measured replays plus startup, warmups, and cleanup.")
     print("Review Modal workspace budget and current rates before continuing.")
-    if input("Type RUN-T4-COMPARISON to approve this exact allocation: ").strip() != "RUN-T4-COMPARISON":
+    approval = input("Type RUN-T4-COMPARISON to approve this exact allocation: ")
+    if approval != "RUN-T4-COMPARISON":
         raise SystemExit("Comparison not started.")
     status = subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True)
     if status.strip():
         raise SystemExit("Refusing to benchmark a dirty source tree. Commit or remove local changes first.")
     source_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    print(json.dumps(benchmark.remote(source_commit), indent=2, sort_keys=True))
+    print(json.dumps(benchmark.remote(source_commit, approval), indent=2, sort_keys=True))

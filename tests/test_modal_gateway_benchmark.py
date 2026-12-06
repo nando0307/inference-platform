@@ -104,6 +104,24 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
         finally:
             runner.benchmark = original
 
+    def test_whitespace_wrapped_approval_exits_before_calling_modal(self):
+        remote = Mock()
+        original = runner.benchmark
+        runner.benchmark = types.SimpleNamespace(remote=remote)
+        try:
+            with patch.object(builtins, "input", return_value=" RUN-T4-COMPARISON "):
+                with self.assertRaisesRegex(SystemExit, "not started"):
+                    runner.main()
+            remote.assert_not_called()
+        finally:
+            runner.benchmark = original
+
+    def test_direct_remote_entry_rejects_wrong_approval_before_allocation(self):
+        with patch.object(runner, "_run_comparison") as run:
+            with self.assertRaisesRegex(ValueError, "not approved"):
+                runner.benchmark("commit", " RUN-T4-COMPARISON ")
+            run.assert_not_called()
+
     def test_dirty_checkout_exits_before_calling_modal(self):
         remote = Mock()
         original = runner.benchmark
