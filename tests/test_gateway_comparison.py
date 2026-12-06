@@ -60,7 +60,7 @@ class GatewayComparisonTests(unittest.TestCase):
                 "scheduled_offset_s": record["scheduled_offset_s"],
                 "scheduled_arrival_offset_s": record["scheduled_offset_s"],
                 "actual_submit_offset_s": record["scheduled_offset_s"] + .01,
-                "scheduling_delay_ms": 10, "status": "success", "http_status": 200,
+                "scheduling_delay_ms": 10, "status": "success", "http_status": 200, "error_code": None,
                 "completion_ms": latency, "completion_offset_s": record["scheduled_offset_s"] + .01 + latency / 1000,
                 "first_text_ms": 50 if stream else None, "first_text_offset_s": record["scheduled_offset_s"] + .06 if stream else None,
                 "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
@@ -99,7 +99,7 @@ class GatewayComparisonTests(unittest.TestCase):
                                                                   "uvicorn": None, "torch": None, "vllm": None}},
                     "endpoint_snapshots": {"pre": snapshot, "post": snapshot,
                         "pre_ready": True, "post_ready": True, "post_ownership_clear": True,
-                        "warmups": [{"model": SMALL, "status": "success"} for _ in range(3)]},
+                        "warmups": [{"model": SMALL, "status": "success", "http_status": 200} for _ in range(3)]},
                     "client_limited": limited, "complete": complete,
                     "status": "complete" if complete else "incomplete",
                     "incomplete_reason": "client_limited" if limited else None}
@@ -120,6 +120,66 @@ class GatewayComparisonTests(unittest.TestCase):
         sse = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "sse")
         self.assertEqual(sse["python"]["streamed_first_text_latency_ms"]["n"], 1)
         self.assertIsNone(next(row for row in groups if row["traffic"] == "json")["python"]["streamed_first_text_latency_ms"]["p50"])
+
+    def test_warmups_require_validated_http_success(self):
+        run = self.rust_paths[0].with_suffix(".run.json")
+        original = json.loads(run.read_text())
+        for status, http_status in (("success", 503), ("error", 200)):
+            with self.subTest(status=status, http_status=http_status):
+                metadata = json.loads(json.dumps(original))
+                metadata["endpoint_snapshots"]["warmups"][0].update(status=status, http_status=http_status)
+                run.write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("warmup_metadata_invalid" in reason for reason in report["eligibility_reasons"]))
+                self.assertEqual(report["pairs"][0]["rust"]["metadata"]["endpoint_snapshots"]["warmups"][0]["http_status"], http_status)
+        run.write_text(json.dumps(original))
+        self.assertTrue(self._report()["comparison_eligible"])
+
+    def test_replay_settings_require_positive_client_limits_and_drain_timeout(self):
+        paths = self.python_paths + self.rust_paths
+        originals = {path.with_suffix(".run.json"): path.with_suffix(".run.json").read_bytes()
+                     for path in paths}
+        for field, value in (("max_inflight", None), ("max_connections", None),
+                             ("drain_timeout_s", None), ("max_inflight", 0),
+                             ("max_connections", True), ("drain_timeout_s", 0)):
+            with self.subTest(field=field, value=value):
+                for path, content in originals.items():
+                    metadata = json.loads(content)
+                    if value is None:
+                        del metadata["replay_settings"][field]
+                    else:
+                        metadata["replay_settings"][field] = value
+                    path.write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("replay_settings_missing_or_invalid" in reason
+                                    for reason in report["eligibility_reasons"]))
+                self.assertEqual(len(report["pairs"][0]["rust"]["raw_rows"]), 3)
+        for path, content in originals.items():
+            path.write_bytes(content)
+        self.assertTrue(self._report()["comparison_eligible"])
+
+    def test_success_with_error_code_is_not_counted_as_success(self):
+        path = self.rust_paths[0]
+        original = [json.loads(line) for line in path.read_text().splitlines()]
+        for error_code in ("invalid_usage", "missing"):
+            with self.subTest(error_code=error_code):
+                rows = [dict(row) for row in original]
+                if error_code == "missing":
+                    del rows[0]["error_code"]
+                else:
+                    rows[0]["error_code"] = error_code
+                self._write_run(path, rows, "rust", 1)
+                report = self._report()
+                group = next(row for row in report["pairs"][0]["groups"]
+                             if row["phase_id"] == "active" and row["traffic"] == "json")
+                self.assertFalse(report["comparison_eligible"])
+                self.assertEqual(group["rust"]["outcomes"]["invalid_result"], 1)
+                self.assertEqual(group["rust"]["completion_latency_ms"]["n"], 0)
+                self.assertIsNone(group["rust"]["active_slo_goodput"]["requests_per_second"])
+                self.assertEqual(report["pairs"][0]["rust"]["raw_rows"][0].get("error_code"),
+                                 None if error_code == "missing" else error_code)
 
     def test_complete_runs_require_snapshot_and_runtime_evidence(self):
         run = self.rust_paths[0].with_suffix(".run.json")

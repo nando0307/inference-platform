@@ -145,7 +145,8 @@ def _read_run(path, expected_implementation, trace, time_scale):
             completed = row.get("completion_offset_s")
             elapsed = row.get("completion_ms")
             prompt, output, total = (row.get(field) for field in ("prompt_tokens", "completion_tokens", "total_tokens"))
-            if (row.get("http_status") != 200 or not all(_number(value) for value in (elapsed, completed, submitted))
+            if (row.get("http_status") != 200 or "error_code" not in row or row["error_code"] is not None
+                    or not all(_number(value) for value in (elapsed, completed, submitted))
                     or completed < submitted or not _matches_elapsed(elapsed, submitted, completed)
                     or (first_offset is not None and (not _number(first_offset) or first_offset > completed))
                     or not all(type(value) is int and value >= 0 for value in (prompt, output, total))
@@ -216,10 +217,12 @@ def _read_run(path, expected_implementation, trace, time_scale):
     if not isinstance(warmups, list):
         warmups = []
         reasons.append("warmup_metadata_invalid")
-    if any(not isinstance(row, dict) or not isinstance(row.get("model"), str) for row in warmups):
+    if any(not isinstance(row, dict) or not isinstance(row.get("model"), str)
+           or row.get("status") != "success" or row.get("http_status") != 200 for row in warmups):
         reasons.append("warmup_metadata_invalid")
     counts = Counter(row["model"] for row in warmups if isinstance(row, dict)
-                     and isinstance(row.get("model"), str) and row.get("status") == "success")
+                     and isinstance(row.get("model"), str) and row.get("status") == "success"
+                     and row.get("http_status") == 200)
     revisions = meta.get("declared_model_revisions")
     if not isinstance(revisions, dict):
         reasons.append("declared_model_revisions_invalid")
@@ -423,6 +426,11 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             reasons.append(f"{side}_pair_{pair}:full_observation_window_missing")
         settings = meta.get("replay_settings")
         scale = settings.get("time_scale") if isinstance(settings, dict) else None
+        if (not isinstance(settings, dict)
+                or any(type(settings.get(key)) is not int or settings[key] <= 0
+                       for key in ("max_inflight", "max_connections"))
+                or not _number(settings.get("drain_timeout_s")) or settings["drain_timeout_s"] <= 0):
+            reasons.append(f"{side}_pair_{pair}:replay_settings_missing_or_invalid")
         elapsed = meta.get("replay_elapsed_s")
         duration = trace_meta.get("duration_s")
         if (not _number(scale) or scale == 0 or not _number(elapsed) or not _number(duration)
