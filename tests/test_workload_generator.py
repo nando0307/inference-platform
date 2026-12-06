@@ -170,7 +170,8 @@ class WorkloadGeneratorTests(unittest.TestCase):
                          "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
             for lose_ready, limited, reason in ((False, True, "client_limited"),
                                                 (True, False, "post_replay_readiness_lost"),
-                                                (False, False, "interrupted")):
+                                                (False, False, "interrupted"),
+                                                (False, False, "collision")):
                 with self.subTest(reason=reason):
                     ready_calls = []
                     output = Path(temp) / f"{reason}.jsonl"
@@ -181,6 +182,9 @@ class WorkloadGeneratorTests(unittest.TestCase):
                         if reason == "interrupted":
                             kwargs["on_result"](row)
                             raise KeyboardInterrupt
+                        if reason == "collision":
+                            kwargs["on_result"](row)
+                            output.with_suffix(".run.json").write_text("prior operator artifact")
                         return [row]
 
                     with (patch("httpx.AsyncClient", Client),
@@ -188,9 +192,20 @@ class WorkloadGeneratorTests(unittest.TestCase):
                                 return_value={"status": "success", "model": S, "http_status": 200}),
                           patch("benchmarks.workload_generator.cli.replay_trace", new_callable=AsyncMock,
                                 side_effect=simulated_replay)):
-                        self.assertEqual(workload_main(["replay", "--trace", str(trace), "--endpoint",
-                            "http://gateway", "--output", str(output), "--implementation", "python",
-                            "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40]), 0)
+                        command = ["replay", "--trace", str(trace), "--endpoint",
+                                   "http://gateway", "--output", str(output), "--implementation", "python",
+                                   "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40]
+                        if reason == "collision":
+                            with self.assertRaises(FileExistsError):
+                                workload_main(command)
+                        else:
+                            self.assertEqual(workload_main(command), 0)
+                    if reason == "collision":
+                        self.assertEqual(output.with_suffix(".run.json").read_text(), "prior operator artifact")
+                        self.assertFalse(output.exists())
+                        self.assertFalse(output.with_suffix(".summary.json").exists())
+                        self.assertFalse(list(Path(temp).glob(".*.partial-*")))
+                        continue
                     run = json.loads(output.with_suffix(".run.json").read_text())
                     self.assertEqual(run["status"], "incomplete")
                     self.assertFalse(run["complete"])

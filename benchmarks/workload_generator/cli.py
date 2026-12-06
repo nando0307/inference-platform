@@ -256,7 +256,9 @@ def main(argv=None):
             "incomplete_reason": incomplete_reason,
         }
         run_metadata["status"] = "complete" if run_metadata["complete"] else "incomplete"
-        write_results(results, args.output, intended_count=len(records), run_metadata=run_metadata)
-        partial_path.unlink()
+        try:
+            write_results(results, args.output, intended_count=len(records), run_metadata=run_metadata)
+        finally:
+            partial_path.unlink(missing_ok=True)
         print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
     return 0

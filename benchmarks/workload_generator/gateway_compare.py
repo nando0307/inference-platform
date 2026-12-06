@@ -90,6 +90,9 @@ def _read_run(path, expected_implementation, trace, time_scale):
             reasons.append("invalid_result_object")
             continue
         request_id = row.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            reasons.append("invalid_result_request_identity")
+            continue
         if request_id not in expected_ids:
             reasons.append("unknown_request_identity")
             continue
@@ -136,15 +139,18 @@ def _read_run(path, expected_implementation, trace, time_scale):
         elif row.get("completion_ms") is not None or row.get("completion_offset_s") is not None:
             reasons.append("invalid_failure_result_metrics")
             invalid_row = True
-        indexed_row = dict(row)
+        indexed_row = {key: value for key, value in row.items() if key != "_comparison_status"}
         if invalid_row:
             indexed_row["_comparison_status"] = "invalid_result"
         indexed[request_id] = indexed_row
     missing = len(expected_ids - set(indexed))
     if missing:
         reasons.append("missing_request_results")
+    incomplete_reason = meta.get("incomplete_reason")
     if meta.get("complete") is not True:
-        reasons.append(meta.get("incomplete_reason") or "run_incomplete")
+        reasons.append(incomplete_reason if isinstance(incomplete_reason, str) and incomplete_reason else "run_incomplete")
+    if incomplete_reason is not None and (not isinstance(incomplete_reason, str) or not incomplete_reason):
+        reasons.append("invalid_incomplete_reason")
     if meta.get("status") != ("complete" if meta.get("complete") is True else "incomplete"):
         reasons.append("run_status_inconsistent")
     if meta.get("complete") is not True and not meta.get("incomplete_reason"):
@@ -163,8 +169,14 @@ def _read_run(path, expected_implementation, trace, time_scale):
     if not isinstance(warmups, list):
         warmups = []
         reasons.append("warmup_metadata_invalid")
-    counts = Counter(row.get("model") for row in warmups if row.get("status") == "success")
-    revisions = meta.get("declared_model_revisions", {})
+    if any(not isinstance(row, dict) or not isinstance(row.get("model"), str) for row in warmups):
+        reasons.append("warmup_metadata_invalid")
+    counts = Counter(row["model"] for row in warmups if isinstance(row, dict)
+                     and isinstance(row.get("model"), str) and row.get("status") == "success")
+    revisions = meta.get("declared_model_revisions")
+    if not isinstance(revisions, dict):
+        reasons.append("declared_model_revisions_invalid")
+        revisions = {}
     if not revisions or any(counts[model] != 3 for model in revisions):
         reasons.append("required_three_per_model_warmups_missing")
     if meta.get("client_limited") is True or any(isinstance(row, dict) and row.get("status") == "not_submitted" for row in rows):
@@ -267,12 +279,23 @@ def _delta(candidate, baseline):
 def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     if len(python_paths) != 3 or len(rust_paths) != 3:
         raise ValueError("Provide exactly three Python and three Rust replay result files.")
-    trace_rows = read_trace(trace_path)
+    raw_trace_rows = read_trace(trace_path)
     trace_meta_path = Path(trace_path).with_suffix(".meta.json")
     trace_meta = json.loads(trace_meta_path.read_text(encoding="utf-8"))
     trace_hash = hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()
     metadata_hash = hashlib.sha256(trace_meta_path.read_bytes()).hexdigest()
     reasons = []
+    trace_rows = []
+    for row in raw_trace_rows:
+        if (not isinstance(row, dict)
+                or any(not isinstance(row.get(field), str) or not row[field]
+                       for field in ("request_id", "trace_id", "scenario_id", "phase_id", "model", "model_revision"))
+                or type(row.get("stream")) is not bool
+                or not _number(row.get("scheduled_offset_s"))
+                or type(row.get("max_tokens")) is not int or row["max_tokens"] < 0):
+            reasons.append("trace:invalid_request_identity")
+            continue
+        trace_rows.append(row)
     trace_by_id = {row["request_id"]: row for row in trace_rows}
     if len(trace_by_id) != len(trace_rows):
         reasons.append("trace:duplicate_request_identity")
@@ -284,8 +307,15 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
         reasons.append("trace:request_metadata_mismatch")
     model_revisions = {name: value["revision"] for name, value in (models if isinstance(models, dict) else {}).items()
                        if isinstance(value, dict) and isinstance(value.get("revision"), str) and value["revision"]}
-    phases = {phase.get("id"): phase for phase in (phase_rows if isinstance(phase_rows, list) else [])
-              if isinstance(phase, dict)}
+    phases = {}
+    for phase in (phase_rows if isinstance(phase_rows, list) else []):
+        if not isinstance(phase, dict) or not isinstance(phase.get("id"), str) or not phase["id"]:
+            reasons.append("trace:request_metadata_mismatch")
+            continue
+        if (not _number(phase.get("start_s")) or not _number(phase.get("end_s"))
+                or phase["end_s"] <= phase["start_s"]):
+            reasons.append("trace:request_metadata_mismatch")
+        phases[phase["id"]] = phase
     for record in trace_rows:
         phase = phases.get(record.get("phase_id"), {})
         if (record.get("trace_id") != trace_meta.get("trace_id")
@@ -319,8 +349,8 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     for run in runs:
         meta = run["metadata"]
         pair = meta.get("pair_number")
-        side = meta.get("implementation")
-        if side in by_side_pair and pair in (1, 2, 3):
+        side = meta.get("implementation") if meta.get("implementation") in SIDES else "unknown"
+        if side in SIDES and type(pair) is int and pair in (1, 2, 3):
             if pair in by_side_pair[side]:
                 reasons.append(f"duplicate_{side}_pair_{pair}")
             by_side_pair[side][pair] = run
@@ -347,18 +377,22 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
         if not isinstance(manifest.get("worker"), dict) or not isinstance(gateway_runtime, dict) or not isinstance(gateway_runtime.get(side), dict):
             reasons.append(f"{side}_pair_{pair}:runtime_versions_incomplete")
         hardware = manifest.get("hardware")
-        if not isinstance(hardware, dict) or hardware.get("kind") not in {"two-t4", "cpu-fixture"}:
+        if not isinstance(hardware, dict) or hardware.get("kind") not in ("two-t4", "cpu-fixture"):
             reasons.append(f"{side}_pair_{pair}:hardware_observation_missing_or_unsupported")
         elif hardware.get("kind") == "two-t4":
             devices = hardware.get("devices")
             if (not isinstance(devices, list) or len(devices) != 2
-                    or {row.get("name") for row in devices if isinstance(row, dict)} != {"Tesla T4"}
-                    or len({row.get("uuid") for row in devices if isinstance(row, dict)}) != 2):
+                    or any(not isinstance(row, dict) or row.get("name") != "Tesla T4"
+                           or not isinstance(row.get("uuid"), str) for row in devices)
+                    or len({row["uuid"] for row in devices if isinstance(row, dict)
+                            and isinstance(row.get("uuid"), str)}) != 2):
                 reasons.append(f"{side}_pair_{pair}:two_t4_hardware_observation_invalid")
             sources = meta.get("worker_identity_sources")
             declared = sources.get("declared_from_serving_config", {}) if isinstance(sources, dict) else {}
-            configured_uuids = {row.get("gpu_uuid") for row in declared.values() if isinstance(row, dict)} if isinstance(declared, dict) else set()
-            observed_uuids = {row.get("uuid") for row in devices if isinstance(row, dict)} if isinstance(devices, list) else set()
+            configured_uuids = {row.get("gpu_uuid") for row in declared.values() if isinstance(row, dict)
+                                and isinstance(row.get("gpu_uuid"), str)} if isinstance(declared, dict) else set()
+            observed_uuids = {row.get("uuid") for row in devices if isinstance(row, dict)
+                              and isinstance(row.get("uuid"), str)} if isinstance(devices, list) else set()
             if configured_uuids != observed_uuids:
                 reasons.append(f"{side}_pair_{pair}:configured_and_observed_gpu_identity_mismatch")
         if not _hex_digest(meta.get("server_runtime_manifest_sha256")):
@@ -470,7 +504,7 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             "comparison_eligible": not eligibility_reasons, "eligibility_reasons": eligibility_reasons,
             "winner": None, "trace": {"path": str(trace_path), "trace_id": trace_meta.get("trace_id"),
                        "sha256": trace_hash, "metadata_sha256": metadata_hash,
-                       "request_count": len(trace_rows), "duration_s": trace_meta.get("duration_s"),
+                       "request_count": len(raw_trace_rows), "duration_s": trace_meta.get("duration_s"),
                        "active_observation_end_s": trace_meta.get("active_observation_end_s"),
                        "replay_time_scale": time_scale,
                        "scaled_duration_s": duration_end,

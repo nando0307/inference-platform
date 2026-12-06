@@ -222,6 +222,52 @@ class GatewayComparisonTests(unittest.TestCase):
                 self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
                 self.assertEqual(len(report["pairs"][0]["groups"]), 7)
 
+    def test_malformed_identifiers_and_run_metadata_remain_diagnostic(self):
+        meta_path = self.trace_path.with_suffix(".meta.json")
+        run = self.rust_paths[0]
+        original_meta = json.loads(run.with_suffix(".run.json").read_text())
+        original_rows = [json.loads(line) for line in run.read_text().splitlines()]
+        for field, value, reason in (("declared_model_revisions", None, "declared_model_revisions_invalid"),
+                                     ("implementation", ["rust"], "implementation_label_mismatch"),
+                                     ("incomplete_reason", ["interrupted"], "invalid_incomplete_reason"),
+                                     ("endpoint_snapshots", {**original_meta["endpoint_snapshots"],
+                                          "warmups": [None, {"model": [SMALL], "status": "success"}]},
+                                      "warmup_metadata_invalid")):
+            with self.subTest(field=field):
+                metadata = dict(original_meta)
+                metadata[field] = value
+                if field == "incomplete_reason":
+                    metadata.update(complete=False, status="incomplete")
+                run.with_suffix(".run.json").write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any(reason in item for item in report["eligibility_reasons"]))
+                self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+        run.with_suffix(".run.json").write_text(json.dumps(original_meta))
+        for field, value in (("request_id", ["active-json"]), ("model", [SMALL]),
+                             ("phase_id", ["active"])):
+            with self.subTest(result_field=field):
+                rows = [dict(row) for row in original_rows]
+                rows[0][field] = value
+                self._write_run(run, rows, "rust", 1)
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertEqual(report["pairs"][0]["rust"]["raw_rows"][0][field], value)
+        run.write_text("".join(json.dumps(row) + "\n" for row in original_rows))
+        for field in ("request_id", "model", "phase_id"):
+            with self.subTest(trace_field=field):
+                records = [dict(row) for row in self.records]
+                records[0][field] = [records[0][field]]
+                write_trace(records, self.meta, self.trace_path)
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertIn("trace:invalid_request_identity", report["eligibility_reasons"])
+                self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+        meta_path.write_text(json.dumps({**self.meta, "phases": [{"id": ["active"]}, self.meta["phases"][1]]}))
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertIn("trace:request_metadata_mismatch", report["eligibility_reasons"])
+
     def test_trace_row_revision_must_match_trace_metadata(self):
         self.records[0]["model_revision"] = "other"
         write_trace(self.records, self.meta, self.trace_path)
