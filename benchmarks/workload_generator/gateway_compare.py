@@ -106,8 +106,8 @@ def _read_run(path, expected_implementation, trace, time_scale):
     if not isinstance(meta, dict):
         return {"path": str(path), "metadata": {}, "raw_metadata": meta, "rows": {},
                 "raw_rows": rows, "result_count": len(rows), "missing_count": len(trace),
-                "reasons": ["run_metadata_not_object"] + (["nonfinite_run_artifact"] if meta_nonfinite or rows_nonfinite else [])}
-    reasons = ["nonfinite_run_artifact"] if meta_nonfinite or rows_nonfinite else []
+                "reasons": ["run_metadata_not_object"] + (["nonfinite_artifact"] if meta_nonfinite or rows_nonfinite else [])}
+    reasons = ["nonfinite_artifact"] if meta_nonfinite or rows_nonfinite else []
     if meta.get("implementation") != expected_implementation:
         reasons.append("implementation_label_mismatch")
     if meta.get("pair_number") not in (1, 2, 3):
