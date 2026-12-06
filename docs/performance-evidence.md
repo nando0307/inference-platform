@@ -1,5 +1,31 @@
 # Performance evidence index
 
+## Python and Rust gateway comparison implementation status - 2026-12-06
+
+| Field | Status |
+|---|---|
+| Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase and has not been launched. |
+| Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: five CPU-only runner tests, targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
+| Verified source commit | Prior verified commit `37c8adab883b953b6d3285a2c0aeab4145fa3af7`; Modal-runner changes are pending final pipeline verification. |
+| PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
+| GPU validation status | Not run; no paid allocation was started |
+| Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
+
+The focused suite ran against the prior exact pushed commit in a disposable
+checkout after repairing the test runner environment. This follow-up adds
+CPU-only checks for Modal's pre-allocation gate, GPU UUID mapping, and exact
+serving-config rendering. The local CPU fixture exercises both gateway HTTP
+paths. The separate live deployment and T4 comparison remain untested; this is
+not a hardware-validation pass.
+
+The benchmark rejects invalid JSON/SSE completions as successful throughput,
+observes the complete trace window including drain, preserves incomplete and
+client-limited evidence, and reports descriptive matched-pair deltas without a
+winner rule. The CPU fixture deliberately injects latency and a worker failure
+to verify that the report detects both. It does not measure vLLM, GPU behavior,
+capacity, or a performance winner. The operator procedure and metric definitions
+are in [the gateway comparison guide](rust-gateway-benchmarks.md).
+
 ## Rust HTTP gateway and streaming implementation status - 2026-12-05
 
 | Field | Status |

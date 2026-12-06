@@ -50,6 +50,9 @@ class ProcessEngine:
         raise RuntimeError("HTTP worker failed to start")
 
     async def prepare(self, model, messages, max_tokens):
+        if (os.environ.get("GATEWAY_COMPARISON_INJECT_FAILURE") == "1"
+                and any(message.get("content") == "FAIL_FOR_BENCHMARK" for message in messages)):
+            raise ValueError("controlled comparison preparation failure")
         RoutingRequest.model_validate({"model": model, "messages": messages,
                                        "max_tokens": max_tokens})
         if model != self.definition.model:

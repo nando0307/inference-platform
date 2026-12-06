@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import random
 from pathlib import Path
 
@@ -87,6 +88,9 @@ def metadata(scenario: Scenario, records):
         "scenario_id": scenario.id,
         "seed": scenario.seed,
         "duration_s": scenario.duration_s,
+        "phases": [{"id": phase.id, "start_s": phase.start_s, "end_s": phase.end_s,
+                    "rate_rps": phase.rate_rps} for phase in scenario.phases],
+        "active_observation_end_s": max((phase.end_s for phase in scenario.phases if phase.rate_rps > 0), default=0),
         "request_count": len(records),
         "models": {model: {"id": model, "revision": MODEL_SPECS[model]["revision"]} for model in (LOW_MODEL, HIGH_MODEL)},
         "prompt_corpus_id": scenario.prompt_corpus_id,
@@ -97,10 +101,17 @@ def metadata(scenario: Scenario, records):
 def write_trace(records, meta, path: str | Path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    path.with_suffix(".meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    sidecar = path.with_suffix(".meta.json")
+    fd = os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=2, sort_keys=True)
+        handle.write("\n")
 
 
 def read_trace(path: str | Path):
