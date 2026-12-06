@@ -211,6 +211,17 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertEqual(overall["python"]["active_slo_goodput"]["requests_per_second"], 2 / 3)
         self.assertEqual(overall["python"]["active_output_tokens_per_second"], 4 / 3)
 
+    def test_malformed_trace_models_remain_ineligible_diagnostics(self):
+        meta_path = self.trace_path.with_suffix(".meta.json")
+        for models in (None, {}, {SMALL: {}}, {SMALL: None}, {SMALL: {"revision": None}}):
+            with self.subTest(models=models):
+                meta_path.write_text(json.dumps({**self.meta, "models": models}))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertIn("trace:request_metadata_mismatch", report["eligibility_reasons"])
+                self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+                self.assertEqual(len(report["pairs"][0]["groups"]), 7)
+
     def test_trace_row_revision_must_match_trace_metadata(self):
         self.records[0]["model_revision"] = "other"
         write_trace(self.records, self.meta, self.trace_path)

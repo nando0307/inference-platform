@@ -15,7 +15,7 @@ from benchmarks.workload_generator.cli import main as workload_main
 from benchmarks.workload_generator.config import load_scenario
 from benchmarks.workload_generator.executor import _request, _sse_events, _strict_json, replay_trace
 from benchmarks.workload_generator.prompts import PromptProvider
-from benchmarks.workload_generator.recorder import summarize_results
+from benchmarks.workload_generator.recorder import summarize_results, write_results
 from benchmarks.workload_generator.trace import generate_trace, metadata, read_trace, write_trace
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +72,19 @@ class WorkloadGeneratorTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
             path.with_suffix(".meta.json").unlink(missing_ok=True)
+
+    def test_result_bundle_collision_preserves_existing_sidecars(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for suffix in (".summary.json", ".run.json"):
+                with self.subTest(suffix=suffix):
+                    result_path = Path(temp) / (suffix[1:] + ".jsonl")
+                    existing = result_path.with_suffix(suffix)
+                    existing.write_text("prior operator artifact")
+                    with self.assertRaises(FileExistsError):
+                        write_results([{"status": "success"}], result_path, run_metadata={"complete": True})
+                    self.assertEqual(existing.read_text(), "prior operator artifact")
+                    self.assertFalse(result_path.exists())
+                    self.assertFalse(result_path.with_suffix(".run.json" if suffix == ".summary.json" else ".summary.json").exists())
 
     def test_generic_replay_records_results_without_gateway_preflight(self):
         seen = []
@@ -156,18 +169,25 @@ class WorkloadGeneratorTests(unittest.TestCase):
                         {"trace_schema_version": 1, "request_count": 1, "duration_s": 0,
                          "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
             for lose_ready, limited, reason in ((False, True, "client_limited"),
-                                                (True, False, "post_replay_readiness_lost")):
+                                                (True, False, "post_replay_readiness_lost"),
+                                                (False, False, "interrupted")):
                 with self.subTest(reason=reason):
                     ready_calls = []
                     output = Path(temp) / f"{reason}.jsonl"
                     row = {"status": "not_submitted" if limited else "success",
                            "actual_submit_offset_s": None if limited else 0,
                            "scheduling_delay_ms": None if limited else 0}
+                    async def simulated_replay(*_args, **kwargs):
+                        if reason == "interrupted":
+                            kwargs["on_result"](row)
+                            raise KeyboardInterrupt
+                        return [row]
+
                     with (patch("httpx.AsyncClient", Client),
                           patch("benchmarks.workload_generator.cli._request", new_callable=AsyncMock,
                                 return_value={"status": "success", "model": S, "http_status": 200}),
                           patch("benchmarks.workload_generator.cli.replay_trace", new_callable=AsyncMock,
-                                return_value=[row])):
+                                side_effect=simulated_replay)):
                         self.assertEqual(workload_main(["replay", "--trace", str(trace), "--endpoint",
                             "http://gateway", "--output", str(output), "--implementation", "python",
                             "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40]), 0)
@@ -176,6 +196,10 @@ class WorkloadGeneratorTests(unittest.TestCase):
                     self.assertFalse(run["complete"])
                     self.assertEqual(run["incomplete_reason"], reason)
                     self.assertEqual(json.loads(output.read_text().splitlines()[0])["status"], row["status"])
+                    saved_summary = json.loads(output.with_suffix(".summary.json").read_text())
+                    self.assertEqual(saved_summary["status"], "incomplete")
+                    self.assertEqual(saved_summary["incomplete_reason"], reason)
+                    self.assertFalse(list(Path(temp).glob(".*.partial-*")))
 
     def test_arrival_processes_are_seeded(self):
         self.assertEqual(list(arrivals(0, 10, 1, "poisson", Random(7))),
@@ -277,6 +301,26 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(elapsed, 0.055)
         self.assertEqual(rows[0]["status"], "success")
         self.assertIsNotNone(rows[0]["completion_offset_s"])
+
+    async def test_replay_publishes_completed_rows_before_interruption(self):
+        payload = {"id": "chatcmpl-id", "object": "chat.completion", "model": S,
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+        async def handler(_request):
+            return httpx.Response(200, json=payload, headers={"x-request-id": "id"})
+        observed = []
+        completed = asyncio.Event()
+        def receive(row):
+            observed.append(row)
+            completed.set()
+        task = asyncio.create_task(replay_trace([self._record()], "http://gateway", duration_s=1,
+            transport=httpx.MockTransport(handler), on_result=receive))
+        await asyncio.wait_for(completed.wait(), 2)
+        self.assertFalse(task.done())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual([row["status"] for row in observed], ["success"])
 
     async def test_request_executor_parses_existing_sse_contract(self):
         async def handler(request):

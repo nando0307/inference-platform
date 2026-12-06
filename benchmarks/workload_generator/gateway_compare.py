@@ -278,10 +278,12 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
         reasons.append("trace:duplicate_request_identity")
     models = trace_meta.get("models")
     phase_rows = trace_meta.get("phases")
-    if not isinstance(models, dict) or not isinstance(phase_rows, list):
+    if (not isinstance(models, dict) or not models or not isinstance(phase_rows, list)
+            or any(not isinstance(value, dict) or not isinstance(value.get("revision"), str)
+                   or not value["revision"] for value in (models.values() if isinstance(models, dict) else []))):
         reasons.append("trace:request_metadata_mismatch")
-    model_revisions = {name: value.get("revision") for name, value in (models if isinstance(models, dict) else {}).items()
-                       if isinstance(value, dict)}
+    model_revisions = {name: value["revision"] for name, value in (models if isinstance(models, dict) else {}).items()
+                       if isinstance(value, dict) and isinstance(value.get("revision"), str) and value["revision"]}
     phases = {phase.get("id"): phase for phase in (phase_rows if isinstance(phase_rows, list) else [])
               if isinstance(phase, dict)}
     for record in trace_rows:
@@ -328,10 +330,9 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             reasons.append(f"{side}_pair_{pair}:trace_hash_mismatch")
         if meta.get("trace_id") != trace_meta.get("trace_id"):
             reasons.append(f"{side}_pair_{pair}:trace_id_mismatch")
-        expected_revisions = {name: value["revision"] for name, value in trace_meta.get("models", {}).items()}
-        if meta.get("declared_model_revisions") != expected_revisions:
+        if meta.get("declared_model_revisions") != model_revisions:
             reasons.append(f"{side}_pair_{pair}:declared_model_revisions_mismatch")
-        if meta.get("serving_config_model_revisions") != expected_revisions:
+        if meta.get("serving_config_model_revisions") != model_revisions:
             reasons.append(f"{side}_pair_{pair}:serving_config_model_revisions_mismatch")
         if meta.get("full_observation_window") is not True:
             reasons.append(f"{side}_pair_{pair}:full_observation_window_missing")

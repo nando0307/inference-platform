@@ -299,7 +299,7 @@ async def _request(client, endpoint, record, origin, *, cancel_after_s=None, tim
     return result
 
 
-async def replay_trace(records, endpoint, *, auth_token=None, max_inflight=64, max_connections=64, time_scale=1.0, drain_timeout_s=180.0, duration_s=None, transport=None):
+async def replay_trace(records, endpoint, *, auth_token=None, max_inflight=64, max_connections=64, time_scale=1.0, drain_timeout_s=180.0, duration_s=None, transport=None, on_result=None):
     if time_scale <= 0 or max_inflight < 1 or max_connections < 1:
         raise ValueError("time_scale, max_inflight, and max_connections must be positive.")
     headers = {"authorization": f"Bearer {auth_token}"} if auth_token else {}
@@ -316,14 +316,20 @@ async def replay_trace(records, endpoint, *, auth_token=None, max_inflight=64, m
             done, _ = await asyncio.wait({task}, timeout=cancel_after)
             if not done:
                 task.cancel()
-        return await task
+        result = await task
+        if on_result is not None:
+            on_result(result)
+        return result
 
     async with httpx.AsyncClient(headers=headers, timeout=None, limits=limits, trust_env=False, transport=transport) as client:
         for record in records:
             target = record["scheduled_offset_s"] / time_scale
             await asyncio.sleep(max(0.0, target - (perf_counter() - origin)))
             if len(active) >= max_inflight:
-                results.append({"result_schema_version": 2, "request_id": record["request_id"], "model_revision": record.get("model_revision"), "trace_id": record.get("trace_id"), "scenario_id": record["scenario_id"], "phase_id": record["phase_id"], "model": record["model"], "stream": record["stream"], "scheduled_offset_s": record["scheduled_offset_s"], "scheduled_arrival_offset_s": record["scheduled_offset_s"] / time_scale, "actual_submit_offset_s": None, "scheduling_delay_ms": None, "status": "not_submitted", "error_code": "client_inflight_limit"})
+                row = {"result_schema_version": 2, "request_id": record["request_id"], "model_revision": record.get("model_revision"), "trace_id": record.get("trace_id"), "scenario_id": record["scenario_id"], "phase_id": record["phase_id"], "model": record["model"], "stream": record["stream"], "scheduled_offset_s": record["scheduled_offset_s"], "scheduled_arrival_offset_s": record["scheduled_offset_s"] / time_scale, "actual_submit_offset_s": None, "scheduling_delay_ms": None, "status": "not_submitted", "error_code": "client_inflight_limit"}
+                results.append(row)
+                if on_result is not None:
+                    on_result(row)
                 continue
             task = asyncio.create_task(run_one(client, record))
             tasks.append(task)
@@ -337,6 +343,10 @@ async def replay_trace(records, endpoint, *, auth_token=None, max_inflight=64, m
                 task.cancel()
             completed = await asyncio.gather(*tasks, return_exceptions=True)
             results.extend(result for result in completed if isinstance(result, dict))
+            if on_result is not None:
+                for result in completed:
+                    if isinstance(result, Exception):
+                        raise result
     return results
 
 

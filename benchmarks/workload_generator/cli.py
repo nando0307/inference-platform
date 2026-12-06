@@ -7,6 +7,7 @@ import os
 import hashlib
 import platform
 import subprocess
+import tempfile
 from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from time import perf_counter, sleep
@@ -152,9 +153,27 @@ def main(argv=None):
                          "warmups": [{"model": row["model"], "status": row["status"],
                                       "http_status": row["http_status"]} for row in warmup_results],
                          "pre_ready": True}
+        output = Path(args.output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        if any(path.exists() for path in (output, output.with_suffix(".summary.json"), output.with_suffix(".run.json"))):
+            raise FileExistsError("Result bundle already exists.")
         replay_started = datetime.now(timezone.utc).isoformat()
         replay_clock = perf_counter()
-        results = asyncio.run(replay_trace(records, args.endpoint, auth_token=os.environ.get("INFERENCE_API_TOKEN"), max_inflight=max_inflight, max_connections=max_connections, time_scale=args.time_scale, drain_timeout_s=args.drain_timeout, duration_s=trace_meta["duration_s"]))
+        partial_results = []
+        interrupted = False
+        partial_fd, partial_name = tempfile.mkstemp(prefix=f".{output.name}.partial-", dir=output.parent)
+        partial_path = Path(partial_name)
+        with os.fdopen(partial_fd, "w", encoding="utf-8") as partial_file:
+            def record_result(row):
+                partial_file.write(json.dumps(row, sort_keys=True) + "\n")
+                partial_file.flush()
+                os.fsync(partial_file.fileno())
+                partial_results.append(row)
+            try:
+                results = asyncio.run(replay_trace(records, args.endpoint, auth_token=os.environ.get("INFERENCE_API_TOKEN"), max_inflight=max_inflight, max_connections=max_connections, time_scale=args.time_scale, drain_timeout_s=args.drain_timeout, duration_s=trace_meta["duration_s"], on_result=record_result))
+            except KeyboardInterrupt:
+                interrupted = True
+                results = partial_results
         replay_elapsed = perf_counter() - replay_clock
         post_snapshot = asyncio.run(snapshot("post"))
         snapshot_data["post"] = post_snapshot
@@ -202,7 +221,7 @@ def main(argv=None):
         snapshot_data["post_ownership_clear"] = bool(endpoint_workers) and all(
             type(value) is int and value == 0 for value in ownership_values
         ) and type(uncertain) is int and uncertain == 0
-        incomplete_reason = ("client_limited" if client_limited else "unfinished_requests" if missing_or_pending or len(results) != len(records)
+        incomplete_reason = ("interrupted" if interrupted else "client_limited" if client_limited else "unfinished_requests" if missing_or_pending or len(results) != len(records)
                              else "observation_window_not_completed" if replay_elapsed < trace_meta["duration_s"] / args.time_scale
                              else "post_replay_readiness_lost" if not snapshot_data["post_ready"]
                              else "ownership_not_drained" if not snapshot_data["post_ownership_clear"] else None)
@@ -238,5 +257,6 @@ def main(argv=None):
         }
         run_metadata["status"] = "complete" if run_metadata["complete"] else "incomplete"
         write_results(results, args.output, intended_count=len(records), run_metadata=run_metadata)
+        partial_path.unlink()
         print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
     return 0
