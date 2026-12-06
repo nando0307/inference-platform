@@ -206,7 +206,7 @@ def _request_json(url, token, timeout=5):
         return response.status, json.loads(response.read())
 
 
-def _wait_ready(endpoint, token, process, expected_workers, timeout=STARTUP_TIMEOUT_SECONDS):
+def _wait_ready(endpoint, token, process, expected_workers, timeout=STARTUP_TIMEOUT_SECONDS, *, require_revision=True):
     deadline = time.monotonic() + timeout
     last_error = "not_ready"
     while time.monotonic() < deadline:
@@ -222,7 +222,7 @@ def _wait_ready(endpoint, token, process, expected_workers, timeout=STARTUP_TIME
                 if (set(workers) == set(expected_workers)
                         and all(workers[worker_id].get("state") == "ready"
                                 and workers[worker_id].get("model") == expected["model"]
-                                and workers[worker_id].get("revision") == expected["revision"]
+                                and (not require_revision or workers[worker_id].get("revision") == expected["revision"])
                                 and (workers[worker_id].get("physical_gpu_uuid")
                                      or workers[worker_id].get("gpu_uuid")) == expected["gpu_uuid"]
                                 for worker_id, expected in expected_workers.items())):
@@ -234,8 +234,10 @@ def _wait_ready(endpoint, token, process, expected_workers, timeout=STARTUP_TIME
 
 
 def _stop_process(process, *, sig=signal.SIGTERM, timeout=PROCESS_STOP_TIMEOUT_SECONDS):
-    if process is None or process.poll() is not None:
+    if process is None:
         return {"status": "already_stopped"}
+    if process.poll() is not None:
+        return {"status": "already_stopped", "returncode": process.returncode}
     try:
         os.killpg(process.pid, sig)
     except ProcessLookupError:
@@ -299,7 +301,7 @@ def _start_arm(implementation, config_path, token):
                 cwd=PROJECT_ROOT, env=environment, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
-            _wait_ready("http://127.0.0.1:8001", token, public, expected_workers)
+            _wait_ready("http://127.0.0.1:8001", token, public, expected_workers, require_revision=False)
             endpoint = "http://127.0.0.1:8001"
         else:
             endpoint = "http://127.0.0.1:8000"
@@ -323,8 +325,9 @@ def _stop_arm(stack):
     shutil.rmtree(stack["socket_dir"], ignore_errors=True)
     result["gpu_processes_clear"] = _clean_gpu_processes()
     if (not result["gpu_processes_clear"]
-            or any(row.get("status") == "forced" for row in (result["public"], result["owner"]))):
-        raise RuntimeError("GPU compute processes remain after graceful gateway cleanup.")
+            or any(row.get("status") == "forced" for row in (result["public"], result["owner"]))
+            or result["public"] is not None and result["public"].get("returncode") not in (None, 0)):
+        raise RuntimeError("Gateway cleanup failed or GPU compute processes remain.")
     return result
 
 
@@ -339,6 +342,8 @@ def _run_replay(implementation, pair, trace_path, config_path, run_dir, token, s
                "--source-commit", source_commit, "--server-runtime-manifest", str(manifest),
                "--max-inflight", "64", "--max-connections", "64", "--time-scale", "1",
                "--drain-timeout", "180"]
+    if implementation == "rust":
+        command.extend(["--rust-binary", str(RUST_BINARY)])
     return output, command
 
 
@@ -437,7 +442,9 @@ def _run_comparison(source_commit):
             summary["comparison"] = {"path": compare_path.name,
                                      "exit_code": compared.returncode,
                                      "output": compared.stdout[-4096:]}
-            summary["status"] = "completed" if compared.returncode == 0 else "incomplete"
+            summary["status"] = ("completed" if compared.returncode == 0 and summary["status"] == "running"
+                                 and all(arm["status"] == "complete" for arm in summary["arms"])
+                                 else "incomplete")
         elif summary["status"] == "running":
             summary["status"] = "incomplete"
             summary["incomplete_reason"] = "one_or_more_replay_arms_missing"

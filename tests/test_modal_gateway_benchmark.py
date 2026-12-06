@@ -92,6 +92,95 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             self.assertEqual(digest, runner.hashlib.sha256(raw).hexdigest())
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
+    def test_rust_readiness_uses_reported_fields_and_owner_checks_revision(self):
+        expected = {"worker": {"model": "model-a", "revision": "rev-1", "gpu_uuid": self.uuids[0]}}
+        worker = {"state": "ready", "model": "model-a", "gpu_uuid": self.uuids[0]}
+        metrics = {"workers": {"worker": worker}}
+        process = Mock()
+        process.poll.return_value = None
+
+        def response(url, token):
+            if url.endswith("/health"):
+                return 200, {"status": "alive"}
+            if url.endswith("/ready"):
+                return 200, {"status": "ready"}
+            return 200, metrics
+
+        with patch.object(runner, "_request_json", side_effect=response), patch.object(runner.time, "sleep"):
+            self.assertEqual(runner._wait_ready("http://127.0.0.1:8001", "token", process,
+                                                expected, require_revision=False), metrics)
+            with self.assertRaises(TimeoutError):
+                runner._wait_ready("http://127.0.0.1:8000", "token", process, expected,
+                                   timeout=0.001)
+            metrics["workers"]["worker"]["gpu_uuid"] = self.uuids[1]
+            with self.assertRaises(TimeoutError):
+                runner._wait_ready("http://127.0.0.1:8001", "token", process, expected,
+                                   timeout=0.001, require_revision=False)
+
+    def test_replay_supplies_release_binary_only_for_rust(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runner, "_runtime_manifest", return_value={}), \
+                patch.object(runner, "_gpu_devices", return_value=[]):
+            for implementation, pair in (("python", 1), ("rust", 1), ("rust", 2), ("rust", 3)):
+                with self.subTest(implementation=implementation, pair=pair):
+                    output, command = runner._run_replay(implementation, pair, "trace", "config",
+                                                         directory, "token", "commit")
+                    self.assertEqual(output.name, f"{implementation}-pair-{pair}.jsonl")
+                    if implementation == "rust":
+                        self.assertEqual(command[command.index("--rust-binary") + 1], str(runner.RUST_BINARY))
+                    else:
+                        self.assertNotIn("--rust-binary", command)
+
+    def test_nonzero_rust_shutdown_is_failed_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runner, "_stop_process", side_effect=[
+                    {"status": "stopped", "returncode": 1}, {"status": "stopped", "returncode": 0}]), \
+                patch.object(runner, "_clean_gpu_processes", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                runner._stop_arm({"public": object(), "owner": object(), "socket_dir": Path(directory) / "socket"})
+
+    def test_sixth_arm_cleanup_failure_survives_successful_comparison(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "rust-gateway"
+            binary.write_bytes(b"binary")
+            config = root / "config.json"
+            config.write_text("{}")
+
+            def run(command, **kwargs):
+                if "generate" in command:
+                    trace = Path(command[command.index("--output") + 1])
+                    trace.write_text("trace")
+                    trace.with_suffix(".meta.json").write_text("{}")
+                if "replay" in command:
+                    output = Path(command[command.index("--output") + 1])
+                    output.write_text("result")
+                    output.with_suffix(".run.json").write_text('{"complete":true}')
+                return types.SimpleNamespace(returncode=0, stdout="")
+
+            def stop(stack):
+                if stop.calls == 5:
+                    raise RuntimeError("cleanup failed")
+                stop.calls += 1
+                return {"gpu_processes_clear": True}
+            stop.calls = 0
+            with patch.dict("sys.modules", {"modal_hf_cache": types.SimpleNamespace(verify_manifest=lambda root: True)}), \
+                    patch.object(runner, "RESULT_ROOT", root), patch.object(runner, "RUST_BINARY", binary), \
+                    patch.object(runner, "_gpu_devices", return_value=[]), \
+                    patch.object(runner, "_render_config", return_value=(config, "digest")), \
+                    patch.object(runner, "_start_arm", return_value={"endpoint": "http://127.0.0.1:8000"}), \
+                    patch.object(runner, "_stop_arm", side_effect=stop), \
+                    patch.object(runner, "_runtime_manifest", return_value={}), \
+                    patch.object(runner, "_clean_gpu_processes", return_value=True), \
+                    patch.object(runner.subprocess, "run", side_effect=run):
+                result = runner._run_comparison("commit")
+            self.assertEqual(result["status"], "incomplete")
+            summary = json.loads((root / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(len(summary["arms"]), 6)
+            self.assertEqual(summary["arms"][-1]["cleanup"]["status"], "failed")
+            self.assertEqual(summary["comparison"]["exit_code"], 0)
+            self.assertEqual(summary["status"], "incomplete")
+
     def test_direct_admission_rejects_wrong_and_whitespace_approval_without_gpu(self):
         with patch.object(runner.modal.Sandbox, "create") as create:
             for approval in ("no", " RUN-T4-COMPARISON", "RUN-T4-COMPARISON "):
