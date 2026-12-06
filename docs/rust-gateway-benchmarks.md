@@ -239,33 +239,11 @@ labels the run incomplete with `ownership_not_drained`. It writes the run
 metadata beside each JSONL result.
 
 For each Python arm, start the Python gateway from
-`docs/rust-gateway-http.md` with `INFERENCE_CONTROL_SOCKET` unset. Confirm
-placement A and both worker IDs in `/metrics`, then run:
-
-```sh
-.venv/bin/python -m benchmarks.workload_generator replay \
-  --trace "$BENCH_RUN_DIR/mixed-15min-seed42.jsonl" \
-  --endpoint http://127.0.0.1:8000 \
-  --output "$BENCH_RUN_DIR/python-pair-1.jsonl" \
-  --implementation python --pair-number 1 --config "$SERVING_CONFIG" \
-  --server-runtime-manifest "$BENCH_RUN_DIR/python-runtime.json"
-```
-
-For each Rust arm, stop the Python HTTP gateway, then start a fresh Python
-lifecycle owner with `MULTI_GPU_CONFIG` and an owner-only
-`INFERENCE_CONTROL_SOCKET`, followed by the release Rust gateway from
-`docs/rust-gateway-http.md`. Confirm placement A and both worker IDs in Rust
-`/metrics`, then run:
-
-```sh
-.venv/bin/python -m benchmarks.workload_generator replay \
-  --trace "$BENCH_RUN_DIR/mixed-15min-seed42.jsonl" \
-  --endpoint http://127.0.0.1:8001 \
-  --output "$BENCH_RUN_DIR/rust-pair-1.jsonl" \
-  --implementation rust --pair-number 1 --config "$SERVING_CONFIG" \
-  --rust-binary rust-gateway/target/release/rust-gateway \
-  --server-runtime-manifest "$BENCH_RUN_DIR/rust-runtime.json"
-```
+`docs/rust-gateway-http.md` with `INFERENCE_CONTROL_SOCKET` unset. For each Rust
+arm, stop the Python HTTP gateway, then start a fresh Python lifecycle owner
+with `MULTI_GPU_CONFIG` and an owner-only `INFERENCE_CONTROL_SOCKET`, followed
+by the release Rust gateway from `docs/rust-gateway-http.md`. Confirm placement
+A and both worker IDs in the selected gateway's `/metrics`.
 
 Run and cleanly stop both the Rust gateway and Python lifecycle owner between
 every switch. Never start the next implementation while the previous lifecycle
@@ -334,24 +312,12 @@ warmups, startup, cleanup, and any outstanding request drain. Verify both
 process stacks are stopped before leaving the host. `modal container list` is
 not part of this procedure because it must not allocate Modal resources.
 
-### 5. Compare the six results
-
-```sh
-.venv/bin/python -m benchmarks.workload_generator.gateway_compare \
-  --trace "$BENCH_RUN_DIR/mixed-15min-seed42.jsonl" \
-  --python "$BENCH_RUN_DIR/python-pair-1.jsonl" \
-           "$BENCH_RUN_DIR/python-pair-2.jsonl" \
-           "$BENCH_RUN_DIR/python-pair-3.jsonl" \
-  --rust "$BENCH_RUN_DIR/rust-pair-1.jsonl" \
-         "$BENCH_RUN_DIR/rust-pair-2.jsonl" \
-         "$BENCH_RUN_DIR/rust-pair-3.jsonl" \
-  --output "$BENCH_RUN_DIR/python-vs-rust.json"
-```
+### 5. Comparison checks
 
 The comparator checks all six runs against the same trace bytes and metadata,
 source commit, exact serving-config digest, revisions, replay settings, worker
 runtime manifest, reported worker hardware identities, three warmups per model,
-and alternating run order. It requires a release Rust binary hash, complete
+and the required arm order. It requires a release Rust binary hash, complete
 900-second observation, readiness snapshots, all scheduled request IDs, and no
 client-limit omissions for `comparison_eligible: true`. It still reports
 observed server errors, HTTP rejections, timeouts, missing samples, and partial

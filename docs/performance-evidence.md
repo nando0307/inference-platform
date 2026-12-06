@@ -5,11 +5,15 @@
 | Field | Status |
 |---|---|
 | Implementation status | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default |
-| Automated acceptance status | Local verification passed: 582 Python tests (49 skipped), 11 Rust tests, Ruff, formatting, and Clippy; required PR CI pending |
+| Automated acceptance status | Full repository run passed locally with the repository virtualenv: 582 Python tests (49 skipped), 11 Rust tests, targeted Ruff, `cargo fmt --check`, and Clippy with warnings denied. Required PR CI pending. |
 | Verified commit | Pending final pushed-head verification |
 | PR | Pending publication |
 | GPU validation status | Not run; no paid allocation was started |
 | Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
+
+The no-mistakes test phase separately completed the CPU comparison and targeted
+workload-generator plus Python/Rust gateway regressions after repairing its
+runner environment. This document phase did not rerun those checks.
 
 The benchmark rejects invalid JSON/SSE completions as successful throughput,
 observes the complete trace window including drain, preserves incomplete and
