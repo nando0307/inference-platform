@@ -59,6 +59,11 @@ def main(argv=None):
     else:
         records = read_trace(args.trace)
         trace_meta = json.loads(Path(args.trace).with_suffix(".meta.json").read_text(encoding="utf-8"))
+        if args.implementation is None:
+            results = asyncio.run(replay_trace(records, args.endpoint, auth_token=os.environ.get("INFERENCE_API_TOKEN"), max_inflight=args.max_inflight or 64, max_connections=args.max_connections or 64, time_scale=args.time_scale, drain_timeout_s=args.drain_timeout, duration_s=trace_meta["duration_s"]))
+            write_results(results, args.output, intended_count=len(records))
+            print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
+            return 0
         config_bytes = Path(args.config).read_bytes() if args.config else b""
         config_data = json.loads(config_bytes) if config_bytes else {}
         runtime_manifest = None

@@ -178,6 +178,18 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertEqual(summary["drain_period_successes"], 2)
         self.assertEqual(summary["completed_after_observation_window"], 0)
 
+    def test_scaled_replay_uses_ten_logical_seconds_for_goodput(self):
+        records = {key: {"scheduled_offset_s": 1.0, "stream": False}
+                   for key in ("at_slo", "past_slo")}
+        members = [{"request_id": key, "row": {
+            "status": "success", "completion_offset_s": completed,
+            "actual_submit_offset_s": .01, "completion_ms": (completed - .01) * 1000,
+            "completion_tokens": 1,
+        }} for key, completed in (("at_slo", .11), ("past_slo", .111))]
+        summary = _summary(members, records, active_end=.3, duration_end=.4, time_scale=100)
+        self.assertEqual(summary["active_slo_goodput"]["completed_within_slo_before_boundary"], 1)
+        self.assertEqual(summary["drain_period_successes"], 0)
+
     def test_missing_or_invalid_observation_boundaries_keep_after_window_unavailable(self):
         trace_meta_path = self.trace_path.with_suffix(".meta.json")
         original = json.loads(trace_meta_path.read_text())

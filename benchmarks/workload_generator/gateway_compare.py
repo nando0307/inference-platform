@@ -143,7 +143,7 @@ def _read_run(path, expected_implementation, trace):
             "reasons": sorted(set(reasons))}
 
 
-def _summary(members, trace_by_id, active_end, duration_end):
+def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0):
     status_counts = Counter()
     for sample in members:
         row = sample.get("row")
@@ -175,7 +175,7 @@ def _summary(members, trace_by_id, active_end, duration_end):
         record = trace_by_id[sample["request_id"]]
         submitted = row.get("actual_submit_offset_s")
         completed = row.get("completion_offset_s")
-        scheduled = row.get("scheduled_arrival_offset_s", record["scheduled_offset_s"])
+        scheduled = record["scheduled_offset_s"] / time_scale
         if submitted is not None and completed is not None:
             offered.append((completed - scheduled) * 1000)
         output = row.get("completion_tokens")
@@ -190,7 +190,7 @@ def _summary(members, trace_by_id, active_end, duration_end):
             drain_success += 1
             if isinstance(output, int):
                 drain_tokens += output
-        elif completed is not None and active_end is not None and scheduled < active_end and completed < active_end and completed - scheduled <= 10:
+        elif completed is not None and active_end is not None and scheduled < active_end and completed < active_end and completed - scheduled <= 10 / time_scale:
             goodput += 1
             if isinstance(output, int):
                 active_tokens += output
@@ -404,7 +404,7 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             members = {side: [{"request_id": row["request_id"], "row":
                                (python_rows if side == "python" else rust_rows).get(row["request_id"])}
                               for row in selected] for side in SIDES}
-            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end) for side in SIDES}
+            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end, time_scale) for side in SIDES}
             groups.append({"phase_id": phase, "model": model, "traffic": traffic_kind,
                            **summaries, "rust_minus_python": _delta(summaries["rust"], summaries["python"])})
         pair_reports.append({"pair_number": number, "python": pair_runs["python"], "rust": pair_runs["rust"], "groups": groups})

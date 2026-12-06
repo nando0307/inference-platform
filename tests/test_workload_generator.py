@@ -1,12 +1,16 @@
 import asyncio
 import json
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from random import Random
 
 import httpx
 
 from benchmarks.workload_generator.arrivals import arrivals
+from benchmarks.workload_generator.cli import main as workload_main
 from benchmarks.workload_generator.config import load_scenario
 from benchmarks.workload_generator.executor import _request, _sse_events, _strict_json, replay_trace
 from benchmarks.workload_generator.prompts import PromptProvider
@@ -67,6 +71,52 @@ class WorkloadGeneratorTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
             path.with_suffix(".meta.json").unlink(missing_ok=True)
+
+    def test_generic_replay_records_results_without_gateway_preflight(self):
+        seen = []
+
+        class Endpoint(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append(self.path)
+                self.send_error(404)
+
+            def do_POST(self):
+                seen.append(self.path)
+                request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                body = json.dumps({"id": "chatcmpl-id", "object": "chat.completion", "model": request["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Request-ID", "id")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with tempfile.TemporaryDirectory() as temp:
+            trace = Path(temp) / "trace.jsonl"
+            output = Path(temp) / "results.jsonl"
+            record = {"trace_schema_version": 1, "trace_id": "t", "request_id": "r",
+                "scenario_id": "fixture", "phase_id": "active", "scheduled_offset_s": 0,
+                "model": S, "model_revision": "rev", "stream": False, "actual_prompt_tokens": 1,
+                "messages": [{"role": "user", "content": "hi"}], "max_tokens": 2,
+                "temperature": 0, "top_p": 1, "request_timeout_s": 2}
+            write_trace([record], {"trace_schema_version": 1, "request_count": 1,
+                                   "duration_s": .02}, trace)
+            self.assertEqual(workload_main(["replay", "--trace", str(trace), "--endpoint",
+                f"http://127.0.0.1:{server.server_port}", "--output", str(output)]), 0)
+            self.assertEqual(json.loads(output.read_text().splitlines()[0])["status"], "success")
+            self.assertEqual(seen, ["/v1/chat/completions"])
+            self.assertFalse(output.with_suffix(".run.json").exists())
 
     def test_arrival_processes_are_seeded(self):
         self.assertEqual(list(arrivals(0, 10, 1, "poisson", Random(7))),
