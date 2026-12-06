@@ -16,6 +16,7 @@ from pathlib import Path
 from .config import load_scenario
 from .prompts import PromptProvider, load_tokenizers
 from .executor import _request, replay_trace
+from .gateway_compare import _runtime_versions_valid
 from .recorder import write_results, summarize_results
 from .trace import generate_trace, metadata, read_trace, write_trace
 
@@ -75,12 +76,13 @@ def main(argv=None):
                     or not isinstance(row.get("model"), str) or not row["model"]
                     for row in config_data["workers"])):
             raise SystemExit("Serving config must declare workers to verify before replay.")
+        binary_hash = hashlib.sha256(Path(args.rust_binary).read_bytes()).hexdigest() if args.rust_binary else None
         manifest_bytes = Path(args.server_runtime_manifest).read_bytes()
         runtime_manifest = json.loads(manifest_bytes)
-        if (not isinstance(runtime_manifest, dict) or not isinstance(runtime_manifest.get("worker"), dict)
-                or not isinstance(runtime_manifest.get("gateway"), dict)
-                or not isinstance(runtime_manifest["gateway"].get(args.implementation), dict)):
-            raise SystemExit("Runtime manifest must contain worker and selected gateway runtime objects.")
+        if (not _runtime_versions_valid(runtime_manifest, args.implementation)
+                or (args.implementation == "rust" and
+                    runtime_manifest["gateway"]["rust"]["release_binary_sha256"] != binary_hash)):
+            raise SystemExit("Runtime manifest must contain worker and selected gateway version evidence.")
         hardware_observation = runtime_manifest.get("hardware")
         if not isinstance(hardware_observation, dict):
             raise SystemExit("Runtime manifest must include a hardware observation (use an explicit unavailable/CPU-fixture record when applicable).")
@@ -91,7 +93,6 @@ def main(argv=None):
             if (len(configured_uuids) != 2 or configured_uuids != observed_uuids
                     or any(row.get("name") != "Tesla T4" for row in observed_devices if isinstance(row, dict))):
                 raise SystemExit("Runtime hardware observation does not match the two configured Tesla T4 devices.")
-        binary_hash = hashlib.sha256(Path(args.rust_binary).read_bytes()).hexdigest() if args.rust_binary else None
         max_inflight, max_connections = args.max_inflight or 64, args.max_connections or 64
         settings = {"max_inflight": max_inflight, "max_connections": max_connections,
                     "time_scale": args.time_scale, "drain_timeout_s": args.drain_timeout,

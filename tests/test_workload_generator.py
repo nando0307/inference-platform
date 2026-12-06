@@ -1,9 +1,10 @@
 import asyncio
+import hashlib
 import json
-from contextlib import nullcontext
 import tempfile
 import threading
 import unittest
+from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from random import Random
@@ -142,11 +143,13 @@ class WorkloadGeneratorTests(unittest.TestCase):
                          "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
             config = root / "config.json"
             config.write_text(json.dumps({"workers": [{"id": "w", "model": S}]}))
-            manifest = root / "runtime.json"
-            manifest.write_text(json.dumps({"worker": {}, "gateway": {"python": {}, "rust": {}},
-                                            "hardware": {"kind": "cpu-fixture"}}))
             binary = root / "rust-gateway"
             binary.write_bytes(b"release binary")
+            manifest = root / "runtime.json"
+            manifest.write_text(json.dumps({"worker": {"python": "3.12"},
+                "gateway": {"python": {"python": "3.12", "fastapi": "fixture", "uvicorn": "fixture"},
+                            "rust": {"rustc": "fixture", "release_binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest()}},
+                "hardware": {"kind": "cpu-fixture"}}))
             for side, absent in (("python", "--config"), ("rust", "--config"),
                                  ("python", "--server-runtime-manifest"),
                                  ("rust", "--server-runtime-manifest"), ("rust", "--rust-binary")):
@@ -164,6 +167,34 @@ class WorkloadGeneratorTests(unittest.TestCase):
                             workload_main(command)
                     self.assertFalse(output.exists())
                     self.assertFalse(list(root.glob(".*.partial-*")))
+            for side, field in (("python", "worker"), ("python", "gateway"),
+                                ("rust", "worker"), ("rust", "gateway")):
+                with self.subTest(side=side, field=field):
+                    original = manifest.read_bytes()
+                    data = json.loads(original)
+                    if field == "worker":
+                        data["worker"] = {}
+                    else:
+                        data["gateway"][side] = {}
+                    manifest.write_text(json.dumps(data))
+                    with patch("httpx.AsyncClient", side_effect=AssertionError("network reached")):
+                        with self.assertRaises(SystemExit):
+                            workload_main(["replay", "--trace", str(trace), "--endpoint", "http://gateway",
+                                           "--output", str(root / "empty-versions.jsonl"), "--implementation", side,
+                                           "--config", str(config), "--server-runtime-manifest", str(manifest),
+                                           "--rust-binary", str(binary)])
+                    manifest.write_bytes(original)
+            original = manifest.read_bytes()
+            data = json.loads(original)
+            data["gateway"]["rust"]["release_binary_sha256"] = "0" * 64
+            manifest.write_text(json.dumps(data))
+            with patch("httpx.AsyncClient", side_effect=AssertionError("network reached")):
+                with self.assertRaises(SystemExit):
+                    workload_main(["replay", "--trace", str(trace), "--endpoint", "http://gateway",
+                                   "--output", str(root / "wrong-binary.jsonl"), "--implementation", "rust",
+                                   "--config", str(config), "--server-runtime-manifest", str(manifest),
+                                   "--rust-binary", str(binary)])
+            manifest.write_bytes(original)
             binary.unlink()
             with patch("httpx.AsyncClient", side_effect=AssertionError("network reached")):
                 with self.assertRaises(FileNotFoundError):
@@ -212,8 +243,9 @@ class WorkloadGeneratorTests(unittest.TestCase):
             config.write_text(json.dumps({"workers": [{"id": "w", "model": S}],
                                           "models": [{"id": S, "revision": "rev"}]}))
             manifest = Path(temp) / "runtime.json"
-            manifest.write_text(json.dumps({"worker": {}, "gateway": {"python": {}},
-                                            "hardware": {"kind": "cpu-fixture"}}))
+            manifest.write_text(json.dumps({"worker": {"python": "3.12"},
+                "gateway": {"python": {"python": "3.12", "fastapi": "fixture", "uvicorn": "fixture"}},
+                "hardware": {"kind": "cpu-fixture"}}))
             write_trace([{"trace_schema_version": 1, "request_id": "r"}],
                         {"trace_schema_version": 1, "request_count": 1, "duration_s": 0,
                          "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)

@@ -75,6 +75,23 @@ def _gateway_runtime(metadata):
     return value if isinstance(value, dict) else {}
 
 
+def _runtime_versions_valid(manifest, side):
+    if not isinstance(manifest, dict) or side not in SIDES:
+        return False
+    worker = manifest.get("worker")
+    gateway = manifest.get("gateway")
+    runtime = gateway.get(side) if isinstance(gateway, dict) else None
+    hardware = manifest.get("hardware")
+    fields = ("python", "fastapi", "uvicorn") if side == "python" else ("rustc",)
+    return (isinstance(worker, dict) and isinstance(runtime, dict)
+            and isinstance(worker.get("python"), str) and bool(worker["python"])
+            and all(isinstance(runtime.get(key), str) and runtime[key] for key in fields)
+            and (side != "rust" or _hex_digest(runtime.get("release_binary_sha256")))
+            and (not isinstance(hardware, dict) or hardware.get("kind") != "two-t4"
+                 or all(isinstance(worker.get(key), str) and worker[key]
+                        for key in ("torch", "vllm", "cuda"))))
+
+
 def _number(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
@@ -326,6 +343,9 @@ def _delta(candidate, baseline):
         candidate["active_slo_goodput"]["requests_per_second"] - baseline["active_slo_goodput"]["requests_per_second"]
         if candidate["active_slo_goodput"]["requests_per_second"] is not None
         and baseline["active_slo_goodput"]["requests_per_second"] is not None else None)
+    for field in ("active_output_tokens_per_second", "drain_period_output_tokens_per_second"):
+        result[field] = (candidate[field] - baseline[field]
+                         if candidate[field] is not None and baseline[field] is not None else None)
     return result
 
 
@@ -445,7 +465,7 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
         gateway_runtime = manifest.get("gateway", {})
         if not isinstance(gateway_runtime, dict):
             gateway_runtime = {}
-        if not isinstance(manifest.get("worker"), dict) or not isinstance(gateway_runtime, dict) or not isinstance(gateway_runtime.get(side), dict):
+        if not _runtime_versions_valid(manifest, side):
             reasons.append(f"{side}_pair_{pair}:runtime_versions_incomplete")
         hardware = manifest.get("hardware")
         if not isinstance(hardware, dict) or hardware.get("kind") not in ("two-t4", "cpu-fixture"):
@@ -468,7 +488,7 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
                 reasons.append(f"{side}_pair_{pair}:configured_and_observed_gpu_identity_mismatch")
         if not _hex_digest(meta.get("server_runtime_manifest_sha256")):
             reasons.append(f"{side}_pair_{pair}:runtime_manifest_hash_missing")
-        rust_runtime = gateway_runtime.get("rust") if isinstance(gateway_runtime, dict) else None
+        rust_runtime = gateway_runtime.get("rust")
         if side == "rust" and (not isinstance(rust_runtime, dict)
                                 or rust_runtime.get("release_binary_sha256") != meta.get("rust_release_binary_sha256")):
             reasons.append(f"{side}_pair_{pair}:runtime_binary_hash_mismatch")

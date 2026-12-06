@@ -87,8 +87,9 @@ class GatewayComparisonTests(unittest.TestCase):
                     "rust_release_binary_sha256": "b" * 64 if side == "rust" else None,
                     "server_runtime_manifest": {"worker": {"python": "3.12", "torch": "fixture", "vllm": "fixture"},
                         "hardware": {"kind": "cpu-fixture", "devices": []},
-                        "gateway": {side: ({"version": "fixture", "release_binary_sha256": "b" * 64}
-                                            if side == "rust" else {"version": "fixture"})}},
+                        "gateway": {side: ({"rustc": "fixture", "release_binary_sha256": "b" * 64}
+                                            if side == "rust" else {"python": "3.12", "fastapi": "fixture",
+                                                                    "uvicorn": "fixture"})}},
                     "server_runtime_manifest_sha256": "c" * 64,
                     "worker_identity_sources": {"reported_by_gateway_metrics": {"small-0": {
                         "host": "local", "physical_gpu_uuid": "fixture-gpu", "cuda_device": 0}}},
@@ -120,6 +121,45 @@ class GatewayComparisonTests(unittest.TestCase):
         sse = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "sse")
         self.assertEqual(sse["python"]["streamed_first_text_latency_ms"]["n"], 1)
         self.assertIsNone(next(row for row in groups if row["traffic"] == "json")["python"]["streamed_first_text_latency_ms"]["p50"])
+
+    def test_aggregate_token_rate_deltas_use_matched_active_and_drain_windows(self):
+        path = self.rust_paths[0]
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in (rows[0], rows[2]):
+            row["completion_tokens"] = 1
+            row["total_tokens"] = 2
+        self._write_run(path, rows, "rust", 1)
+        report = self._report()
+        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        group = next(row for row in report["pairs"][0]["groups"]
+                     if row["phase_id"] == "all" and row["traffic"] == "all")
+        self.assertAlmostEqual(group["rust_minus_python"]["active_output_tokens_per_second"], -1 / 3)
+        self.assertEqual(group["rust_minus_python"]["drain_period_output_tokens_per_second"], -1)
+        active = next(row for row in report["pairs"][0]["groups"]
+                      if row["phase_id"] == "active" and row["traffic"] == "combined")
+        self.assertAlmostEqual(active["rust_minus_python"]["active_output_tokens_per_second"], -1 / 3)
+        self.assertIsNone(active["rust_minus_python"]["drain_period_output_tokens_per_second"])
+
+    def test_empty_runtime_versions_make_all_six_runs_ineligible(self):
+        files = {path.with_suffix(".run.json"): path.with_suffix(".run.json").read_bytes()
+                 for path in self.python_paths + self.rust_paths}
+        for field in ("worker", "gateway"):
+            with self.subTest(field=field):
+                for path, original in files.items():
+                    metadata = json.loads(original)
+                    if field == "worker":
+                        metadata["server_runtime_manifest"]["worker"] = {}
+                    else:
+                        metadata["server_runtime_manifest"]["gateway"][metadata["implementation"]] = {}
+                    path.write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertEqual(sum("runtime_versions_incomplete" in reason
+                                     for reason in report["eligibility_reasons"]), 6)
+                self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+        for path, original in files.items():
+            path.write_bytes(original)
+        self.assertTrue(self._report()["comparison_eligible"])
 
     def test_warmups_require_validated_http_success(self):
         run = self.rust_paths[0].with_suffix(".run.json")
@@ -256,6 +296,8 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertIsNone(all_group["rust"]["drain_period_output_tokens_per_second"])
         self.assertIsNone(all_group["rust"]["completed_after_observation_window"])
         self.assertIsNone(all_group["rust_minus_python"]["active_slo_goodput_requests_per_second"])
+        self.assertIsNone(all_group["rust_minus_python"]["active_output_tokens_per_second"])
+        self.assertIsNone(all_group["rust_minus_python"]["drain_period_output_tokens_per_second"])
         self.assertIsNotNone(all_group["python"]["active_slo_goodput"]["requests_per_second"])
         active = next(row for row in report["pairs"][0]["groups"]
                       if row["phase_id"] == "active" and row["traffic"] == "combined")
