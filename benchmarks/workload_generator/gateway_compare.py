@@ -14,20 +14,39 @@ STATUSES = (*RESULT_STATUSES, "invalid_result")
 SIDES = ("python", "rust")
 
 
+def _parse_json(raw):
+    nonfinite = False
+
+    def mark(value):
+        nonlocal nonfinite
+        nonfinite = True
+        return f"<nonfinite:{value}>"
+
+    def number(value):
+        parsed = float(value)
+        return parsed if isfinite(parsed) else mark(value)
+
+    value = json.loads(raw, parse_constant=mark, parse_float=number)
+    return value, nonfinite
+
+
 def _jsonl(path):
     rows = []
+    nonfinite = False
     with Path(path).open(encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, 1):
             if line.strip():
                 try:
-                    rows.append(json.loads(line))
+                    row, invalid = _parse_json(line)
+                    rows.append(row)
+                    nonfinite |= invalid
                 except ValueError as error:
                     raise ValueError(f"Invalid JSONL at {path}:{line_number}.") from error
-    return rows
+    return rows, nonfinite
 
 
 def _sidecar(path):
-    return json.loads(Path(path).with_suffix(".run.json").read_text(encoding="utf-8"))
+    return _parse_json(Path(path).with_suffix(".run.json").read_text(encoding="utf-8"))
 
 
 def _dist(values):
@@ -65,13 +84,13 @@ def _matches_elapsed(milliseconds, start, end):
 
 
 def _read_run(path, expected_implementation, trace, time_scale):
-    meta = _sidecar(path)
-    rows = _jsonl(path)
+    meta, meta_nonfinite = _sidecar(path)
+    rows, rows_nonfinite = _jsonl(path)
     if not isinstance(meta, dict):
         return {"path": str(path), "metadata": {}, "raw_metadata": meta, "rows": {},
                 "raw_rows": rows, "result_count": len(rows), "missing_count": len(trace),
-                "reasons": ["run_metadata_not_object"]}
-    reasons = []
+                "reasons": ["run_metadata_not_object"] + (["nonfinite_run_artifact"] if meta_nonfinite or rows_nonfinite else [])}
+    reasons = ["nonfinite_run_artifact"] if meta_nonfinite or rows_nonfinite else []
     if meta.get("implementation") != expected_implementation:
         reasons.append("implementation_label_mismatch")
     if meta.get("pair_number") not in (1, 2, 3):
@@ -167,6 +186,32 @@ def _read_run(path, expected_implementation, trace, time_scale):
         reasons.append("post_replay_ownership_not_clear")
     if meta.get("post_ownership_clear") is not endpoint_snapshots.get("post_ownership_clear"):
         reasons.append("post_ownership_status_inconsistent")
+    for phase in ("pre", "post"):
+        snapshot = endpoint_snapshots.get(phase)
+        if not isinstance(snapshot, dict):
+            reasons.append(f"{phase}_endpoint_snapshot_missing_or_invalid")
+            continue
+        for endpoint in ("health", "ready", "metrics"):
+            observation = snapshot.get(endpoint)
+            if (not isinstance(observation, dict) or observation.get("status_code") != 200
+                    or not isinstance(observation.get("body"), dict)):
+                reasons.append(f"{phase}_{endpoint}_snapshot_missing_or_invalid")
+        metrics = snapshot.get("metrics")
+        body = metrics.get("body") if isinstance(metrics, dict) else None
+        if (not isinstance(body, dict) or not isinstance(body.get("models"), dict) or not body["models"]
+                or not isinstance(body.get("workers"), dict) or not body["workers"]):
+            reasons.append(f"{phase}_metrics_snapshot_missing_or_invalid")
+    runtime = meta.get("observed_runtime")
+    packages = runtime.get("packages") if isinstance(runtime, dict) else None
+    if (not isinstance(runtime, dict)
+            or any(not isinstance(runtime.get(key), str) or not runtime[key]
+                   for key in ("platform", "architecture", "python"))
+            or "rustc" not in runtime or not isinstance(packages, dict)
+            or any(key not in packages or (packages[key] is not None
+                   and (not isinstance(packages[key], str) or not packages[key]))
+                   for key in ("httpx", "fastapi", "uvicorn", "torch", "vllm"))
+            or not isinstance(packages.get("httpx"), str) or not packages["httpx"]):
+        reasons.append("observed_runtime_missing_or_invalid")
     warmups = endpoint_snapshots.get("warmups", [])
     if not isinstance(warmups, list):
         warmups = []
@@ -281,13 +326,13 @@ def _delta(candidate, baseline):
 def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     if len(python_paths) != 3 or len(rust_paths) != 3:
         raise ValueError("Provide exactly three Python and three Rust replay result files.")
-    raw_trace_rows = _jsonl(trace_path)
+    raw_trace_rows, rows_nonfinite = _jsonl(trace_path)
     trace_meta_path = Path(trace_path).with_suffix(".meta.json")
-    raw_trace_meta = json.loads(trace_meta_path.read_text(encoding="utf-8"))
+    raw_trace_meta, meta_nonfinite = _parse_json(trace_meta_path.read_text(encoding="utf-8"))
     trace_meta = raw_trace_meta if isinstance(raw_trace_meta, dict) else {}
     trace_hash = hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()
     metadata_hash = hashlib.sha256(trace_meta_path.read_bytes()).hexdigest()
-    reasons = []
+    reasons = ["trace:nonfinite_artifact"] if rows_nonfinite or meta_nonfinite else []
     if not isinstance(raw_trace_meta, dict):
         reasons.append("trace:metadata_not_object")
     if trace_meta.get("trace_schema_version") != 1 or trace_meta.get("request_count") != len(raw_trace_rows):
@@ -333,7 +378,7 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
                 or not _number(record.get("scheduled_offset_s"))
                 or not (phase.get("start_s", 0) <= record.get("scheduled_offset_s", -1) < phase.get("end_s", 0))):
             reasons.append("trace:request_metadata_mismatch")
-    first_meta = _sidecar(python_paths[0])
+    first_meta, _ = _sidecar(python_paths[0])
     replay_settings = first_meta.get("replay_settings") if isinstance(first_meta, dict) else None
     time_scale = replay_settings.get("time_scale", 1.0) if isinstance(replay_settings, dict) else 1.0
     if not isinstance(time_scale, (int, float)) or isinstance(time_scale, bool) or not isfinite(time_scale) or time_scale <= 0:

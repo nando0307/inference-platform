@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from benchmarks.workload_generator.gateway_compare import _summary, compare_gateway_pairs
+from benchmarks.workload_generator.gateway_compare import _summary, compare_gateway_pairs, main as compare_main
 from benchmarks.workload_generator.trace import write_trace
 
 SMALL = "Qwen/Qwen2.5-0.5B-Instruct"
@@ -70,6 +70,10 @@ class GatewayComparisonTests(unittest.TestCase):
         trace_meta_path = self.trace_path.with_suffix(".meta.json")
         order_seconds = {("python", 1): 0, ("rust", 1): 1, ("rust", 2): 2,
                          ("python", 2): 3, ("python", 3): 4, ("rust", 3): 5}
+        snapshot = {"health": {"status_code": 200, "body": {"status": "alive"}},
+                    "ready": {"status_code": 200, "body": {"ready": True}},
+                    "metrics": {"status_code": 200, "body": {
+                        "models": {SMALL: {"ready": 1}}, "workers": {"small-0": {"state": "ready"}}}}}
         metadata = {"schema_version": 1, "implementation": side, "pair_number": pair,
                     "source_commit": "a" * 40, "trace_id": "t",
                     "trace_sha256": hashlib.sha256(self.trace_path.read_bytes()).hexdigest(),
@@ -90,8 +94,11 @@ class GatewayComparisonTests(unittest.TestCase):
                         "host": "local", "physical_gpu_uuid": "fixture-gpu", "cuda_device": 0}}},
                     "full_observation_window": True, "replay_elapsed_s": 4.0,
                     "post_ownership_clear": True,
-                    "endpoint_snapshots": {"pre_ready": True, "post_ready": True,
-                        "post_ownership_clear": True,
+                    "observed_runtime": {"platform": "fixture", "architecture": "cpu", "python": "3.12",
+                                         "rustc": None, "packages": {"httpx": "fixture", "fastapi": None,
+                                                                  "uvicorn": None, "torch": None, "vllm": None}},
+                    "endpoint_snapshots": {"pre": snapshot, "post": snapshot,
+                        "pre_ready": True, "post_ready": True, "post_ownership_clear": True,
                         "warmups": [{"model": SMALL, "status": "success"} for _ in range(3)]},
                     "client_limited": limited, "complete": complete,
                     "status": "complete" if complete else "incomplete",
@@ -113,6 +120,63 @@ class GatewayComparisonTests(unittest.TestCase):
         sse = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "sse")
         self.assertEqual(sse["python"]["streamed_first_text_latency_ms"]["n"], 1)
         self.assertIsNone(next(row for row in groups if row["traffic"] == "json")["python"]["streamed_first_text_latency_ms"]["p50"])
+
+    def test_complete_runs_require_snapshot_and_runtime_evidence(self):
+        run = self.rust_paths[0].with_suffix(".run.json")
+        original = json.loads(run.read_text())
+        for phase in ("pre", "post"):
+            for endpoint in ("health", "ready", "metrics"):
+                with self.subTest(phase=phase, endpoint=endpoint):
+                    metadata = json.loads(json.dumps(original))
+                    del metadata["endpoint_snapshots"][phase][endpoint]
+                    run.write_text(json.dumps(metadata))
+                    report = self._report()
+                    self.assertFalse(report["comparison_eligible"])
+                    self.assertTrue(any(f"{phase}_{endpoint}_snapshot_missing_or_invalid" in reason
+                                        for reason in report["eligibility_reasons"]))
+                    self.assertEqual(len(report["pairs"][0]["rust"]["raw_rows"]), 3)
+        for field in ("observed_runtime", "packages"):
+            with self.subTest(field=field):
+                metadata = json.loads(json.dumps(original))
+                if field == "packages":
+                    del metadata["observed_runtime"][field]
+                else:
+                    del metadata[field]
+                run.write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("observed_runtime_missing_or_invalid" in reason
+                                    for reason in report["eligibility_reasons"]))
+        run.write_text(json.dumps(original))
+        self.assertTrue(self._report()["comparison_eligible"])
+
+    def test_nonfinite_artifacts_still_write_ineligible_report(self):
+        trace_meta = self.trace_path.with_suffix(".meta.json")
+        run = self.rust_paths[0]
+        run_meta = run.with_suffix(".run.json")
+        originals = {path: path.read_bytes() for path in (self.trace_path, trace_meta, run, run_meta)}
+        for kind, path in (("trace_metadata", trace_meta), ("trace_row", self.trace_path),
+                           ("run_metadata", run_meta), ("result_row", run)):
+            with self.subTest(kind=kind):
+                for target, content in originals.items():
+                    target.write_bytes(content)
+                if kind.endswith("metadata"):
+                    value = json.loads(path.read_text())
+                    value["duration_s" if kind == "trace_metadata" else "extra"] = float("nan")
+                    path.write_text(json.dumps(value))
+                else:
+                    rows = [json.loads(line) for line in path.read_text().splitlines()]
+                    rows[0]["extra"] = float("inf")
+                    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                output = self.trace_path.parent / f"nonfinite-{kind}.json"
+                self.assertEqual(compare_main(["--trace", str(self.trace_path),
+                    "--python", *(str(path) for path in self.python_paths),
+                    "--rust", *(str(path) for path in self.rust_paths),
+                    "--output", str(output)]), 2)
+                report = json.loads(output.read_text())
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("nonfinite_artifact" in reason for reason in report["eligibility_reasons"]))
+                self.assertEqual(len(report["pairs"][0]["rust"]["raw_rows"]), 3)
 
     def test_client_limited_and_incomplete_runs_remain_diagnostic_but_ineligible(self):
         run = self.rust_paths[0]
