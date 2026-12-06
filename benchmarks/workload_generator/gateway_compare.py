@@ -9,8 +9,6 @@ from datetime import datetime
 from math import isfinite
 from pathlib import Path
 
-from .trace import read_trace
-
 RESULT_STATUSES = ("success", "error", "rejected", "canceled", "timeout", "not_submitted")
 STATUSES = (*RESULT_STATUSES, "invalid_result")
 SIDES = ("python", "rust")
@@ -151,6 +149,8 @@ def _read_run(path, expected_implementation, trace, time_scale):
         reasons.append(incomplete_reason if isinstance(incomplete_reason, str) and incomplete_reason else "run_incomplete")
     if incomplete_reason is not None and (not isinstance(incomplete_reason, str) or not incomplete_reason):
         reasons.append("invalid_incomplete_reason")
+    if meta.get("complete") is True and incomplete_reason is not None:
+        reasons.append("complete_run_has_incomplete_reason")
     if meta.get("status") != ("complete" if meta.get("complete") is True else "incomplete"):
         reasons.append("run_status_inconsistent")
     if meta.get("complete") is not True and not meta.get("incomplete_reason"):
@@ -165,6 +165,8 @@ def _read_run(path, expected_implementation, trace, time_scale):
         reasons.append("post_replay_readiness_missing")
     if endpoint_snapshots.get("post_ownership_clear") is not True:
         reasons.append("post_replay_ownership_not_clear")
+    if meta.get("post_ownership_clear") is not endpoint_snapshots.get("post_ownership_clear"):
+        reasons.append("post_ownership_status_inconsistent")
     warmups = endpoint_snapshots.get("warmups", [])
     if not isinstance(warmups, list):
         warmups = []
@@ -279,15 +281,20 @@ def _delta(candidate, baseline):
 def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     if len(python_paths) != 3 or len(rust_paths) != 3:
         raise ValueError("Provide exactly three Python and three Rust replay result files.")
-    raw_trace_rows = read_trace(trace_path)
+    raw_trace_rows = _jsonl(trace_path)
     trace_meta_path = Path(trace_path).with_suffix(".meta.json")
-    trace_meta = json.loads(trace_meta_path.read_text(encoding="utf-8"))
+    raw_trace_meta = json.loads(trace_meta_path.read_text(encoding="utf-8"))
+    trace_meta = raw_trace_meta if isinstance(raw_trace_meta, dict) else {}
     trace_hash = hashlib.sha256(Path(trace_path).read_bytes()).hexdigest()
     metadata_hash = hashlib.sha256(trace_meta_path.read_bytes()).hexdigest()
     reasons = []
+    if not isinstance(raw_trace_meta, dict):
+        reasons.append("trace:metadata_not_object")
+    if trace_meta.get("trace_schema_version") != 1 or trace_meta.get("request_count") != len(raw_trace_rows):
+        reasons.append("trace:metadata_inconsistent")
     trace_rows = []
     for row in raw_trace_rows:
-        if (not isinstance(row, dict)
+        if (not isinstance(row, dict) or row.get("trace_schema_version") != 1
                 or any(not isinstance(row.get(field), str) or not row[field]
                        for field in ("request_id", "trace_id", "scenario_id", "phase_id", "model", "model_revision"))
                 or type(row.get("stream")) is not bool
@@ -366,6 +373,14 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             reasons.append(f"{side}_pair_{pair}:serving_config_model_revisions_mismatch")
         if meta.get("full_observation_window") is not True:
             reasons.append(f"{side}_pair_{pair}:full_observation_window_missing")
+        settings = meta.get("replay_settings")
+        scale = settings.get("time_scale") if isinstance(settings, dict) else None
+        elapsed = meta.get("replay_elapsed_s")
+        duration = trace_meta.get("duration_s")
+        if (not _number(scale) or scale == 0 or not _number(elapsed) or not _number(duration)
+                or not isinstance(settings, dict) or settings.get("duration_s") != duration
+                or (meta.get("full_observation_window") is True and elapsed < duration / scale)):
+            reasons.append(f"{side}_pair_{pair}:observation_window_metadata_inconsistent")
         if not meta.get("server_runtime_manifest"):
             reasons.append(f"{side}_pair_{pair}:server_runtime_manifest_missing")
         manifest = meta.get("server_runtime_manifest")
@@ -433,13 +448,14 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
                                for run in runs if run["metadata"].get("implementation") == side}
         if len(gateway_runtime_set) != 1:
             reasons.append(f"runs:{side}_gateway_runtime_version_mismatch")
-        binary_set = {run["metadata"].get("rust_release_binary_sha256") for run in runs
-                      if run["metadata"].get("implementation") == side}
-        if side == "rust" and (len(binary_set) != 1 or not all(_hex_digest(value) for value in binary_set)):
+        binary_hashes = [run["metadata"].get("rust_release_binary_sha256") for run in runs
+                         if run["metadata"].get("implementation") == side]
+        if side == "rust" and (not binary_hashes or not all(_hex_digest(value) for value in binary_hashes)
+                               or len(set(binary_hashes)) != 1):
             reasons.append("runs:rust_release_binary_mismatch")
-        manifest_hashes = {run["metadata"].get("server_runtime_manifest_sha256") for run in runs
-                           if run["metadata"].get("implementation") == side}
-        if len(manifest_hashes) != 1 or None in manifest_hashes:
+        manifest_hashes = [run["metadata"].get("server_runtime_manifest_sha256") for run in runs
+                           if run["metadata"].get("implementation") == side]
+        if not manifest_hashes or not all(_hex_digest(value) for value in manifest_hashes) or len(set(manifest_hashes)) != 1:
             reasons.append(f"runs:{side}_runtime_manifest_mismatch")
     pair_reports = []
     for number in (1, 2, 3):

@@ -88,7 +88,8 @@ class GatewayComparisonTests(unittest.TestCase):
                     "server_runtime_manifest_sha256": "c" * 64,
                     "worker_identity_sources": {"reported_by_gateway_metrics": {"small-0": {
                         "host": "local", "physical_gpu_uuid": "fixture-gpu", "cuda_device": 0}}},
-                    "full_observation_window": True,
+                    "full_observation_window": True, "replay_elapsed_s": 4.0,
+                    "post_ownership_clear": True,
                     "endpoint_snapshots": {"pre_ready": True, "post_ready": True,
                         "post_ownership_clear": True,
                         "warmups": [{"model": SMALL, "status": "success"} for _ in range(3)]},
@@ -267,6 +268,50 @@ class GatewayComparisonTests(unittest.TestCase):
         report = self._report()
         self.assertFalse(report["comparison_eligible"])
         self.assertIn("trace:request_metadata_mismatch", report["eligibility_reasons"])
+
+    def test_malformed_trace_and_digest_shapes_keep_diagnostic_report(self):
+        run = self.rust_paths[0]
+        original_run = json.loads(run.with_suffix(".run.json").read_text())
+        for field in ("rust_release_binary_sha256", "server_runtime_manifest_sha256"):
+            with self.subTest(field=field):
+                run.with_suffix(".run.json").write_text(json.dumps({**original_run, field: ["b" * 64]}))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("mismatch" in reason or "invalid" in reason
+                                    for reason in report["eligibility_reasons"]))
+                self.assertEqual(len(report["pairs"][0]["rust"]["raw_rows"]), 3)
+        run.with_suffix(".run.json").write_text(json.dumps(original_run))
+        meta_path = self.trace_path.with_suffix(".meta.json")
+        meta_path.write_text("[]")
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertIn("trace:metadata_not_object", report["eligibility_reasons"])
+        self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+        write_trace(self.records, self.meta, self.trace_path)
+        rows = [json.loads(line) for line in self.trace_path.read_text().splitlines()]
+        rows[0] = None
+        self.trace_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertIn("trace:invalid_request_identity", report["eligibility_reasons"])
+        self.assertEqual(report["trace"]["request_count"], 3)
+        self.assertEqual(len(report["pairs"][0]["python"]["raw_rows"]), 3)
+
+    def test_contradictory_run_evidence_is_ineligible(self):
+        run = self.rust_paths[0]
+        original = json.loads(run.with_suffix(".run.json").read_text())
+        cases = (("incomplete_reason", "interrupted", "complete_run_has_incomplete_reason"),
+                 ("post_ownership_clear", False, "post_ownership_status_inconsistent"),
+                 ("replay_elapsed_s", 2.0, "observation_window_metadata_inconsistent"))
+        for field, value, reason in cases:
+            with self.subTest(field=field):
+                run.with_suffix(".run.json").write_text(json.dumps({**original, field: value}))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any(reason in entry for entry in report["eligibility_reasons"]))
+                self.assertEqual(len(report["pairs"][0]["rust"]["raw_rows"]), 3)
+        run.with_suffix(".run.json").write_text(json.dumps(original))
+        self.assertTrue(self._report()["comparison_eligible"])
 
     def test_trace_row_revision_must_match_trace_metadata(self):
         self.records[0]["model_revision"] = "other"
