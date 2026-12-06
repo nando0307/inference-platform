@@ -143,21 +143,35 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                 return Path(directory) if value == "/tmp" else Path(value)
 
             for implementation in ("python", "rust"):
-                with self.subTest(implementation=implementation), \
-                        patch.object(runner, "Path", side_effect=local_path), \
-                        patch.object(Path, "exists", return_value=True), \
-                        patch.object(runner.subprocess, "Popen", side_effect=[owner, public]), \
-                        patch.object(runner, "_wait_ready", side_effect=(
-                            RuntimeError("unready") if implementation == "python" else [None, RuntimeError("unready")])), \
-                        patch.object(runner, "_clean_gpu_processes", return_value=True), \
-                        patch.object(runner, "_stop_process", side_effect=lambda process, **kwargs: {
-                            "status": "already_stopped" if process is None else "stopped",
-                            "returncode": int(process is (owner if implementation == "python" else public))}):
-                    with self.assertRaises(runner.StartupCleanupError) as caught:
-                        runner._start_arm(implementation, config, "token")
-                failing = "owner" if implementation == "python" else "public"
-                self.assertEqual(caught.exception.cleanup[failing]["returncode"], 1)
-                self.assertTrue(caught.exception.cleanup["gpu_processes_clear"])
+                for failure in ("nonzero", "timeout"):
+                    failing = "owner" if implementation == "python" else "public"
+                    failed_process = owner if implementation == "python" else public
+
+                    def stop(process, **kwargs):
+                        if process is failed_process:
+                            if failure == "timeout":
+                                raise runner.subprocess.TimeoutExpired("gateway", 10)
+                            return {"status": "stopped", "returncode": 1}
+                        return {"status": "stopped", "returncode": 0}
+
+                    with self.subTest(implementation=implementation, failure=failure), \
+                            patch.object(runner, "Path", side_effect=local_path), \
+                            patch.object(Path, "exists", return_value=True), \
+                            patch.object(runner.subprocess, "Popen", side_effect=[owner, public]), \
+                            patch.object(runner, "_wait_ready", side_effect=(
+                                RuntimeError("unready") if implementation == "python" else [None, RuntimeError("unready")])), \
+                            patch.object(runner, "_clean_gpu_processes", return_value=True) as gpu_check, \
+                            patch.object(runner, "_stop_process", side_effect=stop) as stop_call:
+                        with self.assertRaises(runner.StartupCleanupError) as caught:
+                            runner._start_arm(implementation, config, "token")
+                    self.assertEqual(caught.exception.cleanup[failing].get("returncode"), 1 if failure == "nonzero" else None)
+                    self.assertEqual(caught.exception.cleanup[failing].get("error_type"),
+                                     "TimeoutExpired" if failure == "timeout" else None)
+                    self.assertIn(owner, [call.args[0] for call in stop_call.call_args_list])
+                    if implementation == "rust":
+                        self.assertIn(public, [call.args[0] for call in stop_call.call_args_list])
+                    gpu_check.assert_called_once_with()
+                    self.assertTrue(caught.exception.cleanup["gpu_processes_clear"])
 
     def test_failed_startup_cleanup_is_persisted_for_both_gateways(self):
         for failing in ("owner", "public"):
@@ -194,15 +208,48 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                 patch.object(runner, "_stop_process", side_effect=[
                     {"status": "stopped", "returncode": 1}, {"status": "stopped", "returncode": 0}]), \
                 patch.object(runner, "_clean_gpu_processes", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
-                runner._stop_arm({"public": object(), "owner": object(), "socket_dir": Path(directory) / "socket"})
+            cleanup = runner._stop_arm({"public": object(), "owner": object(),
+                                        "socket_dir": Path(directory) / "socket"})
+            self.assertEqual(cleanup["status"], "failed")
+            self.assertEqual(cleanup["public"]["returncode"], 1)
 
     def test_nonzero_python_owner_shutdown_is_failed_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(runner, "_stop_process", return_value={"status": "stopped", "returncode": 1}), \
                 patch.object(runner, "_clean_gpu_processes", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
-                runner._stop_arm({"public": None, "owner": object(), "socket_dir": Path(directory) / "socket"})
+            cleanup = runner._stop_arm({"public": None, "owner": object(),
+                                        "socket_dir": Path(directory) / "socket"})
+            self.assertEqual(cleanup["status"], "failed")
+            self.assertEqual(cleanup["owner"]["returncode"], 1)
+
+    def test_stop_timeout_still_attempts_other_process_and_gpu_check(self):
+        for failing in ("public", "owner"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                public, owner = object(), object()
+
+                def stop(process, **kwargs):
+                    if process is (public if failing == "public" else owner):
+                        raise runner.subprocess.TimeoutExpired("gateway", 10)
+                    return {"status": "stopped", "returncode": 0}
+
+                with patch.object(runner, "_stop_process", side_effect=stop) as stop_call, \
+                        patch.object(runner, "_clean_gpu_processes", return_value=True) as gpu_check:
+                    cleanup = runner._stop_arm({"public": public, "owner": owner,
+                                                "socket_dir": Path(directory) / "socket"})
+                self.assertEqual(cleanup["status"], "failed")
+                self.assertEqual(cleanup[failing]["error_type"], "TimeoutExpired")
+                self.assertEqual(cleanup["owner" if failing == "public" else "public"]["returncode"], 0)
+                self.assertEqual([call.args[0] for call in stop_call.call_args_list], [public, owner])
+                gpu_check.assert_called_once_with()
+
+    def test_gpu_check_error_never_claims_clean_shutdown(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runner, "_stop_process", return_value={"status": "stopped", "returncode": 0}), \
+                patch.object(runner, "_clean_gpu_processes", side_effect=OSError("unavailable")):
+            cleanup = runner._stop_arm({"public": None, "owner": object(),
+                                        "socket_dir": Path(directory) / "socket"})
+        self.assertEqual(cleanup["status"], "failed")
+        self.assertEqual(cleanup["gpu_check_error_type"], "OSError")
 
     def test_sixth_arm_owner_failure_survives_successful_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
