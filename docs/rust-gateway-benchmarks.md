@@ -92,6 +92,86 @@ All raw files live in a mode-0700 temporary directory and are removed by the
 test. This is a gateway/control-path check, not a speed result: its delay and
 failure are deliberate, the workers do not run vLLM, and no GPU is used.
 
+## Run the full comparison on Modal
+
+The Modal runner keeps the Python lifecycle owner, both gateway implementations,
+both vLLM workers, and the replay client inside one private `T4:2` container.
+The gateways bind only to loopback. One container is necessary because the
+comparison requires the same observed GPU UUIDs and exact serving-config bytes
+for all six arms. Modal does not expose a public inference endpoint for this
+runner.
+
+The single allocation is capped at 3 hours, with 4 CPU cores and 8 GiB RAM.
+The six measured replay windows alone take 90 minutes. Startup, six worker
+warmups, cleanup, image build, and any outstanding-request drain take additional
+time. Check current workspace credits and rates in Modal before proceeding. The
+runner has retries disabled, requires the exact phrase `RUN-T4-COMPARISON`,
+keeps evidence in the owner-only `inference-two-gpu-validation-evidence`
+Volume, and cleans up each gateway stack before changing implementations. It
+stops after an arm's cleanup fails. The runner records partial output if an arm
+or the full comparison cannot finish.
+
+Prerequisites:
+
+- PR #29's benchmark code and this runner are present in the checkout.
+- Modal CLI is installed, authenticated, and using the intended profile.
+- The shared `inference-huggingface-cache` Volume has both pinned model
+  snapshots and the verified manifest. Populate it with the existing approved
+  cache workflow first if needed; this benchmark runner does not download
+  models.
+- Confirm the Modal workspace budget and current T4 rate before launch.
+
+From a clean checkout of the benchmark branch, run:
+
+```sh
+modal profile current
+git status --short --branch
+modal run -i modal_gateway_benchmark.py
+```
+
+Review the printed allocation, time cap, credits, and current Modal rates. Type
+`RUN-T4-COMPARISON` only when you authorize this exact `T4:2`, 4 CPU, 8 GiB,
+up-to-3-hour allocation. Any other input cancels before the function starts.
+The function builds the Rust release binary in the Modal image, verifies the
+cached models and two observed T4 UUIDs, renders placement A with those exact
+UUIDs, and generates one seed-42 trace. It then runs the fixed arm order:
+Python pair 1, Rust pair 1, Rust pair 2, Python pair 2, Python pair 3, Rust
+pair 3. Each arm uses the same config, trace, 64 in-flight limit, 64 client
+connections, and 1x replay time scale. The replayer waits for health and
+readiness, checks both workers, performs three unmeasured warmups per model,
+records pre/post snapshots, and observes the full 900-second window.
+
+The local entrypoint refuses to start from a dirty Git tree and records the
+source commit in every arm. It starts the Python lifecycle service on loopback
+for each arm. Python arms send traffic to port 8000; Rust arms start a fresh
+control session and Rust gateway on port 8001 and send traffic there. The Python
+owner is shut down after every arm so worker processes are stopped before the
+next arm starts.
+
+The function returns a run ID and result Volume path. Download all raw data,
+snapshots, runtime manifests, summary, and comparison report with:
+
+```sh
+umask 077
+mkdir -m 700 -p "$HOME/inference-gateway-benchmark-modal"
+modal volume get inference-two-gpu-validation-evidence \
+  "gateway-benchmarks/<RUN_ID>" \
+  "$HOME/inference-gateway-benchmark-modal/<RUN_ID>"
+```
+
+Inspect `summary-v1.json` first. A complete run has six `complete` arms, clean
+GPU-process checks after each arm, a `python-vs-rust.json` comparison, and
+`status: completed`. The comparator's `comparison_eligible` field determines
+whether all six artifacts satisfy matched-run requirements. An incomplete
+report remains useful diagnostics but must not be read as a performance result.
+Keep the downloaded directory private because the trace contains prompts.
+Remove it when no longer needed. The report is descriptive: it does not declare
+a winner, and this mixed-workload test is not a saturation test.
+
+This Modal procedure is a separately authorized paid GPU run. Merely preparing
+the runner, building it locally, or running the CPU fixture does not allocate a
+GPU. No Modal allocation is started by CI or by the test suite.
+
 ## Later operator-started T4 comparison
 
 This procedure is intentionally manual. It launches no Modal app and allocates
