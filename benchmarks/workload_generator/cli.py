@@ -202,6 +202,10 @@ def main(argv=None):
         snapshot_data["post_ownership_clear"] = bool(endpoint_workers) and all(
             type(value) is int and value == 0 for value in ownership_values
         ) and type(uncertain) is int and uncertain == 0
+        incomplete_reason = ("client_limited" if client_limited else "unfinished_requests" if missing_or_pending or len(results) != len(records)
+                             else "observation_window_not_completed" if replay_elapsed < trace_meta["duration_s"] / args.time_scale
+                             else "post_replay_readiness_lost" if not snapshot_data["post_ready"]
+                             else "ownership_not_drained" if not snapshot_data["post_ownership_clear"] else None)
         run_metadata = {
             "schema_version": 1, "implementation": args.implementation, "pair_number": args.pair_number,
             "source_commit": source_commit, "trace_id": trace_meta["trace_id"],
@@ -229,10 +233,8 @@ def main(argv=None):
                 "independent_hardware_verification": False},
             "client_limited": client_limited,
             "post_ownership_clear": snapshot_data["post_ownership_clear"],
-            "complete": (not missing_or_pending and len(results) == len(records)
-                         and replay_elapsed >= trace_meta["duration_s"] / args.time_scale
-                         and snapshot_data["post_ownership_clear"]),
-            "incomplete_reason": ("client_limited" if client_limited else "unfinished_requests" if missing_or_pending else "observation_window_not_completed" if replay_elapsed < trace_meta["duration_s"] / args.time_scale else "ownership_not_drained" if not snapshot_data["post_ownership_clear"] else None),
+            "complete": incomplete_reason is None,
+            "incomplete_reason": incomplete_reason,
         }
         run_metadata["status"] = "complete" if run_metadata["complete"] else "incomplete"
         write_results(results, args.output, intended_count=len(records), run_metadata=run_metadata)

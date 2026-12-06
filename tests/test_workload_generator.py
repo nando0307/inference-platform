@@ -6,6 +6,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from random import Random
+from unittest.mock import AsyncMock, patch
 
 import httpx
 
@@ -117,6 +118,64 @@ class WorkloadGeneratorTests(unittest.TestCase):
             self.assertEqual(json.loads(output.read_text().splitlines()[0])["status"], "success")
             self.assertEqual(seen, ["/v1/chat/completions"])
             self.assertFalse(output.with_suffix(".run.json").exists())
+
+    def test_gateway_run_persists_incomplete_reason_for_limits_and_readiness(self):
+        class Response:
+            def __init__(self, status_code, body):
+                self.status_code, self.body = status_code, body
+
+            def json(self):
+                return self.body
+
+        class Client:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                pass
+
+            async def get(self, url):
+                if url.endswith("/ready"):
+                    ready_calls.append(1)
+                    return Response(503 if lose_ready and len(ready_calls) > 1 else 200, {})
+                if url.endswith("/health"):
+                    return Response(200, {})
+                return Response(200, {"models": {S: {"ready": 1}}, "workers": {
+                    "w": {"state": "ready", "model": S, "in_flight": 0, "queued": 0}},
+                    "uncertain_requests": 0})
+
+        with tempfile.TemporaryDirectory() as temp:
+            trace = Path(temp) / "trace.jsonl"
+            config = Path(temp) / "config.json"
+            config.write_text(json.dumps({"workers": [{"id": "w", "model": S}],
+                                          "models": [{"id": S, "revision": "rev"}]}))
+            write_trace([{"trace_schema_version": 1, "request_id": "r"}],
+                        {"trace_schema_version": 1, "request_count": 1, "duration_s": 0,
+                         "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
+            for lose_ready, limited, reason in ((False, True, "client_limited"),
+                                                (True, False, "post_replay_readiness_lost")):
+                with self.subTest(reason=reason):
+                    ready_calls = []
+                    output = Path(temp) / f"{reason}.jsonl"
+                    row = {"status": "not_submitted" if limited else "success",
+                           "actual_submit_offset_s": None if limited else 0,
+                           "scheduling_delay_ms": None if limited else 0}
+                    with (patch("httpx.AsyncClient", Client),
+                          patch("benchmarks.workload_generator.cli._request", new_callable=AsyncMock,
+                                return_value={"status": "success", "model": S, "http_status": 200}),
+                          patch("benchmarks.workload_generator.cli.replay_trace", new_callable=AsyncMock,
+                                return_value=[row])):
+                        self.assertEqual(workload_main(["replay", "--trace", str(trace), "--endpoint",
+                            "http://gateway", "--output", str(output), "--implementation", "python",
+                            "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40]), 0)
+                    run = json.loads(output.with_suffix(".run.json").read_text())
+                    self.assertEqual(run["status"], "incomplete")
+                    self.assertFalse(run["complete"])
+                    self.assertEqual(run["incomplete_reason"], reason)
+                    self.assertEqual(json.loads(output.read_text().splitlines()[0])["status"], row["status"])
 
     def test_arrival_processes_are_seeded(self):
         self.assertEqual(list(arrivals(0, 10, 1, "poisson", Random(7))),

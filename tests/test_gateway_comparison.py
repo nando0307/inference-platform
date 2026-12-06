@@ -46,7 +46,7 @@ class GatewayComparisonTests(unittest.TestCase):
                 for request_id, row in self.results.items():
                     item = dict(row)
                     item["completion_ms"] += 100 if side == "rust" else 0
-                    item["completion_offset_s"] = item["scheduled_offset_s"] + item["completion_ms"] / 1000
+                    item["completion_offset_s"] = item["actual_submit_offset_s"] + item["completion_ms"] / 1000
                     item["first_text_ms"] = item["completion_ms"] / 2 if item["stream"] else None
                     item["first_text_offset_s"] = item["actual_submit_offset_s"] + item["first_text_ms"] / 1000 if item["stream"] else None
                     results.append(item)
@@ -58,9 +58,10 @@ class GatewayComparisonTests(unittest.TestCase):
                 "scenario_id": "fixture", "phase_id": record["phase_id"], "model": SMALL,
                 "model_revision": "rev", "stream": stream,
                 "scheduled_offset_s": record["scheduled_offset_s"],
+                "scheduled_arrival_offset_s": record["scheduled_offset_s"],
                 "actual_submit_offset_s": record["scheduled_offset_s"] + .01,
                 "scheduling_delay_ms": 10, "status": "success", "http_status": 200,
-                "completion_ms": latency, "completion_offset_s": record["scheduled_offset_s"] + latency / 1000,
+                "completion_ms": latency, "completion_offset_s": record["scheduled_offset_s"] + .01 + latency / 1000,
                 "first_text_ms": 50 if stream else None, "first_text_offset_s": record["scheduled_offset_s"] + .06 if stream else None,
                 "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
 
@@ -152,7 +153,8 @@ class GatewayComparisonTests(unittest.TestCase):
         path = self.rust_paths[0]
         rows = [dict(row) for row in self.results.values()]
         rows[1].update(status="error", error_code="invalid_terminal", completion_ms=None,
-                       completion_offset_s=None, completion_tokens=None, first_text_ms=45)
+                       completion_offset_s=None, completion_tokens=None, first_text_ms=45,
+                       first_text_offset_s=rows[1]["actual_submit_offset_s"] + .045)
         self._write_run(path, rows, "rust", 1)
         report = self._report()
         sse_group = next(row for row in report["pairs"][0]["groups"]
@@ -160,6 +162,61 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertEqual(sse_group["rust"]["outcomes"]["error"], 1)
         self.assertEqual(sse_group["rust"]["streamed_first_text_latency_ms"]["n"], 1)
         self.assertEqual(sse_group["rust"]["completion_latency_ms"]["n"], 0)
+
+    def test_contradictory_results_remain_diagnostic_not_eligible(self):
+        path = self.rust_paths[0]
+        original = [json.loads(line) for line in path.read_text().splitlines()]
+        for field, value in (("completion_ms", 5000), ("scheduled_arrival_offset_s", 2),
+                             ("scheduling_delay_ms", 200), ("stream", True),
+                             ("prompt_tokens", 4), ("completion_tokens", 3),
+                             ("http_status", 500), ("result_schema_version", 1)):
+            with self.subTest(field=field):
+                rows = [dict(row) for row in original]
+                rows[0][field] = value
+                self._write_run(path, rows, "rust", 1)
+                report = self._report()
+                group = next(row for row in report["pairs"][0]["groups"]
+                             if row["phase_id"] == "active" and row["traffic"] == "json")
+                self.assertFalse(report["comparison_eligible"])
+                self.assertEqual(group["rust"]["outcomes"]["invalid_result"], 1)
+                self.assertEqual(group["rust"]["completion_latency_ms"]["n"], 0)
+                self.assertEqual(group["rust"]["scheduling_delay_ms"]["n"], 0)
+                self.assertEqual(report["pairs"][0]["rust"]["raw_rows"][0][field], value)
+        rows = [dict(row) for row in original]
+        rows[1].update(status="error", completion_ms=None, completion_offset_s=None,
+                       first_text_offset_s=rows[1]["first_text_offset_s"] + 1)
+        self._write_run(path, rows, "rust", 1)
+        report = self._report()
+        sse = next(row for row in report["pairs"][0]["groups"]
+                   if row["phase_id"] == "active" and row["traffic"] == "sse")
+        self.assertFalse(report["comparison_eligible"])
+        self.assertEqual(sse["rust"]["outcomes"]["invalid_result"], 1)
+        self.assertEqual(sse["rust"]["streamed_first_text_latency_ms"]["n"], 0)
+
+    def test_phase_rates_use_phase_active_duration(self):
+        self.meta["phases"][0]["end_s"] = 2.5
+        self.meta["phases"][1]["start_s"] = 2.5
+        write_trace(self.records, self.meta, self.trace_path)
+        for side, paths in (("python", self.python_paths), ("rust", self.rust_paths)):
+            for pair, path in enumerate(paths, 1):
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                self._write_run(path, rows, side, pair)
+        report = self._report()
+        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        groups = report["pairs"][0]["groups"]
+        phase = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "combined")
+        overall = next(row for row in groups if row["phase_id"] == "all")
+        self.assertEqual(phase["python"]["active_slo_goodput"]["requests_per_second"], 2 / 2.5)
+        self.assertEqual(phase["python"]["active_output_tokens_per_second"], 4 / 2.5)
+        self.assertEqual(overall["python"]["active_slo_goodput"]["requests_per_second"], 2 / 3)
+        self.assertEqual(overall["python"]["active_output_tokens_per_second"], 4 / 3)
+
+    def test_trace_row_revision_must_match_trace_metadata(self):
+        self.records[0]["model_revision"] = "other"
+        write_trace(self.records, self.meta, self.trace_path)
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertIn("trace:request_metadata_mismatch", report["eligibility_reasons"])
 
     def test_goodput_includes_exactly_ten_seconds_but_excludes_active_boundary(self):
         records = {}

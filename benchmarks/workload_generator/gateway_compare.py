@@ -58,7 +58,15 @@ def _gateway_runtime(metadata):
     return value if isinstance(value, dict) else {}
 
 
-def _read_run(path, expected_implementation, trace):
+def _number(value):
+    return type(value) in (int, float) and isfinite(value) and value >= 0
+
+
+def _matches_elapsed(milliseconds, start, end):
+    return abs((end - start) * 1000 - milliseconds) <= 5
+
+
+def _read_run(path, expected_implementation, trace, time_scale):
     meta = _sidecar(path)
     rows = _jsonl(path)
     if not isinstance(meta, dict):
@@ -78,6 +86,9 @@ def _read_run(path, expected_implementation, trace):
     expected_ids = set(expected_by_id)
     indexed = {}
     for row in rows:
+        if not isinstance(row, dict):
+            reasons.append("invalid_result_object")
+            continue
         request_id = row.get("request_id")
         if request_id not in expected_ids:
             reasons.append("unknown_request_identity")
@@ -87,24 +98,44 @@ def _read_run(path, expected_implementation, trace):
             continue
         expected = expected_by_id.get(request_id)
         invalid_row = False
-        for field in ("model", "model_revision", "trace_id", "scenario_id", "phase_id", "scheduled_offset_s"):
+        for field in ("model", "model_revision", "trace_id", "scenario_id", "phase_id", "scheduled_offset_s", "stream"):
             if expected is None or row.get(field) != expected.get(field):
                 reasons.append(f"result_{field}_mismatch")
                 invalid_row = True
-        if row.get("status") not in RESULT_STATUSES:
-            reasons.append("invalid_result_status")
+        if row.get("result_schema_version") != 2 or row.get("status") not in RESULT_STATUSES:
+            reasons.append("invalid_result_status_or_schema")
             invalid_row = True
-        elif row.get("status") == "success":
-            required_numbers = ("completion_ms", "completion_offset_s", "actual_submit_offset_s")
-            token_counts = ("prompt_tokens", "completion_tokens", "total_tokens")
-            numbers_valid = all(isinstance(row.get(field), (int, float))
-                                and not isinstance(row.get(field), bool)
-                                and isfinite(row[field]) and row[field] >= 0
-                                for field in required_numbers)
-            counts_valid = all(type(row.get(field)) is int and row[field] >= 0 for field in token_counts)
-            if not numbers_valid or not counts_valid or row["total_tokens"] != row["prompt_tokens"] + row["completion_tokens"]:
+        scheduled = expected["scheduled_offset_s"] / time_scale
+        submitted = row.get("actual_submit_offset_s")
+        delay = row.get("scheduling_delay_ms")
+        first_ms = row.get("first_text_ms")
+        first_offset = row.get("first_text_offset_s")
+        if (not _number(row.get("scheduled_arrival_offset_s"))
+                or abs(row["scheduled_arrival_offset_s"] - scheduled) > .005
+                or (row.get("status") == "not_submitted" and (submitted is not None or delay is not None))
+                or (row.get("status") != "not_submitted" and
+                    (not _number(submitted) or not _number(delay) or not _matches_elapsed(delay, scheduled, submitted)))
+                or (first_ms is None) != (first_offset is None)
+                or (first_ms is not None and (not expected["stream"] or not _number(first_ms)
+                    or not _number(first_offset) or not _number(submitted)
+                    or first_offset < submitted or not _matches_elapsed(first_ms, submitted, first_offset)))):
+            reasons.append("invalid_result_timing")
+            invalid_row = True
+        if row.get("status") == "success":
+            completed = row.get("completion_offset_s")
+            elapsed = row.get("completion_ms")
+            prompt, output, total = (row.get(field) for field in ("prompt_tokens", "completion_tokens", "total_tokens"))
+            if (row.get("http_status") != 200 or not all(_number(value) for value in (elapsed, completed, submitted))
+                    or completed < submitted or not _matches_elapsed(elapsed, submitted, completed)
+                    or (first_offset is not None and (not _number(first_offset) or first_offset > completed))
+                    or not all(type(value) is int and value >= 0 for value in (prompt, output, total))
+                    or total != prompt + output or output > expected["max_tokens"]
+                    or (expected.get("actual_prompt_tokens") is not None and prompt != expected["actual_prompt_tokens"])):
                 reasons.append("invalid_success_result_metrics")
                 invalid_row = True
+        elif row.get("completion_ms") is not None or row.get("completion_offset_s") is not None:
+            reasons.append("invalid_failure_result_metrics")
+            invalid_row = True
         indexed_row = dict(row)
         if invalid_row:
             indexed_row["_comparison_status"] = "invalid_result"
@@ -136,14 +167,14 @@ def _read_run(path, expected_implementation, trace):
     revisions = meta.get("declared_model_revisions", {})
     if not revisions or any(counts[model] != 3 for model in revisions):
         reasons.append("required_three_per_model_warmups_missing")
-    if meta.get("client_limited") is True or any(row.get("status") == "not_submitted" for row in rows):
+    if meta.get("client_limited") is True or any(isinstance(row, dict) and row.get("status") == "not_submitted" for row in rows):
         reasons.append("client_limited")
     return {"path": str(path), "metadata": meta, "rows": indexed, "raw_rows": rows,
             "result_count": len(rows), "missing_count": missing,
             "reasons": sorted(set(reasons))}
 
 
-def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0):
+def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, active_duration=None):
     status_counts = Counter()
     for sample in members:
         row = sample.get("row")
@@ -168,7 +199,7 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0):
     active_successes = 0
     for sample in members:
         row = sample.get("row")
-        if row and row.get("scheduling_delay_ms") is not None:
+        if row and row.get("_comparison_status") != "invalid_result" and row.get("scheduling_delay_ms") is not None:
             scheduling.append(row["scheduling_delay_ms"])
     for sample in successes:
         row = sample["row"]
@@ -198,7 +229,8 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0):
             active_tokens += output
         if completed is not None and active_end is not None and completed < active_end:
             active_successes += 1
-    active_duration = active_end
+    if active_duration is None:
+        active_duration = active_end
     return {
         "scheduled_requests": len(members), "outcomes": {key: status_counts[key] for key in (*STATUSES, "missing")},
         "completion_latency_ms": _dist(completion),
@@ -210,7 +242,7 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0):
                                 "active_window_seconds": active_duration,
                                 "requests_per_second": goodput / active_duration if active_duration else None},
         "drain_period_successes": drain_success if active_end is not None and duration_end is not None else None,
-        "active_output_tokens_per_second": active_tokens / active_end if active_end and active_successes else None,
+        "active_output_tokens_per_second": active_tokens / active_duration if active_duration and active_successes else None,
         "drain_period_output_tokens": drain_tokens if drain_success else None,
         "drain_period_output_tokens_per_second": drain_tokens / (duration_end - active_end) if drain_success and duration_end > active_end else None,
         "completed_after_observation_window": after_window_successes if duration_end is not None else None,
@@ -244,13 +276,32 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     trace_by_id = {row["request_id"]: row for row in trace_rows}
     if len(trace_by_id) != len(trace_rows):
         reasons.append("trace:duplicate_request_identity")
-    runs = [_read_run(path, implementation, trace_rows)
-            for implementation, paths in (("python", python_paths), ("rust", rust_paths)) for path in paths]
-    replay_settings = runs[0]["metadata"].get("replay_settings", {}) if runs else {}
-    time_scale = replay_settings.get("time_scale", 1.0)
+    models = trace_meta.get("models")
+    phase_rows = trace_meta.get("phases")
+    if not isinstance(models, dict) or not isinstance(phase_rows, list):
+        reasons.append("trace:request_metadata_mismatch")
+    model_revisions = {name: value.get("revision") for name, value in (models if isinstance(models, dict) else {}).items()
+                       if isinstance(value, dict)}
+    phases = {phase.get("id"): phase for phase in (phase_rows if isinstance(phase_rows, list) else [])
+              if isinstance(phase, dict)}
+    for record in trace_rows:
+        phase = phases.get(record.get("phase_id"), {})
+        if (record.get("trace_id") != trace_meta.get("trace_id")
+                or record.get("scenario_id") != trace_meta.get("scenario_id")
+                or record.get("model_revision") != model_revisions.get(record.get("model"))
+                or record.get("model") not in model_revisions
+                or not all(_number(phase.get(field)) for field in ("start_s", "end_s"))
+                or not _number(record.get("scheduled_offset_s"))
+                or not (phase.get("start_s", 0) <= record.get("scheduled_offset_s", -1) < phase.get("end_s", 0))):
+            reasons.append("trace:request_metadata_mismatch")
+    first_meta = _sidecar(python_paths[0])
+    replay_settings = first_meta.get("replay_settings") if isinstance(first_meta, dict) else None
+    time_scale = replay_settings.get("time_scale", 1.0) if isinstance(replay_settings, dict) else 1.0
     if not isinstance(time_scale, (int, float)) or isinstance(time_scale, bool) or not isfinite(time_scale) or time_scale <= 0:
         reasons.append("runs:invalid_time_scale")
         time_scale = 1.0
+    runs = [_read_run(path, implementation, trace_rows, time_scale)
+            for implementation, paths in (("python", python_paths), ("rust", rust_paths)) for path in paths]
     active_end = trace_meta.get("active_observation_end_s")
     duration_end = trace_meta.get("duration_s")
     valid_active = isinstance(active_end, (int, float)) and not isinstance(active_end, bool) and isfinite(active_end)
@@ -404,7 +455,12 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             members = {side: [{"request_id": row["request_id"], "row":
                                (python_rows if side == "python" else rust_rows).get(row["request_id"])}
                               for row in selected] for side in SIDES}
-            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end, time_scale) for side in SIDES}
+            phase_data = phases.get(phase)
+            phase_duration = (max(0, min(phase_data["end_s"] / time_scale, active_end) - phase_data["start_s"] / time_scale)
+                              if phase_data and all(_number(phase_data.get(field)) for field in ("start_s", "end_s"))
+                              and active_end is not None else active_end if phase == "all" else 0)
+            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end, time_scale, phase_duration)
+                         for side in SIDES}
             groups.append({"phase_id": phase, "model": model, "traffic": traffic_kind,
                            **summaries, "rust_minus_python": _delta(summaries["rust"], summaries["python"])})
         pair_reports.append({"pair_number": number, "python": pair_runs["python"], "rust": pair_runs["rust"], "groups": groups})
