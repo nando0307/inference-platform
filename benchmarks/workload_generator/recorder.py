@@ -1,6 +1,7 @@
 """Raw result persistence and load-generator accuracy summaries."""
 
 import json
+import os
 from pathlib import Path
 
 
@@ -33,13 +34,21 @@ def summarize_results(results, intended_count=None):
     }
 
 
-def write_results(results, path: str | Path, *, intended_count=None):
+def write_results(results, path: str | Path, *, intended_count=None, run_metadata=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.fchmod(descriptor, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         for result in results:
             handle.write(json.dumps(result, sort_keys=True) + "\n")
-    path.with_suffix(".summary.json").write_text(
-        json.dumps(summarize_results(results, intended_count=intended_count), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    summary = summarize_results(results, intended_count=intended_count)
+    for suffix, value in ((".summary.json", summary), (".run.json", run_metadata)):
+        if value is None:
+            continue
+        sidecar = path.with_suffix(suffix)
+        fd = os.open(sidecar, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=2, sort_keys=True)
+            handle.write("\n")

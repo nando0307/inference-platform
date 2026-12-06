@@ -38,6 +38,9 @@ class Handler(BaseHTTPRequestHandler):
                 or self.headers.get("authorization") != f"Bearer {expected_token}"):
             self.send_error(400)
             return
+        delay_ms = int(os.environ.get("GATEWAY_COMPARISON_DELAY_MS", "0"))
+        if delay_ms:
+            time.sleep(delay_ms / 1000)
         if request.get("stream") is True:
             marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
             if marker:

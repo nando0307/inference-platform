@@ -1,5 +1,24 @@
 # Performance evidence index
 
+## Python and Rust gateway comparison implementation status - 2026-12-05
+
+| Field | Status |
+|---|---|
+| Implementation status | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default |
+| Automated acceptance status | Local verification passed: 582 Python tests (49 skipped), 11 Rust tests, Ruff, formatting, and Clippy; required PR CI pending |
+| Verified commit | Pending final pushed-head verification |
+| PR | Pending publication |
+| GPU validation status | Not run; no paid allocation was started |
+| Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
+
+The benchmark rejects invalid JSON/SSE completions as successful throughput,
+observes the complete trace window including drain, preserves incomplete and
+client-limited evidence, and reports descriptive matched-pair deltas without a
+winner rule. The CPU fixture deliberately injects latency and a worker failure
+to verify that the report detects both. It does not measure vLLM, GPU behavior,
+capacity, or a performance winner. The operator procedure and metric definitions
+are in [the gateway comparison guide](rust-gateway-benchmarks.md).
+
 ## Rust HTTP gateway and streaming implementation status - 2026-12-05
 
 | Field | Status |

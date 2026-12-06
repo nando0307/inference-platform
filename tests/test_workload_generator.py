@@ -8,7 +8,7 @@ import httpx
 
 from benchmarks.workload_generator.arrivals import arrivals
 from benchmarks.workload_generator.config import load_scenario
-from benchmarks.workload_generator.executor import _request, replay_trace
+from benchmarks.workload_generator.executor import _request, _sse_events, _strict_json, replay_trace
 from benchmarks.workload_generator.prompts import PromptProvider
 from benchmarks.workload_generator.recorder import summarize_results
 from benchmarks.workload_generator.trace import generate_trace, metadata, read_trace, write_trace
@@ -87,24 +87,109 @@ class WorkloadGeneratorTests(unittest.TestCase):
 
 
 class ExecutorTests(unittest.IsolatedAsyncioTestCase):
+    def _record(self, *, stream=False):
+        return {"request_id": "r1", "scenario_id": "test", "phase_id": "active",
+                "scheduled_offset_s": 0, "model": S, "model_revision": "rev", "trace_id": "t",
+                "messages": [{"role": "user", "content": "hello"}], "actual_prompt_tokens": 1,
+                "max_tokens": 2, "temperature": 0, "top_p": 1, "stream": stream,
+                "request_timeout_s": 2}
+
+    async def test_http_200_error_or_wrong_identity_is_not_success(self):
+        cases = [
+            ({"error": {"code": "failed"}}, "invalid_completion_object"),
+            ({"id": "chatcmpl-id", "object": "chat.completion", "model": "wrong",
+              "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+              "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "prompt_token_ids": [11]}, "model_mismatch"),
+        ]
+        for payload, expected in cases:
+            async def handler(_request, payload=payload):
+                return httpx.Response(200, json=payload, headers={"x-request-id": "id"})
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
+                result = await _request(client, "http://gateway", self._record(), 0)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["error_code"], expected)
+
+    async def test_json_requires_finish_usage_identity_and_complete_contract(self):
+        payload = {"id": "chatcmpl-id", "object": "chat.completion", "model": S,
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "prompt_token_ids": [11]}
+        async def handler(_request):
+            return httpx.Response(200, json=payload, headers={"x-request-id": "id"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
+            result = await _request(client, "http://gateway", self._record(), 0)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual(result["completion_tokens"], 1)
+
+    async def test_sse_done_without_finish_and_usage_is_failure(self):
+        async def handler(_request):
+            return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "id"}, content=b"data: [DONE]\n\n")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
+            result = await _request(client, "http://gateway", self._record(stream=True), 0)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_code"], "incomplete_terminal")
+
+    async def test_sse_parser_handles_bom_crlf_multiline_and_arbitrary_byte_splits(self):
+        body = "\ufeff: prelude\r\ndata: {\"ok\":\r\ndata: 1}\r\n\r\ndata: [DONE]\r\n\r\n".encode()
+        class OneByteStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for byte in body:
+                    yield bytes([byte])
+        response = httpx.Response(200, stream=OneByteStream())
+        events = [event async for event in _sse_events(response)]
+        self.assertEqual(events, ['{"ok":\n1}', "[DONE]"])
+
+    async def test_sse_parser_rejects_data_after_done_and_truncated_events(self):
+        for body, expected in ((b"data: [DONE]\n\ndata: late\n\n", "incomplete_terminal"),
+                               (b"data: incomplete", "truncated_sse_event")):
+            async def handler(_request, body=body):
+                return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "id"}, content=body)
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
+                result = await _request(client, "http://gateway", self._record(stream=True), 0)
+            self.assertEqual(result["status"], "error")
+            self.assertEqual(result["error_code"], expected)
+
+    async def test_strict_json_rejects_duplicate_keys_and_nonfinite_values(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}'):
+            with self.assertRaises(ValueError):
+                _strict_json(raw)
+
+    async def test_replay_waits_through_declared_zero_traffic_tail(self):
+        record = self._record()
+        record.update(request_id="window", trace_id="t", scenario_id="window", phase_id="active")
+        payload = {"id": "chatcmpl-id", "object": "chat.completion", "model": S,
+                   "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                   "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "prompt_token_ids": [11]}
+        async def handler(_request):
+            return httpx.Response(200, json=payload, headers={"x-request-id": "id"})
+        started = asyncio.get_running_loop().time()
+        rows = await replay_trace([record], "http://gateway", duration_s=0.06,
+            drain_timeout_s=1, transport=httpx.MockTransport(handler))
+        elapsed = asyncio.get_running_loop().time() - started
+        self.assertGreaterEqual(elapsed, 0.055)
+        self.assertEqual(rows[0]["status"], "success")
+        self.assertIsNotNone(rows[0]["completion_offset_s"])
+
     async def test_request_executor_parses_existing_sse_contract(self):
         async def handler(request):
             body = json.loads(request.content)
             model = body["model"]
-            common = {"id": "chatcmpl-test", "object": "chat.completion.chunk", "model": model}
+            common = {"id": "chatcmpl-server-uuid", "object": "chat.completion.chunk", "model": model}
             content = (
                 f"data: {json.dumps({**common, 'choices': [{'index': 0, 'delta': {'content': 'ok'}, 'finish_reason': None}]})}\n\n"
                 f"data: {json.dumps({**common, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length'}]})}\n\n"
                 f"data: {json.dumps({**common, 'choices': [], 'usage': {'prompt_tokens': 1, 'completion_tokens': 1, 'total_tokens': 2}})}\n\n"
                 "data: [DONE]\n\n"
             )
+            first = json.loads(content.split("\n\n", 1)[0][6:])
+            first["prompt_token_ids"] = [11]
+            content = "data: " + json.dumps(first) + "\n\n" + content.split("\n\n", 1)[1]
             return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "server-uuid"}, content=content)
 
         record = {
             "request_id": "request-1", "scenario_id": "test", "phase_id": "phase",
             "scheduled_offset_s": 0, "model": S, "model_revision": "pinned", "messages": [{"role": "user", "content": "hi"}],
             "max_tokens": 1, "temperature": 0, "top_p": 1, "stream": True,
-            "request_timeout_s": 2,
+            "request_timeout_s": 2, "actual_prompt_tokens": 1,
         }
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
             result = await _request(client, "http://gateway", record, 0)
@@ -133,12 +218,13 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stream_requires_done_and_matching_model(self):
         async def handler(request):
-            wrong = {"id": "x", "model": "other", "choices": [{"delta": {"content": "x"}}]}
-            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=(f"data: {json.dumps(wrong)}\n\n").encode())
+            wrong = {"id": "chatcmpl-r", "object": "chat.completion.chunk", "model": "other", "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}
+            return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "r"}, content=(f"data: {json.dumps(wrong)}\n\n").encode())
 
         record = {"request_id": "request-2", "scenario_id": "test", "phase_id": "phase",
                   "scheduled_offset_s": 0, "model": S, "messages": [], "max_tokens": 1,
-                  "temperature": 0, "top_p": 1, "stream": True, "request_timeout_s": 2}
+                  "temperature": 0, "top_p": 1, "stream": True, "request_timeout_s": 2,
+                  "actual_prompt_tokens": 1}
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler), trust_env=False) as client:
             result = await _request(client, "http://gateway", record, 0)
         self.assertEqual(result["status"], "error")
@@ -151,7 +237,7 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         async with httpx.AsyncClient(transport=httpx.MockTransport(incomplete), trust_env=False) as client:
             result = await _request(client, "http://gateway", record, 0)
         self.assertEqual(result["status"], "error")
-        self.assertEqual(result["error_code"], "missing_terminal_marker")
+        self.assertEqual(result["error_code"], "request_identity_mismatch")
 
 if __name__ == "__main__":
     unittest.main()

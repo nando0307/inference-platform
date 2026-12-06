@@ -1,0 +1,191 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from benchmarks.workload_generator.gateway_compare import _summary, compare_gateway_pairs
+from benchmarks.workload_generator.trace import write_trace
+
+SMALL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+class GatewayComparisonTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="gateway-compare-")
+        self.addCleanup(self.temp.cleanup)
+        root = Path(self.temp.name)
+        self.trace_path = root / "trace.jsonl"
+        self.records = [
+            {"trace_schema_version": 1, "trace_id": "t", "request_id": "active-json",
+             "scenario_id": "fixture", "phase_id": "active", "scheduled_offset_s": 1.0,
+             "model": SMALL, "model_revision": "rev", "stream": False, "max_tokens": 2},
+            {"trace_schema_version": 1, "trace_id": "t", "request_id": "active-sse",
+             "scenario_id": "fixture", "phase_id": "active", "scheduled_offset_s": 2.0,
+             "model": SMALL, "model_revision": "rev", "stream": True, "max_tokens": 2},
+            {"trace_schema_version": 1, "trace_id": "t", "request_id": "drain-json",
+             "scenario_id": "fixture", "phase_id": "drain", "scheduled_offset_s": 3.0,
+             "model": SMALL, "model_revision": "rev", "stream": False, "max_tokens": 2},
+        ]
+        self.meta = {"trace_schema_version": 1, "trace_id": "t", "scenario_id": "fixture", "seed": 7,
+                     "duration_s": 4.0, "active_observation_end_s": 3.0,
+                     "phases": [{"id": "active", "start_s": 0, "end_s": 3, "rate_rps": 1},
+                                {"id": "drain", "start_s": 3, "end_s": 4, "rate_rps": 0}],
+                     "request_count": 3, "models": {SMALL: {"id": SMALL, "revision": "rev"}}}
+        write_trace(self.records, self.meta, self.trace_path)
+        self.python_paths, self.rust_paths = [], []
+        self.results = {
+            "active-json": self._result(self.records[0], 100, stream=False),
+            "active-sse": self._result(self.records[1], 200, stream=True),
+            "drain-json": self._result(self.records[2], 300, stream=False),
+        }
+        for pair in (1, 2, 3):
+            for side in ("python", "rust"):
+                path = root / f"{side}-{pair}.jsonl"
+                results = []
+                for request_id, row in self.results.items():
+                    item = dict(row)
+                    item["completion_ms"] += 100 if side == "rust" else 0
+                    item["completion_offset_s"] = item["scheduled_offset_s"] + item["completion_ms"] / 1000
+                    item["first_text_ms"] = item["completion_ms"] / 2 if item["stream"] else None
+                    item["first_text_offset_s"] = item["actual_submit_offset_s"] + item["first_text_ms"] / 1000 if item["stream"] else None
+                    results.append(item)
+                self._write_run(path, results, side, pair)
+                (self.python_paths if side == "python" else self.rust_paths).append(path)
+
+    def _result(self, record, latency, *, stream):
+        return {"result_schema_version": 2, "request_id": record["request_id"], "trace_id": "t",
+                "scenario_id": "fixture", "phase_id": record["phase_id"], "model": SMALL,
+                "model_revision": "rev", "stream": stream,
+                "scheduled_offset_s": record["scheduled_offset_s"],
+                "actual_submit_offset_s": record["scheduled_offset_s"] + .01,
+                "scheduling_delay_ms": 10, "status": "success", "http_status": 200,
+                "completion_ms": latency, "completion_offset_s": record["scheduled_offset_s"] + latency / 1000,
+                "first_text_ms": 50 if stream else None, "first_text_offset_s": record["scheduled_offset_s"] + .06 if stream else None,
+                "prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}
+
+    def _write_run(self, path, rows, side, pair, *, limited=False, complete=True, config_hash="d" * 64):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        trace_meta_path = self.trace_path.with_suffix(".meta.json")
+        order_seconds = {("python", 1): 0, ("rust", 1): 1, ("rust", 2): 2,
+                         ("python", 2): 3, ("python", 3): 4, ("rust", 3): 5}
+        metadata = {"schema_version": 1, "implementation": side, "pair_number": pair,
+                    "source_commit": "a" * 40, "trace_id": "t",
+                    "trace_sha256": hashlib.sha256(self.trace_path.read_bytes()).hexdigest(),
+                    "trace_metadata_sha256": hashlib.sha256(trace_meta_path.read_bytes()).hexdigest(),
+                    "serving_config_sha256": config_hash, "declared_model_revisions": {SMALL: "rev"},
+                    "serving_config_model_revisions": {SMALL: "rev"},
+                    "started_at": (datetime(2026, 12, 5, tzinfo=timezone.utc)
+                                   + timedelta(seconds=order_seconds[(side, pair)])).isoformat(),
+                    "replay_settings": {"max_inflight": 4, "max_connections": 4, "time_scale": 1,
+                                        "drain_timeout_s": 10, "duration_s": 4},
+                    "rust_release_binary_sha256": "b" * 64 if side == "rust" else None,
+                    "server_runtime_manifest": {"worker": {"python": "3.12", "torch": "fixture", "vllm": "fixture"},
+                        "hardware": {"kind": "cpu-fixture", "devices": []},
+                        "gateway": {side: ({"version": "fixture", "release_binary_sha256": "b" * 64}
+                                            if side == "rust" else {"version": "fixture"})}},
+                    "server_runtime_manifest_sha256": "c" * 64,
+                    "worker_identity_sources": {"reported_by_gateway_metrics": {"small-0": {
+                        "host": "local", "physical_gpu_uuid": "fixture-gpu", "cuda_device": 0}}},
+                    "full_observation_window": True,
+                    "endpoint_snapshots": {"pre_ready": True, "post_ready": True,
+                        "post_ownership_clear": True,
+                        "warmups": [{"model": SMALL, "status": "success"} for _ in range(3)]},
+                    "client_limited": limited, "complete": complete,
+                    "status": "complete" if complete else "incomplete",
+                    "incomplete_reason": "client_limited" if limited else None}
+        path.with_suffix(".run.json").write_text(json.dumps(metadata))
+
+    def _report(self):
+        return compare_gateway_pairs(self.trace_path, self.python_paths, self.rust_paths)
+
+    def test_three_pair_comparison_reports_latency_streaming_goodput_and_drain(self):
+        report = self._report()
+        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        self.assertIsNone(report["winner"])
+        groups = report["pairs"][0]["groups"]
+        combined = next(row for row in groups if row["phase_id"] == "all" and row["traffic"] == "all")
+        self.assertEqual(combined["rust_minus_python"]["completion_latency_ms"]["p50"], 100)
+        self.assertEqual(combined["python"]["active_slo_goodput"]["completed_within_slo_before_boundary"], 2)
+        self.assertEqual(combined["python"]["drain_period_successes"], 1)
+        sse = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "sse")
+        self.assertEqual(sse["python"]["streamed_first_text_latency_ms"]["n"], 1)
+        self.assertIsNone(next(row for row in groups if row["traffic"] == "json")["python"]["streamed_first_text_latency_ms"]["p50"])
+
+    def test_client_limited_and_incomplete_runs_remain_diagnostic_but_ineligible(self):
+        run = self.rust_paths[0]
+        rows = [row for request_id, row in self.results.items() if request_id != "drain-json"]
+        self._write_run(run, rows, "rust", 1, limited=True, complete=False)
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("client_limited" in reason for reason in report["eligibility_reasons"]))
+        self.assertTrue(any("missing_request_results" in reason for reason in report["eligibility_reasons"]))
+        all_group = next(row for row in report["pairs"][0]["groups"]
+                         if row["phase_id"] == "all" and row["traffic"] == "all")
+        self.assertEqual(all_group["rust"]["outcomes"]["missing"], 1)
+
+    def test_observed_errors_are_counted_and_not_used_for_throughput(self):
+        path = self.rust_paths[0]
+        rows = [dict(row) for row in self.results.values()]
+        rows[0].update(status="error", error_code="upstream_failed", completion_ms=None,
+                       completion_offset_s=None, completion_tokens=None)
+        self._write_run(path, rows, "rust", 1)
+        report = self._report()
+        json_group = next(row for row in report["pairs"][0]["groups"]
+                          if row["phase_id"] == "active" and row["traffic"] == "json")
+        self.assertEqual(json_group["rust"]["outcomes"]["error"], 1)
+        self.assertEqual(json_group["rust"]["completion_latency_ms"]["n"], 0)
+
+    def test_mismatched_request_identity_is_not_counted_as_success(self):
+        path = self.rust_paths[0]
+        rows = [dict(row) for row in self.results.values()]
+        rows[0]["model"] = "unexpected-model"
+        self._write_run(path, rows, "rust", 1)
+        report = self._report()
+        json_group = next(row for row in report["pairs"][0]["groups"]
+                          if row["phase_id"] == "active" and row["traffic"] == "json")
+        self.assertFalse(report["comparison_eligible"])
+        self.assertEqual(json_group["rust"]["outcomes"]["invalid_result"], 1)
+        self.assertEqual(json_group["rust"]["completion_latency_ms"]["n"], 0)
+
+    def test_first_text_observation_survives_later_stream_failure(self):
+        path = self.rust_paths[0]
+        rows = [dict(row) for row in self.results.values()]
+        rows[1].update(status="error", error_code="invalid_terminal", completion_ms=None,
+                       completion_offset_s=None, completion_tokens=None, first_text_ms=45)
+        self._write_run(path, rows, "rust", 1)
+        report = self._report()
+        sse_group = next(row for row in report["pairs"][0]["groups"]
+                         if row["phase_id"] == "active" and row["traffic"] == "sse")
+        self.assertEqual(sse_group["rust"]["outcomes"]["error"], 1)
+        self.assertEqual(sse_group["rust"]["streamed_first_text_latency_ms"]["n"], 1)
+        self.assertEqual(sse_group["rust"]["completion_latency_ms"]["n"], 0)
+
+    def test_goodput_includes_exactly_ten_seconds_but_excludes_active_boundary(self):
+        records = {}
+        members = []
+        for request_id, completion in (("slo", 11.0), ("late_slo", 11.001),
+                                       ("boundary", 15.0), ("drain", 16.0)):
+            records[request_id] = {"scheduled_offset_s": 1.0, "stream": False}
+            members.append({"request_id": request_id, "row": {
+                "status": "success", "completion_offset_s": completion,
+                "actual_submit_offset_s": 1.01, "scheduled_arrival_offset_s": 1.0,
+                "completion_ms": (completion - 1.01) * 1000, "completion_tokens": 2,
+                "scheduling_delay_ms": 10,
+            }})
+        summary = _summary(members, records, active_end=15.0, duration_end=20.0)
+        self.assertEqual(summary["active_slo_goodput"]["completed_within_slo_before_boundary"], 1)
+        self.assertEqual(summary["drain_period_successes"], 2)
+        self.assertEqual(summary["completed_after_observation_window"], 0)
+
+    def test_pair_config_mismatch_is_ineligible_and_exact_file_count_required(self):
+        self._write_run(self.rust_paths[0], list(self.results.values()), "rust", 1, config_hash="e" * 64)
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("serving_config_sha256_mismatch" in reason for reason in report["eligibility_reasons"]))
+        with self.assertRaises(ValueError):
+            compare_gateway_pairs(self.trace_path, self.python_paths[:2], self.rust_paths)
+
+
+if __name__ == "__main__":
+    unittest.main()
