@@ -65,23 +65,33 @@ def main(argv=None):
             write_results(results, args.output, intended_count=len(records))
             print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
             return 0
-        config_bytes = Path(args.config).read_bytes() if args.config else b""
-        config_data = json.loads(config_bytes) if config_bytes else {}
-        runtime_manifest = None
-        if args.server_runtime_manifest:
-            runtime_manifest = json.loads(Path(args.server_runtime_manifest).read_text(encoding="utf-8"))
-            if not isinstance(runtime_manifest, dict) or not isinstance(runtime_manifest.get("worker"), dict) or not isinstance(runtime_manifest.get("gateway"), dict):
-                raise SystemExit("Runtime manifest must contain worker and gateway objects.")
-            hardware_observation = runtime_manifest.get("hardware")
-            if not isinstance(hardware_observation, dict):
-                raise SystemExit("Runtime manifest must include a hardware observation (use an explicit unavailable/CPU-fixture record when applicable).")
-            if hardware_observation.get("kind") == "two-t4":
-                configured_uuids = {row.get("gpu_uuid") for row in config_data.get("workers", [])}
-                observed_devices = hardware_observation.get("devices", [])
-                observed_uuids = {row.get("uuid") for row in observed_devices if isinstance(row, dict)}
-                if (len(configured_uuids) != 2 or configured_uuids != observed_uuids
-                        or any(row.get("name") != "Tesla T4" for row in observed_devices if isinstance(row, dict))):
-                    raise SystemExit("Runtime hardware observation does not match the two configured Tesla T4 devices.")
+        if not args.config or not args.server_runtime_manifest or (args.implementation == "rust" and not args.rust_binary):
+            raise SystemExit("Gateway replay requires --config, --server-runtime-manifest, and --rust-binary for Rust.")
+        config_bytes = Path(args.config).read_bytes()
+        config_data = json.loads(config_bytes)
+        if (not isinstance(config_data, dict) or not isinstance(config_data.get("workers"), list)
+                or not config_data["workers"] or any(not isinstance(row, dict)
+                    or not isinstance(row.get("id"), str) or not row["id"]
+                    or not isinstance(row.get("model"), str) or not row["model"]
+                    for row in config_data["workers"])):
+            raise SystemExit("Serving config must declare workers to verify before replay.")
+        manifest_bytes = Path(args.server_runtime_manifest).read_bytes()
+        runtime_manifest = json.loads(manifest_bytes)
+        if (not isinstance(runtime_manifest, dict) or not isinstance(runtime_manifest.get("worker"), dict)
+                or not isinstance(runtime_manifest.get("gateway"), dict)
+                or not isinstance(runtime_manifest["gateway"].get(args.implementation), dict)):
+            raise SystemExit("Runtime manifest must contain worker and selected gateway runtime objects.")
+        hardware_observation = runtime_manifest.get("hardware")
+        if not isinstance(hardware_observation, dict):
+            raise SystemExit("Runtime manifest must include a hardware observation (use an explicit unavailable/CPU-fixture record when applicable).")
+        if hardware_observation.get("kind") == "two-t4":
+            configured_uuids = {row.get("gpu_uuid") for row in config_data["workers"]}
+            observed_devices = hardware_observation.get("devices", [])
+            observed_uuids = {row.get("uuid") for row in observed_devices if isinstance(row, dict)}
+            if (len(configured_uuids) != 2 or configured_uuids != observed_uuids
+                    or any(row.get("name") != "Tesla T4" for row in observed_devices if isinstance(row, dict))):
+                raise SystemExit("Runtime hardware observation does not match the two configured Tesla T4 devices.")
+        binary_hash = hashlib.sha256(Path(args.rust_binary).read_bytes()).hexdigest() if args.rust_binary else None
         max_inflight, max_connections = args.max_inflight or 64, args.max_connections or 64
         settings = {"max_inflight": max_inflight, "max_connections": max_connections,
                     "time_scale": args.time_scale, "drain_timeout_s": args.drain_timeout,
@@ -163,102 +173,96 @@ def main(argv=None):
         interrupted = False
         partial_fd, partial_name = tempfile.mkstemp(prefix=f".{output.name}.partial-", dir=output.parent)
         partial_path = Path(partial_name)
-        with os.fdopen(partial_fd, "w", encoding="utf-8") as partial_file:
-            def record_result(row):
-                partial_file.write(json.dumps(row, sort_keys=True) + "\n")
-                partial_file.flush()
-                os.fsync(partial_file.fileno())
-                partial_results.append(row)
-            try:
-                results = asyncio.run(replay_trace(records, args.endpoint, auth_token=os.environ.get("INFERENCE_API_TOKEN"), max_inflight=max_inflight, max_connections=max_connections, time_scale=args.time_scale, drain_timeout_s=args.drain_timeout, duration_s=trace_meta["duration_s"], on_result=record_result))
-            except KeyboardInterrupt:
-                interrupted = True
-                results = partial_results
-        replay_elapsed = perf_counter() - replay_clock
-        post_snapshot = asyncio.run(snapshot("post"))
-        snapshot_data["post"] = post_snapshot
-        snapshot_data["post_ready"] = post_snapshot["ready"]["status_code"] == 200
-        summary = summarize_results(results, intended_count=len(records))
-        client_limited = summary["limited_by_client"]
-        missing_or_pending = len(results) < len(records)
         try:
-            source_commit = args.source_commit or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).resolve().parents[2]).strip()
-        except (OSError, subprocess.CalledProcessError):
-            source_commit = args.source_commit
-        packages = {}
-        for package in ("httpx", "fastapi", "uvicorn", "torch", "vllm"):
+            with os.fdopen(partial_fd, "w", encoding="utf-8") as partial_file:
+                def record_result(row):
+                    partial_file.write(json.dumps(row, sort_keys=True) + "\n")
+                    partial_file.flush()
+                    os.fsync(partial_file.fileno())
+                    partial_results.append(row)
+                try:
+                    results = asyncio.run(replay_trace(records, args.endpoint, auth_token=os.environ.get("INFERENCE_API_TOKEN"), max_inflight=max_inflight, max_connections=max_connections, time_scale=args.time_scale, drain_timeout_s=args.drain_timeout, duration_s=trace_meta["duration_s"], on_result=record_result))
+                except KeyboardInterrupt:
+                    interrupted = True
+                    results = partial_results
+            replay_elapsed = perf_counter() - replay_clock
+            post_snapshot = asyncio.run(snapshot("post"))
+            snapshot_data["post"] = post_snapshot
+            snapshot_data["post_ready"] = post_snapshot["ready"]["status_code"] == 200
+            summary = summarize_results(results, intended_count=len(records))
+            client_limited = summary["limited_by_client"]
+            missing_or_pending = len(results) < len(records)
             try:
-                packages[package] = version(package)
-            except PackageNotFoundError:
-                packages[package] = None
-        binary_hash = None
-        if args.rust_binary:
-            binary_hash = hashlib.sha256(Path(args.rust_binary).read_bytes()).hexdigest()
-        rustc_version = None
-        try:
-            rustc_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
-        except (OSError, subprocess.CalledProcessError):
-            pass
-        declared_workers = {}
-        serving_model_revisions = {}
-        if config_data:
+                source_commit = args.source_commit or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, cwd=Path(__file__).resolve().parents[2]).strip()
+            except (OSError, subprocess.CalledProcessError):
+                source_commit = args.source_commit
+            packages = {}
+            for package in ("httpx", "fastapi", "uvicorn", "torch", "vllm"):
+                try:
+                    packages[package] = version(package)
+                except PackageNotFoundError:
+                    packages[package] = None
+            rustc_version = None
+            try:
+                rustc_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
+            except (OSError, subprocess.CalledProcessError):
+                pass
             declared_workers = {worker["id"]: {key: worker.get(key) for key in
-                ("model", "host", "gpu_uuid", "cuda_device", "endpoint")} for worker in config_data.get("workers", [])}
+                ("model", "host", "gpu_uuid", "cuda_device", "endpoint")} for worker in config_data["workers"]}
             model_data = config_data.get("models", {})
             model_rows = model_data.values() if isinstance(model_data, dict) else model_data
             serving_model_revisions = {row["id"]: row.get("revision") for row in model_rows if isinstance(row, dict) and row.get("id")}
-        endpoint_metrics = (snapshot_data.get("post", {}).get("metrics", {}).get("body", {}) or {})
-        endpoint_workers = endpoint_metrics.get("workers", {}) or {}
-        ownership_values = []
-        for worker in endpoint_workers.values():
-            if not isinstance(worker, dict):
-                ownership_values.append(None)
-                continue
-            active = worker.get("in_flight", worker.get("active"))
-            queued = worker.get("queued")
-            ownership_values.extend((active, queued))
-        uncertain = endpoint_metrics.get("uncertain_requests", 0)
-        snapshot_data["post_ownership_clear"] = bool(endpoint_workers) and all(
-            type(value) is int and value == 0 for value in ownership_values
-        ) and type(uncertain) is int and uncertain == 0
-        incomplete_reason = ("interrupted" if interrupted else "client_limited" if client_limited else "unfinished_requests" if missing_or_pending or len(results) != len(records)
-                             else "observation_window_not_completed" if replay_elapsed < trace_meta["duration_s"] / args.time_scale
-                             else "post_replay_readiness_lost" if not snapshot_data["post_ready"]
-                             else "ownership_not_drained" if not snapshot_data["post_ownership_clear"] else None)
-        run_metadata = {
-            "schema_version": 1, "implementation": args.implementation, "pair_number": args.pair_number,
-            "source_commit": source_commit, "trace_id": trace_meta["trace_id"],
-            "trace_sha256": hashlib.sha256(Path(args.trace).read_bytes()).hexdigest(),
-            "trace_metadata_sha256": hashlib.sha256(Path(args.trace).with_suffix(".meta.json").read_bytes()).hexdigest(),
-            "serving_config_sha256": hashlib.sha256(config_bytes).hexdigest() if config_bytes else None,
-            "declared_model_revisions": {name: value["revision"] for name, value in trace_meta["models"].items()},
-            "serving_config_model_revisions": serving_model_revisions,
-            "replay_settings": settings, "started_at": replay_started,
-            "gateway_service_timeout_s": 120 if args.implementation == "rust" else 180 if args.implementation == "python" else None,
-            "replay_elapsed_s": replay_elapsed,
-            "full_observation_window": replay_elapsed >= trace_meta["duration_s"] / args.time_scale,
-            "observed_runtime": {"platform": platform.platform(), "architecture": platform.machine(),
-                                 "python": platform.python_version(), "rustc": rustc_version, "packages": packages},
-            "rust_release_binary_sha256": binary_hash,
-            "server_runtime_manifest": runtime_manifest,
-            "server_runtime_manifest_sha256": hashlib.sha256(Path(args.server_runtime_manifest).read_bytes()).hexdigest() if args.server_runtime_manifest else None,
-            "endpoint_snapshots": snapshot_data,
-            "worker_identity_sources": {"declared_from_serving_config": declared_workers,
-                "reported_by_gateway_metrics": {key: {field: worker.get(field) for field in
-                    ("model", "revision", "host", "physical_gpu_uuid", "gpu_uuid", "cuda_device", "state") if field in worker}
-                    for key, worker in endpoint_workers.items()},
-                "hardware_observation_from_runtime_manifest": runtime_manifest.get("hardware") if runtime_manifest else None,
-                "hardware_observation_source": "operator_supplied_runtime_manifest" if runtime_manifest else "unavailable",
-                "independent_hardware_verification": False},
-            "client_limited": client_limited,
-            "post_ownership_clear": snapshot_data["post_ownership_clear"],
-            "complete": incomplete_reason is None,
-            "incomplete_reason": incomplete_reason,
-        }
-        run_metadata["status"] = "complete" if run_metadata["complete"] else "incomplete"
-        try:
+            endpoint_metrics = (snapshot_data.get("post", {}).get("metrics", {}).get("body", {}) or {})
+            endpoint_workers = endpoint_metrics.get("workers", {}) or {}
+            ownership_values = []
+            for worker in endpoint_workers.values():
+                if not isinstance(worker, dict):
+                    ownership_values.append(None)
+                    continue
+                active = worker.get("in_flight", worker.get("active"))
+                queued = worker.get("queued")
+                ownership_values.extend((active, queued))
+            uncertain = endpoint_metrics.get("uncertain_requests", 0)
+            snapshot_data["post_ownership_clear"] = bool(endpoint_workers) and all(
+                type(value) is int and value == 0 for value in ownership_values
+            ) and type(uncertain) is int and uncertain == 0
+            incomplete_reason = ("interrupted" if interrupted else "client_limited" if client_limited else "unfinished_requests" if missing_or_pending or len(results) != len(records)
+                                 else "observation_window_not_completed" if replay_elapsed < trace_meta["duration_s"] / args.time_scale
+                                 else "post_replay_readiness_lost" if not snapshot_data["post_ready"]
+                                 else "ownership_not_drained" if not snapshot_data["post_ownership_clear"] else None)
+            run_metadata = {
+                "schema_version": 1, "implementation": args.implementation, "pair_number": args.pair_number,
+                "source_commit": source_commit, "trace_id": trace_meta["trace_id"],
+                "trace_sha256": hashlib.sha256(Path(args.trace).read_bytes()).hexdigest(),
+                "trace_metadata_sha256": hashlib.sha256(Path(args.trace).with_suffix(".meta.json").read_bytes()).hexdigest(),
+                "serving_config_sha256": hashlib.sha256(config_bytes).hexdigest(),
+                "declared_model_revisions": {name: value["revision"] for name, value in trace_meta["models"].items()},
+                "serving_config_model_revisions": serving_model_revisions,
+                "replay_settings": settings, "started_at": replay_started,
+                "gateway_service_timeout_s": 120 if args.implementation == "rust" else 180,
+                "replay_elapsed_s": replay_elapsed,
+                "full_observation_window": replay_elapsed >= trace_meta["duration_s"] / args.time_scale,
+                "observed_runtime": {"platform": platform.platform(), "architecture": platform.machine(),
+                                     "python": platform.python_version(), "rustc": rustc_version, "packages": packages},
+                "rust_release_binary_sha256": binary_hash,
+                "server_runtime_manifest": runtime_manifest,
+                "server_runtime_manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+                "endpoint_snapshots": snapshot_data,
+                "worker_identity_sources": {"declared_from_serving_config": declared_workers,
+                    "reported_by_gateway_metrics": {key: {field: worker.get(field) for field in
+                        ("model", "revision", "host", "physical_gpu_uuid", "gpu_uuid", "cuda_device", "state") if field in worker}
+                        for key, worker in endpoint_workers.items()},
+                    "hardware_observation_from_runtime_manifest": runtime_manifest["hardware"],
+                    "hardware_observation_source": "operator_supplied_runtime_manifest",
+                    "independent_hardware_verification": False},
+                "client_limited": client_limited,
+                "post_ownership_clear": snapshot_data["post_ownership_clear"],
+                "complete": incomplete_reason is None,
+                "incomplete_reason": incomplete_reason,
+            }
+            run_metadata["status"] = "complete" if run_metadata["complete"] else "incomplete"
             write_results(results, args.output, intended_count=len(records), run_metadata=run_metadata)
+            print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
         finally:
             partial_path.unlink(missing_ok=True)
-        print(json.dumps({"results": args.output, "summary": summarize_results(results, intended_count=len(records))}))
     return 0

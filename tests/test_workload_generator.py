@@ -1,5 +1,6 @@
 import asyncio
 import json
+from contextlib import nullcontext
 import tempfile
 import threading
 import unittest
@@ -132,6 +133,51 @@ class WorkloadGeneratorTests(unittest.TestCase):
             self.assertEqual(seen, ["/v1/chat/completions"])
             self.assertFalse(output.with_suffix(".run.json").exists())
 
+    def test_gateway_preflight_requires_evidence_before_network_or_replay(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            trace = root / "trace.jsonl"
+            write_trace([{"trace_schema_version": 1, "request_id": "r"}],
+                        {"trace_schema_version": 1, "request_count": 1, "duration_s": 900,
+                         "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
+            config = root / "config.json"
+            config.write_text(json.dumps({"workers": [{"id": "w", "model": S}]}))
+            manifest = root / "runtime.json"
+            manifest.write_text(json.dumps({"worker": {}, "gateway": {"python": {}, "rust": {}},
+                                            "hardware": {"kind": "cpu-fixture"}}))
+            binary = root / "rust-gateway"
+            binary.write_bytes(b"release binary")
+            for side, absent in (("python", "--config"), ("rust", "--config"),
+                                 ("python", "--server-runtime-manifest"),
+                                 ("rust", "--server-runtime-manifest"), ("rust", "--rust-binary")):
+                with self.subTest(side=side, absent=absent):
+                    output = root / f"{side}-{absent}.jsonl"
+                    command = ["replay", "--trace", str(trace), "--endpoint", "http://gateway",
+                               "--output", str(output), "--implementation", side,
+                               "--config", str(config), "--server-runtime-manifest", str(manifest),
+                               "--rust-binary", str(binary)]
+                    command = [value for index, value in enumerate(command)
+                               if value != absent and (index == 0 or command[index - 1] != absent)]
+                    with (patch("httpx.AsyncClient", side_effect=AssertionError("network reached")),
+                          patch("benchmarks.workload_generator.cli.replay_trace", side_effect=AssertionError("replay reached"))):
+                        with self.assertRaises(SystemExit):
+                            workload_main(command)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(list(root.glob(".*.partial-*")))
+            binary.unlink()
+            with patch("httpx.AsyncClient", side_effect=AssertionError("network reached")):
+                with self.assertRaises(FileNotFoundError):
+                    workload_main(["replay", "--trace", str(trace), "--endpoint", "http://gateway",
+                                   "--output", str(root / "missing-binary.jsonl"), "--implementation", "rust",
+                                   "--config", str(config), "--server-runtime-manifest", str(manifest),
+                                   "--rust-binary", str(binary)])
+            config.write_text(json.dumps({"workers": []}))
+            with patch("httpx.AsyncClient", side_effect=AssertionError("network reached")):
+                with self.assertRaises(SystemExit):
+                    workload_main(["replay", "--trace", str(trace), "--endpoint", "http://gateway",
+                                   "--output", str(root / "empty.jsonl"), "--implementation", "python",
+                                   "--config", str(config), "--server-runtime-manifest", str(manifest)])
+
     def test_gateway_run_persists_incomplete_reason_for_limits_and_readiness(self):
         class Response:
             def __init__(self, status_code, body):
@@ -165,13 +211,18 @@ class WorkloadGeneratorTests(unittest.TestCase):
             config = Path(temp) / "config.json"
             config.write_text(json.dumps({"workers": [{"id": "w", "model": S}],
                                           "models": [{"id": S, "revision": "rev"}]}))
+            manifest = Path(temp) / "runtime.json"
+            manifest.write_text(json.dumps({"worker": {}, "gateway": {"python": {}},
+                                            "hardware": {"kind": "cpu-fixture"}}))
             write_trace([{"trace_schema_version": 1, "request_id": "r"}],
                         {"trace_schema_version": 1, "request_count": 1, "duration_s": 0,
                          "trace_id": "t", "models": {S: {"revision": "rev"}}}, trace)
             for lose_ready, limited, reason in ((False, True, "client_limited"),
                                                 (True, False, "post_replay_readiness_lost"),
                                                 (False, False, "interrupted"),
-                                                (False, False, "collision")):
+                                                (False, False, "collision"),
+                                                (False, False, "callback_error"),
+                                                (False, False, "metadata_error")):
                 with self.subTest(reason=reason):
                     ready_calls = []
                     output = Path(temp) / f"{reason}.jsonl"
@@ -182,6 +233,11 @@ class WorkloadGeneratorTests(unittest.TestCase):
                         if reason == "interrupted":
                             kwargs["on_result"](row)
                             raise KeyboardInterrupt
+                        if reason == "callback_error":
+                            with patch("benchmarks.workload_generator.cli.os.fsync", side_effect=OSError("disk full")):
+                                kwargs["on_result"](row)
+                        if reason == "metadata_error":
+                            kwargs["on_result"](row)
                         if reason == "collision":
                             kwargs["on_result"](row)
                             output.with_suffix(".run.json").write_text("prior operator artifact")
@@ -191,17 +247,24 @@ class WorkloadGeneratorTests(unittest.TestCase):
                           patch("benchmarks.workload_generator.cli._request", new_callable=AsyncMock,
                                 return_value={"status": "success", "model": S, "http_status": 200}),
                           patch("benchmarks.workload_generator.cli.replay_trace", new_callable=AsyncMock,
-                                side_effect=simulated_replay)):
+                                side_effect=simulated_replay),
+                          patch("benchmarks.workload_generator.cli.version", side_effect=RuntimeError("metadata"))
+                          if reason == "metadata_error" else nullcontext()):
                         command = ["replay", "--trace", str(trace), "--endpoint",
                                    "http://gateway", "--output", str(output), "--implementation", "python",
-                                   "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40]
-                        if reason == "collision":
-                            with self.assertRaises(FileExistsError):
+                                   "--pair-number", "1", "--config", str(config), "--source-commit", "a" * 40,
+                                   "--server-runtime-manifest", str(manifest)]
+                        if reason in ("collision", "callback_error", "metadata_error"):
+                            with self.assertRaises({"collision": FileExistsError, "callback_error": OSError,
+                                                    "metadata_error": RuntimeError}[reason]):
                                 workload_main(command)
                         else:
                             self.assertEqual(workload_main(command), 0)
-                    if reason == "collision":
-                        self.assertEqual(output.with_suffix(".run.json").read_text(), "prior operator artifact")
+                    if reason in ("collision", "callback_error", "metadata_error"):
+                        if reason == "collision":
+                            self.assertEqual(output.with_suffix(".run.json").read_text(), "prior operator artifact")
+                        else:
+                            self.assertFalse(output.with_suffix(".run.json").exists())
                         self.assertFalse(output.exists())
                         self.assertFalse(output.with_suffix(".summary.json").exists())
                         self.assertFalse(list(Path(temp).glob(".*.partial-*")))
