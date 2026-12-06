@@ -131,6 +131,64 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                     else:
                         self.assertNotIn("--rust-binary", command)
 
+    def test_failed_startup_captures_owner_and_rust_shutdown_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            config.write_text(json.dumps({"models": {"small": {"id": "model", "revision": "rev"}},
+                                          "workers": [{"id": "worker", "model": "model",
+                                                       "service_token_env": "WORKER_TOKEN"}]}))
+            owner, public = Mock(), Mock()
+
+            def local_path(value):
+                return Path(directory) if value == "/tmp" else Path(value)
+
+            for implementation in ("python", "rust"):
+                with self.subTest(implementation=implementation), \
+                        patch.object(runner, "Path", side_effect=local_path), \
+                        patch.object(Path, "exists", return_value=True), \
+                        patch.object(runner.subprocess, "Popen", side_effect=[owner, public]), \
+                        patch.object(runner, "_wait_ready", side_effect=(
+                            RuntimeError("unready") if implementation == "python" else [None, RuntimeError("unready")])), \
+                        patch.object(runner, "_clean_gpu_processes", return_value=True), \
+                        patch.object(runner, "_stop_process", side_effect=lambda process, **kwargs: {
+                            "status": "already_stopped" if process is None else "stopped",
+                            "returncode": int(process is (owner if implementation == "python" else public))}):
+                    with self.assertRaises(runner.StartupCleanupError) as caught:
+                        runner._start_arm(implementation, config, "token")
+                failing = "owner" if implementation == "python" else "public"
+                self.assertEqual(caught.exception.cleanup[failing]["returncode"], 1)
+                self.assertTrue(caught.exception.cleanup["gpu_processes_clear"])
+
+    def test_failed_startup_cleanup_is_persisted_for_both_gateways(self):
+        for failing in ("owner", "public"):
+            with self.subTest(failing=failing), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                binary = root / "rust-gateway"
+                binary.write_bytes(b"binary")
+                cleanup = {"status": "failed", "gpu_processes_clear": True,
+                           "owner": {"returncode": int(failing == "owner")},
+                           "public": {"returncode": int(failing == "public")}}
+
+                def generate(command, **kwargs):
+                    trace = Path(command[command.index("--output") + 1])
+                    trace.write_text("trace")
+                    trace.with_suffix(".meta.json").write_text("{}")
+                    return types.SimpleNamespace(returncode=0, stdout="")
+
+                with patch.dict("sys.modules", {"modal_hf_cache": types.SimpleNamespace(verify_manifest=lambda root: True)}), \
+                        patch.object(runner, "RESULT_ROOT", root), patch.object(runner, "RUST_BINARY", binary), \
+                        patch.object(runner, "_gpu_devices", return_value=[]), \
+                        patch.object(runner, "_render_config", return_value=(root / "config", "digest")), \
+                        patch.object(runner, "_start_arm", side_effect=runner.StartupCleanupError(cleanup)), \
+                        patch.object(runner, "_clean_gpu_processes", return_value=True), \
+                        patch.object(runner.subprocess, "run", side_effect=generate):
+                    result = runner._run_comparison("commit")
+                summary = json.loads((root / result["run_id"] / "summary-v1.json").read_text())
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(summary["arms"][0]["cleanup"], cleanup)
+                self.assertEqual(summary["cleanup"]["status"], "arm_cleanup_failed")
+                self.assertEqual(len(summary["arms"]), 1)
+
     def test_nonzero_rust_shutdown_is_failed_cleanup(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(runner, "_stop_process", side_effect=[

@@ -253,7 +253,9 @@ def _read_run(path, expected_implementation, trace, time_scale):
             "reasons": sorted(set(reasons))}
 
 
-def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, active_duration=None, complete=True):
+def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, active_duration=None, complete=True, phase_end=None):
+    if phase_end is None:
+        phase_end = active_end
     status_counts = Counter()
     for sample in members:
         row = sample.get("row")
@@ -300,13 +302,13 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, act
             drain_success += 1
             if isinstance(output, int):
                 drain_tokens += output
-        elif completed is not None and active_end is not None and scheduled < active_end and completed < active_end and completed - scheduled <= 10 / time_scale:
+        elif completed is not None and phase_end is not None and scheduled < phase_end and completed < phase_end and completed - scheduled <= 10 / time_scale:
             goodput += 1
             if isinstance(output, int):
                 active_tokens += output
-        elif completed is not None and active_end is not None and completed < active_end and isinstance(output, int):
+        elif completed is not None and phase_end is not None and completed < phase_end and isinstance(output, int):
             active_tokens += output
-        if completed is not None and active_end is not None and completed < active_end:
+        if completed is not None and phase_end is not None and completed < phase_end:
             active_successes += 1
     if active_duration is None:
         active_duration = active_end
@@ -593,8 +595,11 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             phase_duration = (max(0, min(phase_data["end_s"] / time_scale, active_end) - phase_data["start_s"] / time_scale)
                               if phase_data and all(_number(phase_data.get(field)) for field in ("start_s", "end_s"))
                               and active_end is not None else active_end if phase == "all" else 0)
+            phase_end = (min(phase_data["end_s"] / time_scale, active_end)
+                         if phase_data and all(_number(phase_data.get(field)) for field in ("start_s", "end_s"))
+                         and active_end is not None else active_end)
             summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end,
-                                        time_scale, phase_duration, complete_runs[side]) for side in SIDES}
+                                        time_scale, phase_duration, complete_runs[side], phase_end) for side in SIDES}
             groups.append({"phase_id": phase, "model": model, "traffic": traffic_kind,
                            **summaries, "rust_minus_python": _delta(summaries["rust"], summaries["python"])})
         pair_reports.append({"pair_number": number, "python": pair_runs["python"], "rust": pair_runs["rust"], "groups": groups})

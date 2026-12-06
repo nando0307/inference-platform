@@ -257,6 +257,18 @@ def _clean_gpu_processes():
     return not any(line.strip() for line in output.splitlines())
 
 
+def _cleanup_failed(public, owner, gpu_processes_clear):
+    return (not gpu_processes_clear or any(
+        row is not None and (row.get("status") == "forced" or row.get("returncode") not in (None, 0))
+        for row in (public, owner)))
+
+
+class StartupCleanupError(RuntimeError):
+    def __init__(self, cleanup):
+        super().__init__("Gateway startup cleanup failed.")
+        self.cleanup = cleanup
+
+
 def _start_arm(implementation, config_path, token):
     socket_dir = Path("/tmp") / ("inference-control-" + uuid.uuid4().hex)
     socket_path = socket_dir / "control.sock"
@@ -308,12 +320,18 @@ def _start_arm(implementation, config_path, token):
         return {"owner": owner, "public": public, "endpoint": endpoint,
                 "socket_dir": socket_dir,
                 "worker_token_env_names": sorted(worker_tokens)}
-    except BaseException:
-        _stop_process(public, sig=signal.SIGINT)
-        _stop_process(owner, sig=signal.SIGINT)
+    except BaseException as error:
+        public_cleanup = _stop_process(public, sig=signal.SIGINT)
+        owner_cleanup = _stop_process(owner, sig=signal.SIGINT)
         socket_dir.unlink(missing_ok=True) if socket_dir.is_symlink() else shutil.rmtree(socket_dir, ignore_errors=True)
-        if not _clean_gpu_processes():
-            raise RuntimeError("GPU compute processes remain after failed arm startup.")
+        try:
+            gpu_processes_clear = _clean_gpu_processes()
+        except (OSError, subprocess.SubprocessError):
+            gpu_processes_clear = False
+        if _cleanup_failed(public_cleanup, owner_cleanup, gpu_processes_clear):
+            raise StartupCleanupError({"status": "failed", "public": public_cleanup,
+                                       "owner": owner_cleanup,
+                                       "gpu_processes_clear": gpu_processes_clear}) from error
         raise
 
 
@@ -324,10 +342,7 @@ def _stop_arm(stack):
     result["owner"] = _stop_process(stack.get("owner"), sig=signal.SIGTERM)
     shutil.rmtree(stack["socket_dir"], ignore_errors=True)
     result["gpu_processes_clear"] = _clean_gpu_processes()
-    if (not result["gpu_processes_clear"]
-            or any(row is not None and (row.get("status") == "forced"
-                        or row.get("returncode") not in (None, 0))
-                   for row in (result["public"], result["owner"]))):
+    if _cleanup_failed(result["public"], result["owner"], result["gpu_processes_clear"]):
         raise RuntimeError("Gateway cleanup failed or GPU compute processes remain.")
     return result
 
@@ -413,6 +428,9 @@ def _run_comparison(source_commit):
                 arm["error"] = "Replay arm failed; inspect partial result files and run metadata."
                 summary["status"] = "incomplete"
                 summary.setdefault("incomplete_reasons", []).append(f"{implementation}_pair_{pair}_failed")
+                if isinstance(error, StartupCleanupError):
+                    arm["cleanup"] = error.cleanup
+                    summary["incomplete_reasons"].append("arm_cleanup_failed")
             finally:
                 if stack is not None:
                     try:

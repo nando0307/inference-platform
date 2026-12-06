@@ -122,6 +122,35 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertEqual(sse["python"]["streamed_first_text_latency_ms"]["n"], 1)
         self.assertIsNone(next(row for row in groups if row["traffic"] == "json")["python"]["streamed_first_text_latency_ms"]["p50"])
 
+    def test_phase_rates_exclude_completions_after_phase_end(self):
+        self.records[1]["scheduled_offset_s"] = 1.4
+        self.meta["phases"][0]["end_s"] = 1.5
+        self.meta["phases"].insert(1, {"id": "later", "start_s": 1.5, "end_s": 3, "rate_rps": 0})
+        write_trace(self.records, self.meta, self.trace_path)
+        for pair in (1, 2, 3):
+            for side, paths in (("python", self.python_paths), ("rust", self.rust_paths)):
+                path = paths[pair - 1]
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                crossing = rows[1]
+                crossing["scheduled_offset_s"] = 1.4
+                crossing["scheduled_arrival_offset_s"] = 1.4
+                crossing["actual_submit_offset_s"] = 1.41
+                crossing["completion_offset_s"] = 1.41 + crossing["completion_ms"] / 1000
+                crossing["first_text_offset_s"] = 1.41 + crossing["first_text_ms"] / 1000
+                self._write_run(path, rows, side, pair)
+        report = self._report()
+        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        groups = report["pairs"][0]["groups"]
+        phase = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "combined")
+        all_phase = next(row for row in groups if row["phase_id"] == "all" and row["traffic"] == "all")
+        sse = next(row for row in groups if row["phase_id"] == "active" and row["traffic"] == "sse")
+        self.assertEqual(phase["python"]["active_slo_goodput"]["completed_within_slo_before_boundary"], 1)
+        self.assertAlmostEqual(phase["python"]["active_output_tokens_per_second"], 2 / 1.5)
+        self.assertEqual(sse["python"]["active_slo_goodput"]["completed_within_slo_before_boundary"], 0)
+        self.assertIsNone(sse["python"]["active_output_tokens_per_second"])
+        self.assertEqual(all_phase["python"]["active_slo_goodput"]["completed_within_slo_before_boundary"], 2)
+        self.assertAlmostEqual(all_phase["python"]["active_output_tokens_per_second"], 4 / 3)
+
     def test_aggregate_token_rate_deltas_use_matched_active_and_drain_windows(self):
         path = self.rust_paths[0]
         rows = [json.loads(line) for line in path.read_text().splitlines()]
