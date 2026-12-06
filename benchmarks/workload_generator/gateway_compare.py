@@ -213,7 +213,7 @@ def _summary(members, trace_by_id, active_end, duration_end):
         "active_output_tokens_per_second": active_tokens / active_end if active_end and active_successes else None,
         "drain_period_output_tokens": drain_tokens if drain_success else None,
         "drain_period_output_tokens_per_second": drain_tokens / (duration_end - active_end) if drain_success and duration_end > active_end else None,
-        "completed_after_observation_window": after_window_successes,
+        "completed_after_observation_window": after_window_successes if duration_end is not None else None,
         "verified_output_tokens_in_run": verified_tokens if successes else None,
     }
 

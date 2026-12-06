@@ -178,6 +178,26 @@ class GatewayComparisonTests(unittest.TestCase):
         self.assertEqual(summary["drain_period_successes"], 2)
         self.assertEqual(summary["completed_after_observation_window"], 0)
 
+    def test_missing_or_invalid_observation_boundaries_keep_after_window_unavailable(self):
+        trace_meta_path = self.trace_path.with_suffix(".meta.json")
+        original = json.loads(trace_meta_path.read_text())
+        for field, value in (("duration_s", None), ("duration_s", "invalid"),
+                             ("active_observation_end_s", None),
+                             ("active_observation_end_s", "invalid")):
+            with self.subTest(field=field, value=value):
+                metadata = dict(original)
+                metadata[field] = value
+                trace_meta_path.write_text(json.dumps(metadata))
+                report = self._report()
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("observation_boundaries_missing_or_invalid" in reason
+                                    for reason in report["eligibility_reasons"]))
+                for pair in report["pairs"]:
+                    for group in pair["groups"]:
+                        self.assertIsNone(group["python"]["completed_after_observation_window"])
+                        self.assertIsNone(group["rust"]["completed_after_observation_window"])
+        trace_meta_path.write_text(json.dumps(original))
+
     def test_pair_config_mismatch_is_ineligible_and_exact_file_count_required(self):
         self._write_run(self.rust_paths[0], list(self.results.values()), "rust", 1, config_hash="e" * 64)
         report = self._report()
