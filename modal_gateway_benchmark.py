@@ -325,8 +325,9 @@ def _stop_arm(stack):
     shutil.rmtree(stack["socket_dir"], ignore_errors=True)
     result["gpu_processes_clear"] = _clean_gpu_processes()
     if (not result["gpu_processes_clear"]
-            or any(row.get("status") == "forced" for row in (result["public"], result["owner"]))
-            or result["public"] is not None and result["public"].get("returncode") not in (None, 0)):
+            or any(row is not None and (row.get("status") == "forced"
+                        or row.get("returncode") not in (None, 0))
+                   for row in (result["public"], result["owner"]))):
         raise RuntimeError("Gateway cleanup failed or GPU compute processes remain.")
     return result
 
@@ -458,7 +459,10 @@ def _run_comparison(source_commit):
             gpu_processes_clear = _clean_gpu_processes()
         except (OSError, subprocess.SubprocessError):
             gpu_processes_clear = False
-        summary["cleanup"] = {"status": "complete" if gpu_processes_clear else "gpu_processes_remain"}
+        summary["cleanup"] = {"status": ("gpu_processes_remain" if not gpu_processes_clear
+                                         else "arm_cleanup_failed" if any(
+                                             arm.get("cleanup", {}).get("status") == "failed"
+                                             for arm in summary["arms"]) else "complete")}
         if not gpu_processes_clear and summary["status"] == "completed":
             summary["status"] = "incomplete"
             summary["incomplete_reason"] = "gpu_processes_remain_after_cleanup"

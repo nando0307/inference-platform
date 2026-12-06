@@ -139,7 +139,14 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
                 runner._stop_arm({"public": object(), "owner": object(), "socket_dir": Path(directory) / "socket"})
 
-    def test_sixth_arm_cleanup_failure_survives_successful_comparison(self):
+    def test_nonzero_python_owner_shutdown_is_failed_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(runner, "_stop_process", return_value={"status": "stopped", "returncode": 1}), \
+                patch.object(runner, "_clean_gpu_processes", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                runner._stop_arm({"public": None, "owner": object(), "socket_dir": Path(directory) / "socket"})
+
+    def test_sixth_arm_owner_failure_survives_successful_comparison(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / "rust-gateway"
@@ -158,18 +165,22 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                     output.with_suffix(".run.json").write_text('{"complete":true}')
                 return types.SimpleNamespace(returncode=0, stdout="")
 
-            def stop(stack):
-                if stop.calls == 5:
-                    raise RuntimeError("cleanup failed")
-                stop.calls += 1
-                return {"gpu_processes_clear": True}
-            stop.calls = 0
+            def start_arm(implementation, config_path, token):
+                start_arm.count += 1
+                return {"endpoint": "http://127.0.0.1:8000", "owner": ("owner", start_arm.count),
+                        "public": ("public", start_arm.count) if implementation == "rust" else None,
+                        "socket_dir": root / "socket"}
+            start_arm.count = 0
+
+            def stop_process(process, **kwargs):
+                return {"status": "stopped", "returncode": int(process == ("owner", 6))}
+
             with patch.dict("sys.modules", {"modal_hf_cache": types.SimpleNamespace(verify_manifest=lambda root: True)}), \
                     patch.object(runner, "RESULT_ROOT", root), patch.object(runner, "RUST_BINARY", binary), \
                     patch.object(runner, "_gpu_devices", return_value=[]), \
                     patch.object(runner, "_render_config", return_value=(config, "digest")), \
-                    patch.object(runner, "_start_arm", return_value={"endpoint": "http://127.0.0.1:8000"}), \
-                    patch.object(runner, "_stop_arm", side_effect=stop), \
+                    patch.object(runner, "_start_arm", side_effect=start_arm), \
+                    patch.object(runner, "_stop_process", side_effect=stop_process), \
                     patch.object(runner, "_runtime_manifest", return_value={}), \
                     patch.object(runner, "_clean_gpu_processes", return_value=True), \
                     patch.object(runner.subprocess, "run", side_effect=run):
@@ -179,6 +190,7 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             self.assertEqual(len(summary["arms"]), 6)
             self.assertEqual(summary["arms"][-1]["cleanup"]["status"], "failed")
             self.assertEqual(summary["comparison"]["exit_code"], 0)
+            self.assertEqual(summary["cleanup"]["status"], "arm_cleanup_failed")
             self.assertEqual(summary["status"], "incomplete")
 
     def test_direct_admission_rejects_wrong_and_whitespace_approval_without_gpu(self):
