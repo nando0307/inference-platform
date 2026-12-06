@@ -189,6 +189,34 @@ class GatewayComparisonTests(unittest.TestCase):
         all_group = next(row for row in report["pairs"][0]["groups"]
                          if row["phase_id"] == "all" and row["traffic"] == "all")
         self.assertEqual(all_group["rust"]["outcomes"]["missing"], 1)
+        self.assertEqual(all_group["rust"]["completion_latency_ms"]["n"], 2)
+        self.assertIsNone(all_group["rust"]["active_slo_goodput"]["completed_within_slo_before_boundary"])
+        self.assertIsNone(all_group["rust"]["active_slo_goodput"]["requests_per_second"])
+        self.assertIsNone(all_group["rust"]["active_output_tokens_per_second"])
+        self.assertIsNone(all_group["rust"]["drain_period_output_tokens_per_second"])
+        self.assertIsNone(all_group["rust"]["completed_after_observation_window"])
+        self.assertIsNone(all_group["rust_minus_python"]["active_slo_goodput_requests_per_second"])
+        self.assertIsNotNone(all_group["python"]["active_slo_goodput"]["requests_per_second"])
+        active = next(row for row in report["pairs"][0]["groups"]
+                      if row["phase_id"] == "active" and row["traffic"] == "combined")
+        self.assertIsNone(active["rust"]["active_slo_goodput"]["requests_per_second"])
+
+    def test_interrupted_empty_run_keeps_goodput_unavailable(self):
+        run = self.rust_paths[0]
+        self._write_run(run, [], "rust", 1, complete=False)
+        metadata_path = run.with_suffix(".run.json")
+        metadata = json.loads(metadata_path.read_text())
+        metadata["incomplete_reason"] = "interrupted"
+        metadata_path.write_text(json.dumps(metadata))
+        report = self._report()
+        self.assertFalse(report["comparison_eligible"])
+        all_group = next(row for row in report["pairs"][0]["groups"] if row["phase_id"] == "all")
+        self.assertEqual(all_group["rust"]["outcomes"]["missing"], 3)
+        self.assertIsNone(all_group["rust"]["active_slo_goodput"]["completed_within_slo_before_boundary"])
+        self.assertIsNone(all_group["rust"]["active_slo_goodput"]["requests_per_second"])
+        self.assertIsNone(all_group["rust"]["drain_period_successes"])
+        self.assertIsNone(all_group["rust"]["verified_output_tokens_in_run"])
+        self.assertIsNone(all_group["rust_minus_python"]["active_slo_goodput_requests_per_second"])
 
     def test_observed_errors_are_counted_and_not_used_for_throughput(self):
         path = self.rust_paths[0]

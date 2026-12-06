@@ -233,7 +233,7 @@ def _read_run(path, expected_implementation, trace, time_scale):
             "reasons": sorted(set(reasons))}
 
 
-def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, active_duration=None):
+def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, active_duration=None, complete=True):
     status_counts = Counter()
     for sample in members:
         row = sample.get("row")
@@ -290,6 +290,9 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, act
             active_successes += 1
     if active_duration is None:
         active_duration = active_end
+    rates_available = complete and all(sample.get("row") is not None
+                                       and sample["row"].get("_comparison_status") != "invalid_result"
+                                       for sample in members)
     return {
         "scheduled_requests": len(members), "outcomes": {key: status_counts[key] for key in (*STATUSES, "missing")},
         "completion_latency_ms": _dist(completion),
@@ -297,15 +300,15 @@ def _summary(members, trace_by_id, active_end, duration_end, time_scale=1.0, act
         "streamed_first_text_latency_ms": _dist(first_text),
         "scheduling_delay_ms": _dist(scheduling),
         "successful_output_tokens_per_second_per_request": _dist(per_request_tps),
-        "active_slo_goodput": {"slo_seconds": 10, "completed_within_slo_before_boundary": goodput if active_end is not None else None,
+        "active_slo_goodput": {"slo_seconds": 10, "completed_within_slo_before_boundary": goodput if rates_available and active_end is not None else None,
                                 "active_window_seconds": active_duration,
-                                "requests_per_second": goodput / active_duration if active_duration else None},
-        "drain_period_successes": drain_success if active_end is not None and duration_end is not None else None,
-        "active_output_tokens_per_second": active_tokens / active_duration if active_duration and active_successes else None,
-        "drain_period_output_tokens": drain_tokens if drain_success else None,
-        "drain_period_output_tokens_per_second": drain_tokens / (duration_end - active_end) if drain_success and duration_end > active_end else None,
-        "completed_after_observation_window": after_window_successes if duration_end is not None else None,
-        "verified_output_tokens_in_run": verified_tokens if successes else None,
+                                "requests_per_second": goodput / active_duration if rates_available and active_duration else None},
+        "drain_period_successes": drain_success if rates_available and active_end is not None and duration_end is not None else None,
+        "active_output_tokens_per_second": active_tokens / active_duration if rates_available and active_duration and active_successes else None,
+        "drain_period_output_tokens": drain_tokens if rates_available and drain_success else None,
+        "drain_period_output_tokens_per_second": drain_tokens / (duration_end - active_end) if rates_available and drain_success and duration_end > active_end else None,
+        "completed_after_observation_window": after_window_successes if rates_available and duration_end is not None else None,
+        "verified_output_tokens_in_run": verified_tokens if rates_available and successes else None,
     }
 
 
@@ -505,6 +508,13 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
     pair_reports = []
     for number in (1, 2, 3):
         pair_runs = {side: by_side_pair[side].get(number) for side in SIDES}
+        complete_runs = {side: bool(run and not run["reasons"] and run["missing_count"] == 0
+                                    and run["metadata"].get("complete") is True
+                                    and run["metadata"].get("full_observation_window") is True
+                                    and _number(run["metadata"].get("replay_elapsed_s"))
+                                    and duration_end is not None
+                                    and run["metadata"]["replay_elapsed_s"] >= duration_end)
+                         for side, run in pair_runs.items()}
         py_meta = pair_runs["python"]["metadata"] if pair_runs["python"] else {}
         rs_meta = pair_runs["rust"]["metadata"] if pair_runs["rust"] else {}
         for key in ("trace_id", "trace_sha256", "trace_metadata_sha256", "serving_config_sha256",
@@ -555,8 +565,8 @@ def compare_gateway_pairs(trace_path, python_paths, rust_paths):
             phase_duration = (max(0, min(phase_data["end_s"] / time_scale, active_end) - phase_data["start_s"] / time_scale)
                               if phase_data and all(_number(phase_data.get(field)) for field in ("start_s", "end_s"))
                               and active_end is not None else active_end if phase == "all" else 0)
-            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end, time_scale, phase_duration)
-                         for side in SIDES}
+            summaries = {side: _summary(members[side], trace_by_id, active_end, duration_end,
+                                        time_scale, phase_duration, complete_runs[side]) for side in SIDES}
             groups.append({"phase_id": phase, "model": model, "traffic": traffic_kind,
                            **summaries, "rust_minus_python": _delta(summaries["rust"], summaries["python"])})
         pair_reports.append({"pair_number": number, "python": pair_runs["python"], "rust": pair_runs["rust"], "groups": groups})

@@ -268,6 +268,37 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(result["completion_tokens"], 1)
 
+    async def test_nonempty_json_and_sse_text_require_output_tokens(self):
+        common = {"id": "chatcmpl-id", "model": S}
+        json_body = {**common, "object": "chat.completion",
+                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "text"},
+                                  "finish_reason": "stop"}],
+                     "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}
+        async def json_handler(_request):
+            return httpx.Response(200, json=json_body, headers={"x-request-id": "id"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(json_handler), trust_env=False) as client:
+            result = await _request(client, "http://gateway", self._record(), 0)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_code"], "completion_usage_mismatch")
+        self.assertIsNone(result["completion_tokens"])
+
+        chunks = [{**common, "object": "chat.completion.chunk", "prompt_token_ids": [11],
+                   "choices": [{"index": 0, "delta": {"content": "text"}, "finish_reason": None}]},
+                  {**common, "object": "chat.completion.chunk",
+                   "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                  {**common, "object": "chat.completion.chunk", "choices": [],
+                   "usage": {"prompt_tokens": 1, "completion_tokens": 0, "total_tokens": 1}}]
+        body = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        async def stream_handler(_request):
+            return httpx.Response(200, content=body.encode(),
+                                  headers={"x-request-id": "id", "content-type": "text/event-stream"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(stream_handler), trust_env=False) as client:
+            result = await _request(client, "http://gateway", self._record(stream=True), 0)
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error_code"], "completion_usage_mismatch")
+        self.assertIsNotNone(result["first_text_ms"])
+        self.assertIsNone(result["completion_tokens"])
+
     async def test_sse_done_without_finish_and_usage_is_failure(self):
         async def handler(_request):
             return httpx.Response(200, headers={"content-type": "text/event-stream", "x-request-id": "id"}, content=b"data: [DONE]\n\n")

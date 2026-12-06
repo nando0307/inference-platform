@@ -136,7 +136,7 @@ def _validate_identity(payload, record, response):
     return server_id
 
 
-def _validate_usage(usage, record, finish):
+def _validate_usage(usage, record, finish, has_text):
     if not isinstance(usage, dict):
         raise ValueError("missing_usage")
     prompt, output, total = (usage.get(key) for key in ("prompt_tokens", "completion_tokens", "total_tokens"))
@@ -145,7 +145,8 @@ def _validate_usage(usage, record, finish):
     expected_prompt = record.get("actual_prompt_tokens")
     if expected_prompt is not None and prompt != expected_prompt:
         raise ValueError("prompt_usage_mismatch")
-    if output > record["max_tokens"] or (finish == "length" and output != record["max_tokens"]):
+    if (output > record["max_tokens"] or (finish == "length" and output != record["max_tokens"])
+            or (has_text and output == 0)):
         raise ValueError("completion_usage_mismatch")
     return prompt, output, total
 
@@ -167,7 +168,7 @@ def _validate_json_completion(payload, record, response):
         raise ValueError("invalid_message")
     if message.get("reasoning") or message.get("reasoning_content") or message.get("tool_calls"):
         raise ValueError("unsupported_completion_content")
-    _validate_usage(payload.get("usage"), record, choice["finish_reason"])
+    _validate_usage(payload.get("usage"), record, choice["finish_reason"], bool(message["content"]))
     prompt_ids = payload.get("prompt_token_ids")
     if prompt_ids is not None:
         if not isinstance(prompt_ids, list) or any(not _integer(token) for token in prompt_ids):
@@ -272,7 +273,7 @@ async def _request(client, endpoint, record, origin, *, cancel_after_s=None, tim
                     if chunk_usage is not None:
                         if finish is None or usage is not None:
                             raise ValueError("invalid_usage_order")
-                        _validate_usage(chunk_usage, record, finish)
+                        _validate_usage(chunk_usage, record, finish, result["first_text_ms"] is not None)
                         if len(prompt_token_ids) != chunk_usage["prompt_tokens"]:
                             raise ValueError("prompt_token_identity_mismatch")
                         usage = chunk_usage
