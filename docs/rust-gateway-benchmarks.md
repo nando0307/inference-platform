@@ -247,17 +247,8 @@ A and both worker IDs in the selected gateway's `/metrics`.
 
 Run and cleanly stop both the Rust gateway and Python lifecycle owner between
 every switch. Never start the next implementation while the previous lifecycle
-owner still holds workers. Repeat the same commands and exact trace using this
-output/order table:
-
-| Run order | Implementation | Pair | Output |
-|---:|---|---:|---|
-| 1 | Python | 1 | `python-pair-1.jsonl` |
-| 2 | Rust | 1 | `rust-pair-1.jsonl` |
-| 3 | Rust | 2 | `rust-pair-2.jsonl` |
-| 4 | Python | 2 | `python-pair-2.jsonl` |
-| 5 | Python | 3 | `python-pair-3.jsonl` |
-| 6 | Rust | 3 | `rust-pair-3.jsonl` |
+owner still holds workers. The command sequence below is the authoritative order:
+Python/Rust, Rust/Python, Python/Rust.
 
 After starting the selected stack and confirming its `/health`, `/ready`, and
 `/metrics` state, run the exact replay command for that arm below. Set both
