@@ -5,9 +5,9 @@
 | Field | Status |
 |---|---|
 | Implementation status | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default |
-| Automated acceptance status | Full repository run passed locally with the repository virtualenv: 582 Python tests (49 skipped), 11 Rust tests, targeted Ruff, `cargo fmt --check`, and Clippy with warnings denied. Required PR CI pending. |
-| Verified commit | Pending final pushed-head verification |
-| PR | Pending publication |
+| Automated acceptance status | Full repository run passed locally with the repository virtualenv: 582 Python tests (49 skipped), 11 Rust tests, targeted Ruff, `cargo fmt --check`, and Clippy with warnings denied. PR checks `tests` and `native-routing` passed on `f956456432e5d95a219717a37cb5c272a84388c9`. |
+| Verified source commit | `f956456432e5d95a219717a37cb5c272a84388c9` |
+| PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
 | GPU validation status | Not run; no paid allocation was started |
 | Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
 
