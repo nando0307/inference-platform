@@ -1,19 +1,21 @@
 # Performance evidence index
 
-## Python and Rust gateway comparison implementation status - 2026-12-05
+## Python and Rust gateway comparison implementation status - 2026-12-06
 
 | Field | Status |
 |---|---|
 | Implementation status | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default |
-| Automated acceptance status | Full repository run passed locally with the repository virtualenv: 582 Python tests (49 skipped), 11 Rust tests, targeted Ruff, `cargo fmt --check`, and Clippy with warnings denied. PR checks `tests` and `native-routing` passed on `f956456432e5d95a219717a37cb5c272a84388c9`. |
-| Verified source commit | `f956456432e5d95a219717a37cb5c272a84388c9` |
+| Automated acceptance status | On the final PR head, the targeted benchmark, replay, and CPU gateway fixture suite passed: 48 tests and 88 subtests. Required PR checks `tests` and `native-routing` passed. The no-mistakes test gate records an approved exception because one separate live deployment scenario remains untested; this is not GPU validation. |
+| Verified source commit | `37c8adab883b953b6d3285a2c0aeab4145fa3af7` (the subsequent status refresh is documentation-only) |
 | PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
 | GPU validation status | Not run; no paid allocation was started |
 | Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
 
-The no-mistakes test phase separately completed the CPU comparison and targeted
-workload-generator plus Python/Rust gateway regressions after repairing its
-runner environment. This document phase did not rerun those checks.
+The focused suite ran against the exact pushed commit in a disposable checkout
+after repairing the test runner environment. It covered comparator and replay
+artifact validation plus a real CPU fixture through both gateway HTTP paths.
+The separate deployment validation remains untested, and the test gate recorded
+that exception explicitly. This is not a clean hardware-validation pass.
 
 The benchmark rejects invalid JSON/SSE completions as successful throughput,
 observes the complete trace window including drain, preserves incomplete and
