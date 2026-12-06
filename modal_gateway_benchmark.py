@@ -70,7 +70,7 @@ image = (
           "ROUTING_BACKEND": "python", "PYTHONPATH": str(CONTAINER_PROJECT_ROOT)})
     .add_local_dir(ROOT, str(CONTAINER_PROJECT_ROOT), copy=True,
                    ignore=lambda path: _ignore_source_path(Path(path)))
-    .add_local_python_source("modal_hf_cache")
+    .add_local_python_source("modal_hf_cache", copy=True)
     .uv_pip_install("modal")
     .apt_install("curl", "build-essential")
     .run_commands(

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 def load_runner():
     modal = types.ModuleType("modal")
+    image_calls = []
 
     class Image:
         @classmethod
@@ -19,7 +20,10 @@ def load_runner():
             return cls()
 
         def __getattr__(self, name):
-            return lambda *args, **kwargs: self
+            def call(*args, **kwargs):
+                image_calls.append((name, kwargs))
+                return self
+            return call
 
     modal.Image = Image
     modal.App = lambda name: types.SimpleNamespace(
@@ -28,6 +32,7 @@ def load_runner():
     modal.Sandbox = types.SimpleNamespace(create=Mock())
     modal.Volume = types.SimpleNamespace(
         from_name=lambda *args, **kwargs: types.SimpleNamespace(commit=lambda: None))
+    modal.image_calls = image_calls
     saved = sys.modules.get("modal")
     sys.modules["modal"] = modal
     try:
@@ -59,6 +64,18 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             get_device_properties=lambda ordinal: properties[ordinal],
         )
         return types.SimpleNamespace(cuda=cuda)
+
+    def test_local_image_sources_follow_all_build_steps(self):
+        calls = runner.modal.image_calls
+        source_indices = [index for index, (name, _) in enumerate(calls)
+                          if name in {"add_local_dir", "add_local_python_source", "add_local_file"}]
+        self.assertTrue(source_indices)
+        self.assertEqual([calls[index][0] for index in source_indices],
+                         ["add_local_dir", "add_local_python_source"])
+        self.assertTrue(all(calls[index][1].get("copy") is True for index in source_indices))
+        self.assertGreater(max(index for index, (name, _) in enumerate(calls)
+                               if name in {"uv_pip_install", "apt_install", "run_commands"}),
+                           max(source_indices))
 
     def test_gpu_uuid_inventory_is_mapped_to_cuda_ordinals(self):
         inventory = (f"0, {self.uuids[1]}, Tesla T4\n"
