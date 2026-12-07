@@ -8,7 +8,7 @@
 | Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: five CPU-only runner tests, targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
 | Verified source commit | Prior verified commit `37c8adab883b953b6d3285a2c0aeab4145fa3af7`; Modal-runner changes are pending final pipeline verification. |
 | PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
-| GPU validation status | Not run; no paid allocation was started |
+| GPU validation status | A paid Sandbox setup attempt was launched, but failed before any replay arm; no inference performance was measured |
 | Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
 
 The focused suite ran against the prior exact pushed commit in a disposable
