@@ -1,5 +1,123 @@
 # Performance evidence index
 
+## Python and Rust gateway comparison implementation status - 2026-12-07
+
+| Field | Status |
+|---|---|
+| Implementation status | Comparison tooling and the one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The runner requires explicit operator approval for the exact allocation. |
+| Automated acceptance status | Benchmark/replay and CPU gateway fixture suites passed; the Modal launcher follow-up passed 22 runner tests (including real Uvicorn HTTP shutdown regression), targeted Ruff, Rust tests, formatting, and Clippy. PR checks passed at the verified source head before the operator's hardware run. |
+| Verified source commit | `d7aab74d549be431181d003b1d2e36dd2295ef9a` |
+| PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
+| GPU validation status | Operator-run comparison completed all six replay arms on two observed Tesla T4 devices; process cleanup and GPU-clear checks passed. Device identity was supplied and checked by the replay runner, not independently queried from the GPU host. |
+| Performance measurement status | Matched Python/Rust measurements are available below. Results vary by pair and do not establish a consistent winner or production performance guarantee. |
+
+The focused suite ran against the prior exact pushed commit in a disposable
+checkout after repairing the test runner environment. This follow-up adds
+CPU-only checks for Modal's pre-allocation gate, GPU UUID mapping, and exact
+serving-config rendering. The local CPU fixture exercises both gateway HTTP
+paths. This CPU acceptance alone is gateway/control-path evidence, not hardware
+validation. The later operator-run T4 comparison is recorded below.
+
+The benchmark rejects invalid JSON/SSE completions as successful throughput,
+observes the complete trace window including drain, preserves incomplete and
+client-limited evidence, and reports descriptive matched-pair deltas without a
+winner rule. The CPU fixture deliberately injects latency and a worker failure
+to verify that the report detects both. It does not measure vLLM, GPU behavior,
+capacity, or a performance winner. The operator procedure and metric definitions
+are in [the gateway comparison guide](rust-gateway-benchmarks.md).
+
+## Python and Rust gateway comparison - completed T4 run - 2026-12-07
+
+The operator completed the documented three-pair comparison on Modal. Run
+`20261207T035858Z-00aa5071`, app `ap-OqodfJpUVrY8D8HpUOjP4U`, completed all six
+900-second replay windows in the prescribed order: Python/Rust, Rust/Python,
+Python/Rust. Each replay had a 720-second offered-traffic phase and 180-second
+drain. The matched comparator exited 0 with `comparison_eligible=true` and no
+eligibility reasons. Every arm reported complete replay results; cleanup marked
+all child processes stopped and GPU processes clear. The Modal app completed
+normally.
+
+| Evidence identity | Observed value |
+|---|---|
+| Source commit | `d7aab74d549be431181d003b1d2e36dd2295ef9a` |
+| Trace SHA-256 | `2ceee0d76e49bf6db2647247d2c75eee830f64b331bf27661915c8d4fd66b34a` |
+| Trace metadata SHA-256 | `f9ccb5e37954e4ec4aaa652c4d1777263ccc46d98cfd006bada59f672c0ddc7f` |
+| Serving config SHA-256 | `d775982abc7b9443535f78ded5f1614167c0b7098228119621031da41e2b5ccd` |
+| Hardware | Two operator-identified Tesla T4s, UUIDs `GPU-c0f6552b-f308-4f97-8e64-2926d0129ad0` and `GPU-dd1028ac-8b1e-5c15-7b9c-4d0150457c38` |
+| Result artifacts | Modal Volume `inference-two-gpu-validation-evidence`, `gateway-benchmarks/20261207T035858Z-00aa5071/` (`summary-v1.json`, six JSONL/run/summary arm artifacts, and `python-vs-rust.json`) |
+
+The shipped gateway service deadlines differed: Python was configured for 180
+seconds and Rust for 120 seconds. The comparison records this difference. For
+the workload-wide `all` group, the per-pair results were:
+
+| Pair | Python success / rejected | Rust success / rejected | Completion p50 Python -> Rust | 10s goodput Python -> Rust | Median per-request output tokens/s Python -> Rust |
+|---|---:|---:|---:|---:|---:|
+| 1 | 616 / 168 | 624 / 160 | 2869.6 -> 2684.8 ms | 0.836 -> 0.853 req/s | 32.17 -> 34.41 |
+| 2 | 618 / 166 | 604 / 180 | 2797.4 -> 2925.3 ms | 0.842 -> 0.814 req/s | 32.99 -> 30.67 |
+| 3 | 622 / 162 | 625 / 159 | 2725.3 -> 2649.7 ms | 0.847 -> 0.851 req/s | 34.15 -> 34.50 |
+
+Across the three arms per implementation, successful counts were Python 1,856
+and Rust 1,853; rejections were 496 and 499. There were no recorded errors,
+invalid results, timeouts, missing requests, or client omissions in the
+workload-wide group. Pair 1 and pair 3 had lower Rust workload-wide p50
+completion latency; pair 2 had higher Rust latency. This one trace therefore
+shows mixed pair-level results, not a consistent speedup. The comparison file
+contains per-phase/model and JSON/SSE splits, percentile sample counts, and
+other measurements; consult it before drawing narrower conclusions.
+
+Configured model revisions and placement are recorded in the arm run files.
+The device UUIDs were supplied by the operator and checked by the runner
+against the configured list; they are not independent GPU-host attestation.
+These results apply to this trace, configuration, runtime, and one T4:2
+allocation only. They are not a saturation test or production guarantee.
+
+
+### Failed Modal setup attempt, 2026-12-07 UTC
+
+Source `643a4cde47c32d02835e3e5a7db5e9ca187eca99`, run
+`20261207T021315Z-69bc9350`, app `ap-rkhA2PG0nZCUHAQUNQaqx1`.
+The image and release Rust binary built, cached-model checks and two observed
+Tesla T4 identities succeeded, and the trace was generated. A container-side
+SDK Volume commit raised `AuthError` before the first replay arm. The persisted
+summary records `status=failed`, zero arms, and `cleanup.status=complete`.
+A read-only provider check confirmed the app stopped with zero tasks and no
+active containers. This provides no inference performance measurement.
+
+The summary was recovered from Volume `inference-two-gpu-validation-evidence`,
+path `gateway-benchmarks/20261207T021315Z-69bc9350/summary-v1.json`.
+Sandbox-mounted Volumes use provider background commits and a final commit at
+shutdown. The repaired launcher awaits `terminate(wait=True)` and makes no
+container-only `Volume.commit()` call on the operator host. Persistence follows
+[Modal's documented Sandbox behavior](https://modal.com/docs/guide/sandbox-files).
+The repaired runner was later exercised in the completed six-arm run below.
+
+### Incomplete comparison after Python pair 1, 2026-12-07 UTC
+
+Source `d1bac1e6322470e7427e9e31295a95178b7c11fb`, run
+`20261207T031120Z-6197a8b9`, app `ap-J0strAXIDLmOxgUU7kyB0K`.
+Placement A used two observed Tesla T4s and the seed-42 mixed 15-minute trace.
+Python pair 1 completed its full 900-second observation window: 784 requests
+were scheduled and submitted, with no client limiting or missing submissions.
+Its run metadata reports `complete=true`, `client_limited=false`.
+These are replay completeness statements, not a claim that all requests succeeded.
+The owner was then deliberately stopped with SIGTERM and exited `-15`.
+The runner incorrectly treated that signal exit as cleanup failure despite
+`gpu_processes_clear=true`, and safely stopped before any Rust arm.
+Overall status is `incomplete`, one arm complete, comparison absent. A provider
+check confirmed no active containers. No Python/Rust speed comparison is available.
+
+Evidence is retained on Volume `inference-two-gpu-validation-evidence` under
+`gateway-benchmarks/20261207T031120Z-6197a8b9/`, including `summary-v1.json`,
+`python-pair-1.jsonl`, `python-pair-1.run.json`, and `python-pair-1.summary.json`.
+The shutdown repair is reproduced with real localhost Uvicorn HTTP processes:
+a completed ASGI lifespan can be followed by re-raising the requested signal.
+Only matching, runner-requested Python-owner signal exits are accepted;
+forced stops, earlier crashes, Rust failures, and remaining GPU processes still
+stop the sequence. All 22 runner tests and targeted Ruff passed locally before
+pipeline validation. The expected Python-owner SIGTERM cleanup path was later
+verified during the six-arm run below; the Rust-owner cleanup paths also
+completed with cleared GPU processes.
+
 ## Rust HTTP gateway and streaming implementation status - 2026-12-05
 
 | Field | Status |
