@@ -4,12 +4,12 @@
 
 | Field | Status |
 |---|---|
-| Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase. The operator launched a setup attempt; no replay arms completed (see failed-run record below). |
+| Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase. The latest operator run completed Python pair 1; cleanup exit classification stopped the remaining five arms (see incomplete-run record below). |
 | Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: five CPU-only runner tests, targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
 | Verified source commit | Prior verified commit `37c8adab883b953b6d3285a2c0aeab4145fa3af7`; Modal-runner changes are pending final pipeline verification. |
 | PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
-| GPU validation status | A paid Sandbox setup attempt was launched, but failed before any replay arm; no inference performance was measured |
-| Performance measurement status | T4 performance remains unmeasured; the CPU fixture is only a gateway/control-path acceptance |
+| GPU validation status | The latest T4:2 run completed one Python replay; the Rust arms and full six-arm comparison remain unvalidated |
+| Performance measurement status | One Python T4 arm is recorded as partial evidence; a matched Python/Rust T4 comparison remains unavailable |
 
 The focused suite ran against the prior exact pushed commit in a disposable
 checkout after repairing the test runner environment. This follow-up adds
@@ -45,6 +45,31 @@ shutdown. The repaired launcher awaits `terminate(wait=True)` and makes no
 container-only `Volume.commit()` call on the operator host. Persistence follows
 [Modal's documented Sandbox behavior](https://modal.com/docs/guide/sandbox-files);
 this repair is covered by CPU boundary tests, with a full GPU rerun pending.
+
+### Incomplete comparison after Python pair 1, 2026-12-07 UTC
+
+Source `d1bac1e6322470e7427e9e31295a95178b7c11fb`, run
+`20261207T031120Z-6197a8b9`, app `ap-J0strAXIDLmOxgUU7kyB0K`.
+Placement A used two observed Tesla T4s and the seed-42 mixed 15-minute trace.
+Python pair 1 completed its full 900-second observation window: 784 requests
+were scheduled and submitted, with no client limiting or missing submissions.
+Its run metadata reports `complete=true`, `client_limited=false`.
+These are replay completeness statements, not a claim that all requests succeeded.
+The owner was then deliberately stopped with SIGTERM and exited `-15`.
+The runner incorrectly treated that signal exit as cleanup failure despite
+`gpu_processes_clear=true`, and safely stopped before any Rust arm.
+Overall status is `incomplete`, one arm complete, comparison absent. A provider
+check confirmed no active containers. No Python/Rust speed comparison is available.
+
+Evidence is retained on Volume `inference-two-gpu-validation-evidence` under
+`gateway-benchmarks/20261207T031120Z-6197a8b9/`, including `summary-v1.json`,
+`python-pair-1.jsonl`, `python-pair-1.run.json`, and `python-pair-1.summary.json`.
+The shutdown repair is reproduced with real localhost Uvicorn HTTP processes:
+a completed ASGI lifespan can be followed by re-raising the requested signal.
+Only matching, runner-requested Python-owner signal exits are accepted;
+forced stops, earlier crashes, Rust failures, and remaining GPU processes still
+stop the sequence. All 22 runner tests and targeted Ruff passed locally before
+pipeline validation; GPU verification of the repair is pending.
 
 ## Rust HTTP gateway and streaming implementation status - 2026-12-05
 

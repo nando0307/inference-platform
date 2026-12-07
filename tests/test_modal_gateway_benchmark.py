@@ -2,6 +2,11 @@ import builtins
 import importlib.util
 import json
 import os
+import signal
+import socket
+import subprocess
+import time
+from urllib.request import urlopen
 from pathlib import Path
 import tempfile
 import sys
@@ -372,6 +377,101 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                 self.assertEqual(summary["arms"][0]["cleanup"], cleanup)
                 self.assertEqual(summary["cleanup"]["status"], "arm_cleanup_failed")
                 self.assertEqual(len(summary["arms"]), 1)
+
+    def test_real_uvicorn_owner_graceful_signal_shutdown(self):
+        # A real CLI server re-raises its captured signal after its ASGI
+        # lifespan finishes. Verify actual HTTP readiness and shutdown cleanup.
+        for stop_signal in (signal.SIGTERM, signal.SIGINT):
+            with (
+                self.subTest(stop_signal=stop_signal),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                (root / "fixture.py").write_text(
+                    "from pathlib import Path\n"
+                    "async def app(scope, receive, send):\n"
+                    "    if scope['type'] == 'lifespan':\n"
+                    "        while True:\n"
+                    "            event = await receive()\n"
+                    "            if event['type'] == 'lifespan.startup':\n"
+                    "                await send({'type':'lifespan.startup.complete'})\n"
+                    "            else:\n"
+                    "                Path('shutdown-complete').write_text('done')\n"
+                    "                await send({'type':'lifespan.shutdown.complete'})\n"
+                    "                return\n"
+                    "    else:\n"
+                    "        await send({'type':'http.response.start','status':200,'headers':[]})\n"
+                    "        await send({'type':'http.response.body','body':b'ready'})\n"
+                )
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    port = sock.getsockname()[1]
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "uvicorn",
+                        "fixture:app",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--no-access-log",
+                    ],
+                    cwd=root,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                try:
+                    deadline = time.monotonic() + 10
+                    while True:
+                        try:
+                            with urlopen(
+                                f"http://127.0.0.1:{port}/health", timeout=0.2
+                            ) as response:
+                                self.assertEqual(response.read(), b"ready")
+                            break
+                        except OSError:
+                            if (
+                                process.poll() is not None
+                                or time.monotonic() >= deadline
+                            ):
+                                self.fail("Uvicorn fixture failed to become ready")
+                            time.sleep(0.01)
+                    with patch.object(
+                        runner, "_clean_gpu_processes", return_value=True
+                    ):
+                        cleanup = runner._stop_arm(
+                            {
+                                "owner": process,
+                                "public": None,
+                                "socket_dir": root / "socket",
+                            },
+                            owner_sig=stop_signal,
+                        )
+                    self.assertEqual((root / "shutdown-complete").read_text(), "done")
+                    self.assertEqual(cleanup["status"], "complete", cleanup)
+                    self.assertIn(process.returncode, (0, -stop_signal))
+                finally:
+                    if process.poll() is None:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+
+    def test_signal_exit_is_accepted_only_for_requested_owner_stop_with_clear_gpu(self):
+        stopped = {"status": "stopped", "returncode": -15, "requested_signal": 15}
+        self.assertFalse(runner._cleanup_failed(None, stopped, True))
+        self.assertTrue(runner._cleanup_failed(stopped, None, True))
+        self.assertTrue(runner._cleanup_failed(None, stopped, False))
+        for row in (
+            {"status": "already_stopped", "returncode": -15, "requested_signal": 15},
+            {"status": "stopped", "returncode": -15},
+            {"status": "stopped", "returncode": -15, "requested_signal": 2},
+            {"status": "forced", "returncode": -15, "requested_signal": 15},
+            {"status": "stopped", "returncode": 1, "requested_signal": 15},
+        ):
+            with self.subTest(row=row):
+                self.assertTrue(runner._cleanup_failed(None, row, True))
 
     def test_nonzero_rust_shutdown_is_failed_cleanup(self):
         with (

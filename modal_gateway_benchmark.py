@@ -350,8 +350,10 @@ def _stop_process(process, *, sig=signal.SIGTERM, timeout=PROCESS_STOP_TIMEOUT_S
         return {"status": "already_stopped"}
     if process.poll() is not None:
         return {"status": "already_stopped", "returncode": process.returncode}
+    signal_sent = False
     try:
         os.killpg(process.pid, sig)
+        signal_sent = True
     except ProcessLookupError:
         pass
     try:
@@ -360,7 +362,10 @@ def _stop_process(process, *, sig=signal.SIGTERM, timeout=PROCESS_STOP_TIMEOUT_S
         os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=10)
         return {"status": "forced", "returncode": process.returncode}
-    return {"status": "stopped", "returncode": process.returncode}
+    result = {"status": "stopped", "returncode": process.returncode}
+    if signal_sent:
+        result["requested_signal"] = int(sig)
+    return result
 
 
 def _clean_gpu_processes():
@@ -375,14 +380,25 @@ def _clean_gpu_processes():
 
 
 def _cleanup_failed(public, owner, gpu_processes_clear):
-    return not gpu_processes_clear or any(
-        row is not None
-        and (
-            row.get("status") in ("forced", "failed")
-            or row.get("returncode") not in (None, 0)
+    def failed(row, *, python_owner=False):
+        if row is None:
+            return False
+        if row.get("status") in ("forced", "failed"):
+            return True
+        if row.get("returncode") in (None, 0):
+            return False
+        # Uvicorn re-raises a captured signal after graceful shutdown. Only
+        # accept the signal this runner actually sent to a running Python
+        # owner; Rust errors and pre-existing owner exits remain failures.
+        expected_signal_exit = (
+            python_owner
+            and row.get("status") == "stopped"
+            and row.get("requested_signal") in (signal.SIGTERM, signal.SIGINT)
+            and row.get("returncode") == -row["requested_signal"]
         )
-        for row in (public, owner)
-    )
+        return not expected_signal_exit
+
+    return not gpu_processes_clear or failed(public) or failed(owner, python_owner=True)
 
 
 class StartupCleanupError(RuntimeError):

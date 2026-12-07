@@ -177,7 +177,11 @@ runner requires the exact phrase `RUN-T4-COMPARISON` before creating its
 GPU Sandbox, keeps evidence in the owner-only
 `inference-two-gpu-validation-evidence` Volume, and cleans up each gateway
 stack before changing implementations. It
-stops after an arm's cleanup fails. The runner records partial output if an arm
+stops after an arm's cleanup fails. Uvicorn can re-raise the signal after its
+graceful shutdown; the runner records the raw exit code and accepts a matching
+SIGTERM/SIGINT exit only for the Python owner it deliberately signaled, with
+no forced termination and no remaining GPU processes. Unexpected owner exits
+and nonzero Rust exits still fail cleanup. The runner records partial output if an arm
 or the full comparison cannot finish.
 
 Prerequisites:
