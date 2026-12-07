@@ -565,60 +565,52 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                         runner.main()
             create.assert_not_called()
 
-    def test_exact_approval_creates_one_gpu_sandbox_and_returns_status(self):
-        events = []
-        sandbox = Mock()
-        sandbox.stdout.read.side_effect = lambda: (
-            events.append("read"),
-            '{"run_id":"example","status":"completed"}',
-        )[1]
-        sandbox.wait.side_effect = lambda: events.append("wait")
-        sandbox.poll.side_effect = lambda: (events.append("poll"), 0)[1]
-        sandbox.terminate.side_effect = lambda: events.append("terminate")
-        with (
-            patch.object(
-                runner.modal.Sandbox, "create", return_value=sandbox
-            ) as create,
-            patch.object(
-                runner.result_volume,
-                "commit",
-                side_effect=lambda: events.append("commit"),
-            ) as commit,
-        ):
-            result = runner.benchmark("commit", "RUN-T4-COMPARISON")
-        self.assertEqual(result, {"run_id": "example", "status": "completed"})
-        self.assertEqual(create.call_count, 1)
-        self.assertEqual(create.call_args.args[-1], "commit")
-        self.assertEqual(create.call_args.kwargs["gpu"], "T4:2")
-        sandbox.wait.assert_called_once_with()
-        sandbox.poll.assert_called_once_with()
-        sandbox.terminate.assert_called_once_with()
-        commit.assert_called_once_with()
-        self.assertLess(events.index("wait"), events.index("commit"))
-        self.assertLess(events.index("commit"), events.index("poll"))
-        self.assertEqual(events[-1], "terminate")
+    def test_launcher_awaits_shutdown_without_container_only_volume_api(self):
+        # Modal's Sandbox filesystem contract commits mounted Volumes at
+        # shutdown. Volume.commit itself is a container-only SDK operation.
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code):
+                sandbox = Mock()
+                sandbox.stdout.read.return_value = (
+                    '{"run_id":"example","status":"completed"}'
+                )
+                sandbox.poll.return_value = exit_code
+                with (
+                    patch.object(
+                        runner.modal.Sandbox, "create", return_value=sandbox
+                    ) as create,
+                    patch.object(
+                        runner.result_volume,
+                        "commit",
+                        side_effect=RuntimeError("Volume is not mounted locally"),
+                    ) as commit,
+                ):
+                    if exit_code:
+                        with self.assertRaisesRegex(RuntimeError, "Sandbox failed"):
+                            runner.benchmark("commit", "RUN-T4-COMPARISON")
+                    else:
+                        result = runner.benchmark("commit", "RUN-T4-COMPARISON")
+                        self.assertEqual(
+                            result, {"run_id": "example", "status": "completed"}
+                        )
+                self.assertEqual(create.call_count, 1)
+                self.assertEqual(create.call_args.args[-1], "commit")
+                self.assertEqual(create.call_args.kwargs["gpu"], "T4:2")
+                sandbox.wait.assert_called_once_with()
+                sandbox.terminate.assert_called_once_with(wait=True)
+                commit.assert_not_called()
 
-    def test_failed_sandbox_commits_partial_volume_before_reporting_failure(self):
-        events = []
+    def test_stdout_failure_still_awaits_sandbox_shutdown(self):
         sandbox = Mock()
-        sandbox.stdout.read.return_value = "partial output"
-        sandbox.wait.side_effect = lambda: events.append("wait")
-        sandbox.poll.side_effect = lambda: (events.append("poll"), 1)[1]
-        sandbox.terminate.side_effect = lambda: events.append("terminate")
+        sandbox.stdout.read.side_effect = OSError("transport lost")
         with (
             patch.object(runner.modal.Sandbox, "create", return_value=sandbox),
-            patch.object(
-                runner.result_volume,
-                "commit",
-                side_effect=lambda: events.append("commit"),
-            ) as commit,
+            patch.object(runner.result_volume, "commit") as commit,
         ):
-            with self.assertRaisesRegex(RuntimeError, "Sandbox failed"):
+            with self.assertRaisesRegex(OSError, "transport lost"):
                 runner.benchmark("commit", "RUN-T4-COMPARISON")
-        commit.assert_called_once_with()
-        self.assertLess(events.index("wait"), events.index("commit"))
-        self.assertLess(events.index("commit"), events.index("poll"))
-        self.assertEqual(events[-1], "terminate")
+        sandbox.terminate.assert_called_once_with(wait=True)
+        commit.assert_not_called()
 
     def test_local_approval_passes_exact_phrase_to_admission(self):
         with (

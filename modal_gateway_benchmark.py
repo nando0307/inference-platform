@@ -841,23 +841,18 @@ def benchmark(source_commit: str, approval: str):
         },
     )
     try:
-        try:
-            output = sandbox.stdout.read()
-        finally:
-            # Volume commits require the authenticated local Modal client. The
-            # remote Sandbox has no Modal token, so commit after it exits while
-            # preserving any partial evidence on failure.
-            try:
-                sandbox.wait()
-            finally:
-                result_volume.commit()
+        output = sandbox.stdout.read()
+        sandbox.wait()
         if sandbox.poll() != 0:
             raise RuntimeError(
                 "Comparison Sandbox failed; inspect its logs and result Volume."
             )
         return json.loads(output)
     finally:
-        sandbox.terminate()
+        # Modal persists mounted Volumes in the background and at Sandbox
+        # shutdown. Await that shutdown before returning the evidence path.
+        # Volume.commit() requires a mounted container and cannot run here.
+        sandbox.terminate(wait=True)
 
 
 @app.local_entrypoint()

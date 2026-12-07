@@ -217,7 +217,11 @@ control session and Rust gateway on port 8001 and send traffic there. The Python
 owner is shut down after every arm so worker processes are stopped before the
 next arm starts.
 
-The Sandbox returns a run ID and result Volume path. It writes
+The launcher waits for Sandbox shutdown before returning a run ID and result
+Volume path. Modal automatically commits mounted Volumes in the background and
+at shutdown; neither the uncredentialed Sandbox process nor the local launcher
+calls the container-only `Volume.commit()` API. This also preserves partial
+evidence from failed runs. It writes
 `mixed-15min-seed42.jsonl` and its `.meta.json` trace metadata,
 `python-pair-{1,2,3}.jsonl` and `rust-pair-{1,2,3}.jsonl` with each run's
 `.summary.json` and `.run.json` sidecars, `summary-v1.json`, and

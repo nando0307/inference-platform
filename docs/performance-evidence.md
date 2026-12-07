@@ -4,7 +4,7 @@
 
 | Field | Status |
 |---|---|
-| Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase and has not been launched. |
+| Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase. The operator launched a setup attempt; no replay arms completed (see failed-run record below). |
 | Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: five CPU-only runner tests, targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
 | Verified source commit | Prior verified commit `37c8adab883b953b6d3285a2c0aeab4145fa3af7`; Modal-runner changes are pending final pipeline verification. |
 | PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
@@ -25,6 +25,26 @@ winner rule. The CPU fixture deliberately injects latency and a worker failure
 to verify that the report detects both. It does not measure vLLM, GPU behavior,
 capacity, or a performance winner. The operator procedure and metric definitions
 are in [the gateway comparison guide](rust-gateway-benchmarks.md).
+
+
+### Failed Modal setup attempt, 2026-12-07 UTC
+
+Source `643a4cde47c32d02835e3e5a7db5e9ca187eca99`, run
+`20261207T021315Z-69bc9350`, app `ap-rkhA2PG0nZCUHAQUNQaqx1`.
+The image and release Rust binary built, cached-model checks and two observed
+Tesla T4 identities succeeded, and the trace was generated. A container-side
+SDK Volume commit raised `AuthError` before the first replay arm. The persisted
+summary records `status=failed`, zero arms, and `cleanup.status=complete`.
+A read-only provider check confirmed the app stopped with zero tasks and no
+active containers. This provides no inference performance measurement.
+
+The summary was recovered from Volume `inference-two-gpu-validation-evidence`,
+path `gateway-benchmarks/20261207T021315Z-69bc9350/summary-v1.json`.
+Sandbox-mounted Volumes use provider background commits and a final commit at
+shutdown. The repaired launcher awaits `terminate(wait=True)` and makes no
+container-only `Volume.commit()` call on the operator host. Persistence follows
+[Modal's documented Sandbox behavior](https://modal.com/docs/guide/sandbox-files);
+this repair is covered by CPU boundary tests, with a full GPU rerun pending.
 
 ## Rust HTTP gateway and streaming implementation status - 2026-12-05
 
