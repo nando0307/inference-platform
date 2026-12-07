@@ -402,7 +402,6 @@ def _run_comparison(source_commit):
         trace_path.with_suffix(".meta.json").chmod(0o600)
         summary["trace"] = {"path": trace_path.name, "sha256": _sha256_file(trace_path),
                             "metadata_sha256": _sha256_file(trace_path.with_suffix(".meta.json"))}
-        result_volume.commit()
         api_token = secrets.token_urlsafe(32)
         deadline = time.monotonic() + APP_TIMEOUT_SECONDS - 120
         for implementation, pair in ARM_ORDER:
@@ -453,7 +452,6 @@ def _run_comparison(source_commit):
                 arm["finished_at"] = datetime.now(timezone.utc).isoformat()
                 summary["arms"].append(arm)
                 _write_json(run_dir / "summary-v1.json", summary)
-                result_volume.commit()
             if arm["status"] == "failed" or arm.get("cleanup", {}).get("status") == "failed":
                 break
         result_files = [run_dir / f"{side}-pair-{pair}.jsonl" for side, pair in
@@ -496,7 +494,6 @@ def _run_comparison(source_commit):
             summary["status"] = "incomplete"
             summary["incomplete_reason"] = "gpu_processes_remain_after_cleanup"
         _write_json(run_dir / "summary-v1.json", summary)
-        result_volume.commit()
     return {"run_id": run_id, "status": summary["status"],
             "result_volume": RESULT_VOLUME_NAME,
             "volume_path": f"gateway-benchmarks/{run_id}",
@@ -516,8 +513,16 @@ def benchmark(source_commit: str, approval: str):
         volumes={"/opt/huggingface": cache_volume, "/opt/validation-runs": result_volume},
     )
     try:
-        output = sandbox.stdout.read()
-        sandbox.wait()
+        try:
+            output = sandbox.stdout.read()
+        finally:
+            # Volume commits require the authenticated local Modal client. The
+            # remote Sandbox has no Modal token, so commit after it exits while
+            # preserving any partial evidence on failure.
+            try:
+                sandbox.wait()
+            finally:
+                result_volume.commit()
         if sandbox.poll() != 0:
             raise RuntimeError("Comparison Sandbox failed; inspect its logs and result Volume.")
         return json.loads(output)

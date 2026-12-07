@@ -313,8 +313,10 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                     patch.object(runner, "_stop_process", side_effect=stop_process), \
                     patch.object(runner, "_runtime_manifest", return_value={}), \
                     patch.object(runner, "_clean_gpu_processes", return_value=True), \
-                    patch.object(runner.subprocess, "run", side_effect=run):
+                    patch.object(runner.subprocess, "run", side_effect=run), \
+                    patch.object(runner.result_volume, "commit") as volume_commit:
                 result = runner._run_comparison("commit")
+                volume_commit.assert_not_called()
             self.assertEqual(result["status"], "incomplete")
             summary = json.loads((root / result["run_id"] / "summary-v1.json").read_text())
             self.assertEqual(len(summary["arms"]), 6)
@@ -339,10 +341,15 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
             create.assert_not_called()
 
     def test_exact_approval_creates_one_gpu_sandbox_and_returns_status(self):
+        events = []
         sandbox = Mock()
-        sandbox.stdout.read.return_value = '{"run_id":"example","status":"completed"}'
-        sandbox.poll.return_value = 0
-        with patch.object(runner.modal.Sandbox, "create", return_value=sandbox) as create:
+        sandbox.stdout.read.side_effect = lambda: (events.append("read"),
+                                                    '{"run_id":"example","status":"completed"}')[1]
+        sandbox.wait.side_effect = lambda: events.append("wait")
+        sandbox.poll.side_effect = lambda: (events.append("poll"), 0)[1]
+        sandbox.terminate.side_effect = lambda: events.append("terminate")
+        with patch.object(runner.modal.Sandbox, "create", return_value=sandbox) as create, \
+                patch.object(runner.result_volume, "commit", side_effect=lambda: events.append("commit")) as commit:
             result = runner.benchmark("commit", "RUN-T4-COMPARISON")
         self.assertEqual(result, {"run_id": "example", "status": "completed"})
         self.assertEqual(create.call_count, 1)
@@ -351,6 +358,26 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
         sandbox.wait.assert_called_once_with()
         sandbox.poll.assert_called_once_with()
         sandbox.terminate.assert_called_once_with()
+        commit.assert_called_once_with()
+        self.assertLess(events.index("wait"), events.index("commit"))
+        self.assertLess(events.index("commit"), events.index("poll"))
+        self.assertEqual(events[-1], "terminate")
+
+    def test_failed_sandbox_commits_partial_volume_before_reporting_failure(self):
+        events = []
+        sandbox = Mock()
+        sandbox.stdout.read.return_value = "partial output"
+        sandbox.wait.side_effect = lambda: events.append("wait")
+        sandbox.poll.side_effect = lambda: (events.append("poll"), 1)[1]
+        sandbox.terminate.side_effect = lambda: events.append("terminate")
+        with patch.object(runner.modal.Sandbox, "create", return_value=sandbox), \
+                patch.object(runner.result_volume, "commit", side_effect=lambda: events.append("commit")) as commit:
+            with self.assertRaisesRegex(RuntimeError, "Sandbox failed"):
+                runner.benchmark("commit", "RUN-T4-COMPARISON")
+        commit.assert_called_once_with()
+        self.assertLess(events.index("wait"), events.index("commit"))
+        self.assertLess(events.index("commit"), events.index("poll"))
+        self.assertEqual(events[-1], "terminate")
 
     def test_local_approval_passes_exact_phrase_to_admission(self):
         with patch.object(builtins, "input", return_value="RUN-T4-COMPARISON"), \
