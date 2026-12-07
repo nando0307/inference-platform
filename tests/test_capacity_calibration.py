@@ -4,15 +4,39 @@ import json
 import math
 import stat
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
 
 from benchmarks.capacity_calibration import (
-    _response_summary, _step, main, run_calibration, validate_rates, validate_request_budget,
+    _response_summary, _step, _validated_completion, main, run_calibration,
+    validate_rates, validate_request_budget,
 )
+from benchmarks.workload_generator.executor import _strict_json
+
+
+SMALL_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+def completion_body(model=SMALL_MODEL, *, request_id="request-1", prompt=1, output=1,
+                    finish="stop", content="ready"):
+    return {
+        "id": f"chatcmpl-{request_id}", "object": "chat.completion", "model": model,
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                     "finish_reason": finish}],
+        "usage": {"prompt_tokens": prompt, "completion_tokens": output,
+                  "total_tokens": prompt + output},
+    }
+
+
+def completion_response(model=SMALL_MODEL, **kwargs):
+    request_id = kwargs.pop("request_id", "request-1")
+    return httpx.Response(200, json=completion_body(model, request_id=request_id, **kwargs),
+                          headers={"x-request-id": request_id})
 
 
 def placement_metrics(worker_ids=("small-0", "large-0")):
@@ -48,6 +72,60 @@ class CapacityCalibrationTests(unittest.TestCase):
                                        "--output", str(output)]), 0)
             self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
             self.assertEqual(json.loads(output.read_text(encoding="utf-8")), evidence)
+            self.assertFalse(Path(str(output) + ".partial.json").exists())
+
+    def test_incomplete_collection_is_saved_as_partial_and_returns_failure(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            output = Path(directory) / "evidence.json"
+            evidence = {"complete": False, "incomplete_reason": "interrupted", "steps": []}
+            with patch("benchmarks.capacity_calibration.run_calibration", new_callable=AsyncMock,
+                       return_value=evidence):
+                self.assertEqual(main(["--url", "http://localhost", "--config", "configs/serving-d.json",
+                                       "--model", SMALL_MODEL, "--rate", "1", "--output", str(output)]), 1)
+            self.assertFalse(output.exists())
+            partial = Path(str(output) + ".partial.json")
+            self.assertEqual(json.loads(partial.read_text()), evidence)
+            self.assertEqual(stat.S_IMODE(partial.stat().st_mode), 0o600)
+
+    def test_existing_destination_is_never_removed_or_replaced(self):
+        with tempfile.TemporaryDirectory(dir=".") as directory:
+            output = Path(directory) / "evidence.json"
+            output.write_text("keep me", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                main(["--url", "http://localhost", "--config", "configs/serving-d.json",
+                      "--model", SMALL_MODEL, "--rate", "1", "--output", str(output)])
+            self.assertEqual(output.read_text(encoding="utf-8"), "keep me")
+
+    def test_strict_completion_json_rejects_duplicate_keys_and_overflow(self):
+        for raw in (b'{"model":"a","model":"b"}', b'{"usage":{"prompt_tokens":1e400}}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                _strict_json(raw)
+
+    def test_response_body_limit_accepts_exact_bound_and_rejects_one_byte_over(self):
+        async def check(size):
+            payload = completion_body()
+            payload["padding"] = ""
+            encoded = json.dumps(payload, separators=(",", ":")).encode()
+            payload["padding"] = "x" * (size - len(encoded))
+            body = json.dumps(payload, separators=(",", ":")).encode()
+            self.assertEqual(len(body), size)
+
+            async def handler(_request):
+                return httpx.Response(200, content=body, headers={
+                    "content-type": "application/json", "x-request-id": "request-1",
+                })
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                         timeout=None, trust_env=False) as client:
+                return await _validated_completion(
+                    client, "https://fixture.invalid/v1/chat/completions",
+                    {"model": SMALL_MODEL}, model=SMALL_MODEL, max_tokens=2, timeout_s=1)
+
+        status, usage, http_status, *_ = asyncio.run(check(1_048_576))
+        self.assertEqual((status, http_status), ("success", 200))
+        self.assertEqual(usage["completion_tokens"], 1)
+        with self.assertRaisesRegex(ValueError, "oversized_response"):
+            asyncio.run(check(1_048_577))
 
     def test_rate_validation_is_finite_bounded_and_requires_unique_rates(self):
         self.assertEqual(validate_rates([0.5, 1.0], 10), 15)
@@ -117,8 +195,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             if request.url.path == "/metrics":
                 return httpx.Response(200, json=placement_metrics())
             if request.method == "POST":
-                return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
-                                                 "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+                return completion_response()
             return httpx.Response(200, json={"status": "ready"})
 
         async def run(url):
@@ -134,6 +211,54 @@ class CapacityCalibrationTests(unittest.TestCase):
         for url in ("http://localhost", "http://127.0.0.1", "http://[::1]"):
             with self.subTest(url=url):
                 self.assertTrue(asyncio.run(run(url))["complete"])
+
+    def test_completed_collection_with_one_rejection_fails_calibration_acceptance(self):
+        posts = 0
+
+        async def handler(request):
+            nonlocal posts
+            if request.url.path == "/metrics":
+                return httpx.Response(200, json=placement_metrics())
+            if request.method == "GET":
+                return httpx.Response(200, json={"status": "ready"})
+            posts += 1
+            if posts == 2:
+                return httpx.Response(429, json={"error": {"code": "server_busy"}})
+            return completion_response()
+
+        async def run():
+            client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            with patch("benchmarks.capacity_calibration.httpx.AsyncClient", return_value=client):
+                return await run_calibration(
+                    url="https://calibration.invalid", config_path="configs/serving-d.json",
+                    model=SMALL_MODEL, rates=[1], duration_s=0.01,
+                    max_tokens=2, max_inflight=1, max_pending=1, timeout_s=1,
+                    slo_ms=1000, messages=[{"role": "user", "content": "test"}], warmups=1,
+                )
+
+        result = asyncio.run(run())
+        self.assertTrue(result["complete"])
+        self.assertFalse(result["calibration_passed"])
+        self.assertEqual(result["steps"][0]["summary"]["rejected"], 1)
+
+    def test_non_429_http_responses_are_counted_as_failures(self):
+        statuses = iter((429, 503))
+
+        async def handler(_request):
+            return httpx.Response(next(statuses), json={"error": {"code": "unavailable"}})
+
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await _step(
+                    client, "http://calibration.invalid", SMALL_MODEL,
+                    [{"role": "user", "content": "test"}], 2, 100, 0.02,
+                    max_inflight=1, max_pending=2, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+
+        summary = asyncio.run(run())["summary"]
+        self.assertEqual(summary["rejected"], 1)
+        self.assertEqual(summary["failed"], 1)
 
     def test_rejects_url_credentials_before_sending_requests(self):
         async def run():
@@ -189,8 +314,7 @@ class CapacityCalibrationTests(unittest.TestCase):
                     return httpx.Response(200, json=placement_metrics())
                 if request.method == "POST":
                     posts += 1
-                    return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
-                                                     "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+                    return completion_response()
                 return httpx.Response(200, json={"status": "ready"})
 
             client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -233,7 +357,7 @@ class CapacityCalibrationTests(unittest.TestCase):
                     slo_ms=1000, messages=[{"role": "user", "content": "test"}],
                 )
 
-        with self.assertRaisesRegex(ValueError, "Warmup request 1 failed: ReadTimeout"):
+        with self.assertRaisesRegex(ValueError, "Warmup request 1 failed validation or transport"):
             asyncio.run(run())
         self.assertEqual(len(posts), 1)
 
@@ -249,8 +373,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             posts += 1
             if posts == 4:
                 await asyncio.Event().wait()
-            return httpx.Response(200, json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
-                                             "usage": {"prompt_tokens": 2, "completion_tokens": 1}})
+            return completion_response(prompt=1, output=1)
 
         async def run():
             client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -270,7 +393,7 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertFalse(result["steps"][1]["complete"])
         self.assertEqual(len(result["warmups"]), 1)
         self.assertEqual(result["steps"][1]["summary"]["completed"], 1)
-        self.assertEqual(result["steps"][1]["rows"][0]["prompt_tokens"], 2)
+        self.assertEqual(result["steps"][1]["rows"][0]["prompt_tokens"], 1)
 
     def test_step_rejects_overflow_before_scheduling(self):
         async def run():
@@ -328,39 +451,69 @@ class CapacityCalibrationTests(unittest.TestCase):
     def test_summary_separates_slo_goodput_and_generator_drops(self):
         rows = [
             {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 80,
+             "scheduled_to_completion_ms": 80,
+             "scheduled_offset_s": 0, "offered": True, "scheduling_delay_ms": 1,
              "completion_offset_s": 0.08, "submitted": True,
              "queue_wait_ms": 1, "prompt_tokens": 12, "completion_tokens": 5},
             {"status": "success", "e2e_ms": 120, "offered_to_completion_ms": 120,
+             "scheduled_to_completion_ms": 120,
+             "scheduled_offset_s": 0, "offered": True, "scheduling_delay_ms": 2,
              "completion_offset_s": 0.12, "submitted": True,
              "queue_wait_ms": 2, "prompt_tokens": 12, "completion_tokens": 5},
             {"status": "rejected", "e2e_ms": 3, "submitted": True,
+             "offered": True, "scheduling_delay_ms": 3, "scheduled_offset_s": 0,
              "queue_wait_ms": 0, "prompt_tokens": None, "completion_tokens": None},
             {"status": "generator_dropped", "e2e_ms": None, "submitted": False,
-             "queue_wait_ms": None, "prompt_tokens": None, "completion_tokens": None},
+             "offered": False, "scheduling_delay_ms": None, "scheduled_offset_s": 0,
+             "completion_offset_s": None, "queue_wait_ms": None,
+             "prompt_tokens": None, "completion_tokens": None},
         ]
         summary = _response_summary(rows, 1, 100)
-        self.assertEqual((summary["offered"], summary["completed"], summary["rejected"],
-                          summary["generator_dropped"]), (4, 2, 1, 1))
+        self.assertEqual((summary["scheduled"], summary["offered"], summary["completed"], summary["rejected"],
+                          summary["generator_dropped"]), (4, 3, 2, 1, 1))
         self.assertEqual(summary["slo_goodput_rps"], 1)
         self.assertEqual(summary["prompt_tokens"], 24)
+        self.assertEqual(summary["successful_output_tokens_per_second"], 10)
+        self.assertEqual(summary["latency_ms"]["n"], 2)
+        self.assertIn("p99", summary["latency_ms"])
 
     def test_slo_goodput_excludes_queue_wait_and_post_window_completions(self):
         rows = [
             {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 580,
-             "completion_offset_s": 0.8, "submitted": True, "queue_wait_ms": 500,
+             "scheduled_to_completion_ms": 800,
+             "scheduled_offset_s": 0, "completion_offset_s": 0.8, "offered": True,
+             "scheduling_delay_ms": 0, "submitted": True, "queue_wait_ms": 500,
              "prompt_tokens": 2, "completion_tokens": 2},
             {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 80,
-             "completion_offset_s": 1.1, "submitted": True, "queue_wait_ms": 0,
+             "scheduled_to_completion_ms": 600,
+             "scheduled_offset_s": 0.5, "completion_offset_s": 1.1, "offered": True,
+             "scheduling_delay_ms": 0, "submitted": True, "queue_wait_ms": 0,
              "prompt_tokens": 2, "completion_tokens": 2},
         ]
         summary = _response_summary(rows, 1, 100)
         self.assertEqual(summary["completed"], 2)
+        self.assertEqual(summary["completed_during_window"], 1)
+        self.assertEqual(summary["completed_during_drain"], 1)
+        self.assertEqual(summary["completion_tokens_during_window"], 2)
+        self.assertEqual(summary["completion_tokens_during_drain"], 2)
+        self.assertEqual(summary["successful_output_tokens_per_second"], 2)
         self.assertEqual(summary["slo_goodput_rps"], 0)
         self.assertEqual(summary["goodput_fraction"], 0)
 
+    def test_slo_includes_completion_exactly_at_the_configured_boundary(self):
+        row = {"status": "success", "e2e_ms": 50, "offered_to_completion_ms": 90,
+               "scheduled_to_completion_ms": 100, "scheduled_offset_s": 0,
+               "offered": True, "scheduling_delay_ms": 10,
+               "completion_offset_s": 0.1, "submitted": True, "queue_wait_ms": 5,
+               "prompt_tokens": 2, "completion_tokens": 2}
+        summary = _response_summary([row], 1, 100)
+        self.assertEqual(summary["slo_goodput_rps"], 1)
+        self.assertEqual(summary["latency_ms"]["n"], 1)
+
     def test_malformed_usage_is_recorded_without_stalling_queue(self):
         async def handler(request):
-            return httpx.Response(200, json={"model": "test-model", "usage": None})
+            return httpx.Response(200, json={"model": "test-model", "usage": None},
+                                  headers={"x-request-id": "bad"})
 
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -373,7 +526,49 @@ class CapacityCalibrationTests(unittest.TestCase):
 
         rows = asyncio.run(asyncio.wait_for(run(), 1))["rows"]
         self.assertEqual(len(rows), 2)
-        self.assertTrue(all(row["error_code"] == "invalid_response_identity_or_usage" for row in rows))
+        self.assertTrue(all(row["status"] == "error" for row in rows))
+
+    def test_real_http_200_error_object_and_wrong_model_never_count_as_success(self):
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length", "0")))
+                body = json.dumps({
+                    "id": "chatcmpl-forged", "object": "chat.completion", "model": "other-model",
+                    "error": {"message": "worker failed"},
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 999, "total_tokens": 1},
+                }).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(body)))
+                self.send_header("x-request-id", "server-generated")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        async def run():
+            async with httpx.AsyncClient(timeout=None, trust_env=False) as client:
+                return await _step(
+                    client, f"http://127.0.0.1:{server.server_port}", "test-model",
+                    [{"role": "user", "content": "test"}], 2, 1, 0.01,
+                    max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+
+        try:
+            result = asyncio.run(run())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(result["summary"]["completed"], 0)
+        self.assertEqual(result["summary"]["failed"], 1)
+        self.assertEqual(result["rows"][0]["status"], "error")
 
     def test_non_object_response_is_recorded_without_stalling_queue(self):
         async def run(payload):
@@ -393,8 +588,7 @@ class CapacityCalibrationTests(unittest.TestCase):
                 result = asyncio.run(asyncio.wait_for(run(payload), 1))
                 self.assertEqual(result["summary"]["offered"], 2)
                 self.assertEqual(result["summary"]["failed"], 2)
-                self.assertTrue(all(row["error_code"] == "invalid_response_identity_or_usage"
-                                    for row in result["rows"]))
+                self.assertTrue(all(row["status"] == "error" for row in result["rows"]))
 
     def test_inflight_is_bounded_before_worker_creation(self):
         async def run():
@@ -411,10 +605,7 @@ class CapacityCalibrationTests(unittest.TestCase):
     def test_open_loop_step_bounds_pending_queue_and_records_drops(self):
         async def handler(request):
             await asyncio.sleep(0.03)
-            return httpx.Response(200, json={
-                "model": "test-model",
-                "usage": {"prompt_tokens": 4, "completion_tokens": 2},
-            })
+            return completion_response("test-model", prompt=1, output=2)
 
         async def run():
             transport = httpx.MockTransport(handler)
@@ -441,8 +632,7 @@ class CapacityCalibrationTests(unittest.TestCase):
 
     def test_overdue_offers_yield_to_workers(self):
         async def handler(request):
-            return httpx.Response(200, json={"model": "test-model",
-                                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+            return completion_response("test-model")
 
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -463,8 +653,7 @@ class CapacityCalibrationTests(unittest.TestCase):
 
         async def handler(request):
             posts.append(request)
-            return httpx.Response(200, json={"model": "test-model",
-                                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
+            return completion_response("test-model")
 
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -477,16 +666,15 @@ class CapacityCalibrationTests(unittest.TestCase):
                     )
 
         result = asyncio.run(run())
-        self.assertEqual(result["summary"]["offered"], 4)
+        self.assertEqual(result["summary"]["scheduled"], 4)
+        self.assertEqual(result["summary"]["offered"], 1)
         self.assertEqual(result["summary"]["generator_dropped"], 3)
         self.assertEqual(result["summary"]["submitted"], 1)
         self.assertEqual(len(posts), 1)
 
     def test_step_observes_full_window_after_last_offer(self):
         async def handler(request):
-            return httpx.Response(200, json={
-                "model": "test-model", "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-            })
+            return completion_response("test-model")
 
         async def run():
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:

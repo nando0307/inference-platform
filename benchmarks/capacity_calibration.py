@@ -9,19 +9,25 @@ import asyncio
 from datetime import datetime, timezone
 import hashlib
 import ipaddress
+import json
 import math
 import os
 import platform
+import signal
 import subprocess
+import tempfile
 from time import perf_counter
 from pathlib import Path
 
 import httpx
 
-from benchmarks.common import distribution, write_json
-from src.serving_config import load_config
+from benchmarks.common import distribution
+from benchmarks.workload_generator.executor import (
+    _strict_json, _validate_json_completion,
+)
+from src.serving_config import validate_config
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MAX_REQUESTS_PER_STEP = 100_000
 MAX_STEP_SECONDS = 600
 MAX_REQUEST_TIMEOUT_SECONDS = 120
@@ -77,29 +83,80 @@ def validate_request_budget(rates, duration_s, warmups):
     return total
 
 
+def _calibration_distribution(values):
+    values = sorted(value for value in values if value is not None)
+    summary = distribution(values)
+    if not values:
+        summary["p99"] = None
+        return summary
+    position = (len(values) - 1) * 0.99
+    lower, upper = math.floor(position), math.ceil(position)
+    summary["p99"] = values[lower] + (values[upper] - values[lower]) * (position - lower)
+    return summary
+
+
 def _response_summary(rows, elapsed_s, slo_ms):
     successes = [r for r in rows if r["status"] == "success"]
     latencies = [r["e2e_ms"] for r in successes]
-    good = [r for r in successes if r["offered_to_completion_ms"] <= slo_ms
-            and r["completion_offset_s"] <= elapsed_s]
-    offered = len(rows)
+    good = [r for r in successes
+            if r["completion_offset_s"] < elapsed_s
+            and r["scheduled_to_completion_ms"] <= slo_ms]
+    count = len(rows)
+    completed_in_window = [r for r in successes if r["completion_offset_s"] < elapsed_s]
+    drained = [r for r in successes if r["completion_offset_s"] >= elapsed_s]
+    output_tokens_in_window = sum(r["completion_tokens"] for r in completed_in_window)
+    output_tokens_in_drain = sum(r["completion_tokens"] for r in drained)
     return {
-        "offered": offered,
+        "scheduled": count,
+        "offered": sum(r["offered"] for r in rows),
         "submitted": sum(r["submitted"] for r in rows),
         "generator_dropped": sum(r["status"] == "generator_dropped" for r in rows),
+        "incomplete": sum(r["status"] == "incomplete" for r in rows),
         "completed": len(successes),
+        "completed_during_window": len(completed_in_window),
+        "completed_during_drain": len(drained),
+        "completion_tokens_during_window": output_tokens_in_window,
+        "completion_tokens_during_drain": output_tokens_in_drain,
         "slo_goodput_rps": len(good) / elapsed_s if elapsed_s else 0.0,
-        "goodput_fraction": len(good) / offered if offered else 0.0,
+        "goodput_fraction": len(good) / count if count else 0.0,
         "rejected": sum(r["status"] == "rejected" for r in rows),
         "failed": sum(r["status"] == "error" for r in rows),
         "timed_out": sum(r.get("error_code") == "timeout" for r in rows),
-        "prompt_tokens": sum(r["prompt_tokens"] or 0 for r in successes),
-        "completion_tokens": sum(r["completion_tokens"] or 0 for r in successes),
-        "latency_ms": distribution(latencies),
-        "queue_wait_ms": distribution([r["queue_wait_ms"] for r in rows if r["submitted"]]),
+        "prompt_tokens": sum(r["prompt_tokens"] for r in successes),
+        "completion_tokens": sum(r["completion_tokens"] for r in successes),
+        "successful_output_tokens_per_second": (
+            output_tokens_in_window / elapsed_s if completed_in_window and elapsed_s else None),
+        "latency_ms": _calibration_distribution(latencies),
+        "queue_wait_ms": _calibration_distribution([r["queue_wait_ms"] for r in rows if r["submitted"]]),
+        "scheduling_delay_ms": _calibration_distribution([r["scheduling_delay_ms"] for r in rows if r["offered"]]),
+        "offered_to_completion_ms": _calibration_distribution([
+            r["offered_to_completion_ms"] for r in successes]),
+        "scheduled_to_completion_ms": _calibration_distribution([
+            r["scheduled_to_completion_ms"] for r in successes]),
         "slo_ms": slo_ms,
         "measurement_seconds": elapsed_s,
     }
+
+
+async def _validated_completion(client, url, payload, *, model, max_tokens, timeout_s):
+    record = {"model": model, "max_tokens": max_tokens}
+    async with asyncio.timeout(timeout_s):
+        async with client.stream("POST", url, json=payload) as response:
+            if response.status_code != 200:
+                return ("rejected" if response.status_code == 429 else "http_error",
+                        None, response.status_code, None, None)
+            if response.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise ValueError("invalid_json_content_type")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > 1_048_576:
+                    raise ValueError("oversized_response")
+                body.extend(chunk)
+            # Leaving the stream context after iterator EOF confirms complete HTTP framing.
+            completion = _strict_json(bytes(body))
+            usage = _validate_json_completion(completion, record, response)
+            finish = completion["choices"][0]["finish_reason"]
+            return "success", usage, response.status_code, completion["id"], finish
 
 
 async def _snapshot(client, base_url):
@@ -150,28 +207,33 @@ def _check_placement(snapshot, config):
 
 
 async def _warmup(client, base_url, model, messages, max_tokens, count, timeout_s, temperature, top_p,
-                 samples):
+                  samples, checkpoint=None):
     for iteration in range(1, count + 1):
         started = perf_counter()
         try:
-            response = await client.post(base_url.rstrip("/") + "/v1/chat/completions", json={
-                "model": model, "messages": messages, "max_tokens": max_tokens,
-                "temperature": temperature, "top_p": top_p, "stream": False,
-            }, timeout=timeout_s)
-        except httpx.HTTPError as error:
-            raise ValueError(f"Warmup request {iteration} failed: {type(error).__name__}") from error
-        elapsed_ms = (perf_counter() - started) * 1000
-        if response.status_code != 200:
-            raise ValueError(f"Warmup request {iteration} failed with HTTP {response.status_code}")
-        body = response.json()
-        if not isinstance(body, dict) or body.get("model") != model:
-            raise ValueError(f"Warmup request {iteration} returned the wrong model")
-        samples.append({"iteration": iteration, "e2e_ms": elapsed_ms})
+            status, usage, http_status, request_id, finish = await _validated_completion(
+                client, base_url.rstrip("/") + "/v1/chat/completions", {
+                    "model": model, "messages": messages, "max_tokens": max_tokens,
+                    "temperature": temperature, "top_p": top_p, "stream": False,
+                }, model=model, max_tokens=max_tokens, timeout_s=timeout_s)
+            if status != "success":
+                raise ValueError(f"http_{http_status}")
+        except (httpx.HTTPError, ValueError, TimeoutError) as error:
+            raise ValueError(f"Warmup request {iteration} failed validation or transport") from error
+        sample = {"iteration": iteration, "e2e_ms": (perf_counter() - started) * 1000,
+                  "status": "success", "http_status": http_status,
+                  "prompt_tokens": usage["prompt_tokens"],
+                  "completion_tokens": usage["completion_tokens"], "response_id": request_id,
+                  "finish_reason": finish}
+        samples.append(sample)
+        if checkpoint is not None:
+            checkpoint()
     return samples
 
 
 async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
-                *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p, step=None):
+                *, max_inflight, max_pending, timeout_s, slo_ms, temperature, top_p, step=None,
+                checkpoint=None):
     _bounded_inflight(max_inflight)
     _positive_integer(max_tokens, "max_tokens")
     capacity = _positive_integer(max_pending, "max_pending")
@@ -195,41 +257,37 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             payload = {"model": model, "messages": messages, "max_tokens": max_tokens,
                        "temperature": temperature, "top_p": top_p, "stream": False}
             try:
-                response = await client.post(base_url.rstrip("/") + "/v1/chat/completions",
-                                             json=payload, timeout=timeout_s)
-                row["http_status"] = response.status_code
-                if response.status_code == 429:
-                    row["status"] = "rejected"
-                    row["error_code"] = "http_429"
-                elif response.status_code != 200:
-                    row["status"] = "error"
-                    row["error_code"] = f"http_{response.status_code}"
+                status, usage, http_status, request_id, finish = await _validated_completion(
+                    client, base_url.rstrip("/") + "/v1/chat/completions", payload,
+                    model=model, max_tokens=max_tokens, timeout_s=timeout_s)
+                row["http_status"] = http_status
+                if status == "success":
+                    row.update(status="success", prompt_tokens=usage["prompt_tokens"],
+                               completion_tokens=usage["completion_tokens"], response_id=request_id,
+                               total_tokens=usage["total_tokens"], finish_reason=finish)
                 else:
-                    try:
-                        body = response.json()
-                    except ValueError:
-                        body = None
-                    usage = body.get("usage") if isinstance(body, dict) else None
-                    usage = usage if isinstance(usage, dict) else {}
-                    prompt = usage.get("prompt_tokens")
-                    completion = usage.get("completion_tokens")
-                    if (type(prompt) is not int or prompt < 0 or type(completion) is not int or completion < 0
-                            or not isinstance(body, dict) or body.get("model") != model):
-                        row["status"] = "error"
-                        row["error_code"] = "invalid_response_identity_or_usage"
-                    else:
-                        row.update(status="success", prompt_tokens=prompt, completion_tokens=completion)
+                    row.update(status="rejected" if status == "rejected" else "error",
+                               error_code=f"http_{http_status}")
             except httpx.TimeoutException:
+                row.update(status="error", error_code="timeout")
+            except TimeoutError:
                 row.update(status="error", error_code="timeout")
             except asyncio.CancelledError:
                 row.update(status="incomplete", error_code="cancelled")
                 raise
-            except (httpx.HTTPError, ValueError):
-                row.update(status="error", error_code="transport_or_json_error")
+            except httpx.HTTPError:
+                row.update(status="error", error_code="transport_error")
+            except ValueError as error:
+                row.update(status="error", error_code=str(error)[:80] or "invalid_response")
             finally:
                 row["completion_offset_s"] = perf_counter() - epoch
                 row["e2e_ms"] = (row["completion_offset_s"] - row["submit_offset_s"]) * 1000
-                row["offered_to_completion_ms"] = (row["completion_offset_s"] - row["offered_at"]) * 1000
+                row["offered_to_completion_ms"] = (
+                    (row["completion_offset_s"] - row["offered_at"]) * 1000
+                    if row["status"] == "success" else None)
+                row["scheduled_to_completion_ms"] = (
+                    (row["completion_offset_s"] - row["scheduled_offset_s"]) * 1000
+                    if row["status"] == "success" else None)
                 queue.task_done()
 
     workers = [asyncio.create_task(worker()) for _ in range(min(max_inflight, count))]
@@ -242,10 +300,15 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
             row = {"iteration": index + 1, "scheduled_offset_s": due,
                    "offered_at": perf_counter() - epoch, "submit_offset_s": None,
                    "completion_offset_s": None, "offered_to_completion_ms": None,
+                   "scheduled_to_completion_ms": None,
                    "queue_wait_ms": None, "e2e_ms": None,
                    "http_status": None, "status": "generator_dropped", "error_code": None,
-                   "submitted": False, "prompt_tokens": None, "completion_tokens": None}
+                   "submitted": False, "offered": False,
+                   "scheduling_delay_ms": None, "prompt_tokens": None, "completion_tokens": None}
+            row["model"] = model
             if row["offered_at"] < duration_s:
+                row["offered"] = True
+                row["scheduling_delay_ms"] = max(0, (row["offered_at"] - due) * 1000)
                 try:
                     queue.put_nowait(row)
                     row["status"] = "pending"
@@ -273,6 +336,8 @@ async def _step(client, base_url, model, messages, max_tokens, rate, duration_s,
         step.update(offered_rate_rps=rate, rows=rows,
                     summary=_response_summary(rows, duration_s if finished else min(elapsed, duration_s), slo_ms),
                     actual_elapsed_seconds=elapsed, complete=finished)
+        if checkpoint is not None:
+            checkpoint()
     return step
 
 
@@ -285,12 +350,14 @@ def _revision():
 
 async def run_calibration(*, url, config_path, model, rates, duration_s, max_tokens,
                           max_inflight, max_pending, timeout_s, slo_ms, messages, warmups=3,
-                          temperature=0, top_p=1, run_timeout_s=None):
+                          temperature=0, top_p=1, run_timeout_s=None, checkpoint=None):
     run_timeout_s = MAX_RUN_SECONDS if run_timeout_s is None else run_timeout_s
     _positive(run_timeout_s, "run_timeout_s")
     if run_timeout_s > MAX_RUN_SECONDS:
         raise ValueError("run_timeout_s exceeds the one-hour limit")
-    config = load_config(config_path)
+    config_bytes = Path(config_path).read_bytes()
+    config_text = config_bytes.decode("utf-8", errors="strict")
+    config = validate_config(_strict_json(config_text))
     model_spec = next((m for m in config.models.values() if m.id == model), None)
     if model_spec is None:
         raise ValueError("Selected model is not declared by the serving configuration")
@@ -324,7 +391,7 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
         or not isinstance(m["content"], str) or not m["content"].strip() for m in messages
     ):
         raise ValueError("messages must be nonempty chat messages")
-    config_bytes = Path(config_path).read_bytes()
+    prompt_text = "\n".join(message["content"] for message in messages)
     result = {
         "schema_version": SCHEMA_VERSION, "kind": "vllm_capacity_calibration",
         "created_at": datetime.now(timezone.utc).isoformat(), "git_revision": _revision(),
@@ -336,26 +403,35 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                    "model": model, "model_revision": model_spec.revision,
                    "worker_ids": sorted(w.id for w in config.workers if w.model == model),
                    "bearer_auth_configured": bool(os.environ.get("INFERENCE_API_TOKEN", "").strip())},
-        "workload": {"messages": messages, "max_tokens": max_tokens,
+        "workload": {"message_count": len(messages),
+                     "content_codepoints": sum(len(message["content"]) for message in messages),
+                     "content_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+                     "max_tokens": max_tokens,
                      "temperature": temperature, "top_p": top_p,
                      "duration_seconds_per_rate": duration_s, "rates_rps": rates,
                      "max_inflight": max_inflight, "max_pending": max_pending,
                      "request_timeout_seconds": timeout_s, "slo_ms": slo_ms,
                      "arrival_process": "constant_open_loop"},
         "warmups": [], "preflight": {}, "postflight": {}, "steps": [],
-        "complete": True, "incomplete_reason": None,
+        "complete": False, "calibration_passed": False, "incomplete_reason": None,
     }
+    def save_checkpoint():
+        if checkpoint is not None:
+            checkpoint(result)
+
+    save_checkpoint()
     limits = httpx.Limits(max_connections=max_inflight, max_keepalive_connections=max_inflight)
     token = os.environ.get("INFERENCE_API_TOKEN", "").strip()
     headers = {"Authorization": f"Bearer {token}"} if token else None
     try:
         async with asyncio.timeout(run_timeout_s):
-            async with httpx.AsyncClient(timeout=timeout_s, limits=limits, headers=headers,
-                                         trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=None, limits=limits, headers=headers,
+                                         trust_env=False, follow_redirects=False) as client:
                 result["preflight"] = await _snapshot(client, str(target))
                 _check_placement(result["preflight"], config)
                 await _warmup(client, str(target), model, messages, max_tokens,
-                              warmups, timeout_s, temperature, top_p, result["warmups"])
+                              warmups, timeout_s, temperature, top_p, result["warmups"],
+                              checkpoint=save_checkpoint)
                 for rate in rates:
                     before = await _snapshot(client, str(target))
                     _check_placement(before, config)
@@ -364,15 +440,36 @@ async def run_calibration(*, url, config_path, model, rates, duration_s, max_tok
                     await _step(client, str(target), model, messages, max_tokens, rate, duration_s,
                                 max_inflight=max_inflight, max_pending=max_pending,
                                 timeout_s=timeout_s, slo_ms=slo_ms,
-                                temperature=temperature, top_p=top_p, step=step)
+                                temperature=temperature, top_p=top_p, step=step,
+                                checkpoint=save_checkpoint)
                     step["snapshot_after"] = await _snapshot(client, str(target))
                     _check_placement(step["snapshot_after"], config)
                 result["postflight"] = await _snapshot(client, str(target))
                 _check_placement(result["postflight"], config)
+        result["complete"] = all(step.get("complete") is True for step in result["steps"])
+        result["incomplete_reason"] = None if result["complete"] else "step_incomplete"
+        result["client_limited"] = any(
+            step.get("summary", {}).get("generator_dropped", 0) > 0 for step in result["steps"])
+        result["calibration_passed"] = (
+            result["complete"] and len(result["warmups"]) == warmups
+            and all(sample.get("status") == "success" for sample in result["warmups"])
+            and all(step.get("complete") is True
+                    and step.get("summary", {}).get("completed") == step.get("summary", {}).get("scheduled")
+                    and step.get("summary", {}).get("failed") == 0
+                    and step.get("summary", {}).get("rejected") == 0
+                    and step.get("summary", {}).get("generator_dropped") == 0
+                    and step.get("summary", {}).get("incomplete") == 0
+                    for step in result["steps"]))
+        save_checkpoint()
     except TimeoutError:
         result.update(complete=False, incomplete_reason="deadline_exceeded")
+        save_checkpoint()
+    except asyncio.CancelledError:
+        result.update(complete=False, incomplete_reason="interrupted")
+        save_checkpoint()
     except (ValueError, httpx.HTTPError) as error:
         result.update(complete=False, incomplete_reason="validation_or_transport_failure")
+        save_checkpoint()
         error.calibration_result = result
         raise
     return result
@@ -397,22 +494,85 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if any(left >= right for left, right in zip(args.rates, args.rates[1:])):
         parser.error("Rate steps must be strictly ascending")
-    if Path(args.output).exists():
-        parser.error("Output already exists; choose a new evidence file")
+    output = Path(args.output)
+    partial = Path(str(output) + ".partial.json")
+    if output.exists() or partial.exists():
+        parser.error("Output or partial evidence already exists; choose a new evidence file")
+
+    def atomic_write(path, value, *, replace_reserved=False):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".calibration-", dir=path.parent)
+        temporary = Path(temporary_name)
+        try:
+            os.fchmod(descriptor, 0o600)
+            encoded = (json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if replace_reserved:
+                os.replace(temporary, path)
+            else:
+                os.link(temporary, path)
+                temporary.unlink()
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    # Reserve both destinations before readiness checks, warmups, or generation traffic.
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    reserved_paths = []
     try:
-        result = asyncio.run(run_calibration(
+        for reserved in (output, partial):
+            descriptor = os.open(reserved, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(descriptor)
+            reserved_paths.append(reserved)
+    except FileExistsError:
+        for reserved in reserved_paths:
+            reserved.unlink(missing_ok=True)
+        parser.error("Output or partial evidence already exists; choose a new evidence file")
+
+    def checkpoint(value):
+        atomic_write(partial, value, replace_reserved=True)
+
+    try:
+        async def run_with_signals():
+            task = asyncio.create_task(run_calibration(
             url=args.url, config_path=args.config, model=args.model, rates=args.rates,
             duration_s=args.duration, max_tokens=args.max_tokens,
             max_inflight=args.max_inflight, max_pending=args.max_pending,
             timeout_s=args.timeout, slo_ms=args.slo_ms,
             messages=[{"role": "user", "content": args.prompt}],
-            warmups=args.warmups, run_timeout_s=args.run_timeout,
-        ))
-        write_json(args.output, result, mode=0o600)
+            warmups=args.warmups, run_timeout_s=args.run_timeout, checkpoint=checkpoint,
+            ))
+            loop = asyncio.get_running_loop()
+            installed = []
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                try:
+                    loop.add_signal_handler(signum, task.cancel)
+                    installed.append(signum)
+                except (NotImplementedError, RuntimeError):
+                    pass
+            try:
+                return await task
+            finally:
+                for signum in installed:
+                    loop.remove_signal_handler(signum)
+
+        result = asyncio.run(run_with_signals())
+        checkpoint(result)
+        if result["complete"]:
+            atomic_write(output, result, replace_reserved=True)
+            partial.unlink(missing_ok=True)
+        else:
+            output.unlink(missing_ok=True)
     except (OSError, ValueError, httpx.HTTPError, TimeoutError) as error:
-        partial = getattr(error, "calibration_result", None)
-        if partial is not None:
-            write_json(args.output, partial, mode=0o600)
+        partial_result = getattr(error, "calibration_result", None)
+        if partial_result is not None:
+            checkpoint(partial_result)
+        else:
+            partial.unlink(missing_ok=True)
+        if output.exists() and output.stat().st_size == 0:
+            output.unlink(missing_ok=True)
         parser.error(str(error))
     for step in result["steps"]:
         summary = step["summary"]
@@ -420,7 +580,8 @@ def main(argv=None):
         print(f"{step['offered_rate_rps']:g} rps: offered={summary['offered']} completed={summary['completed']} "
               f"goodput={summary['slo_goodput_rps']:.3f} rps p95={latency['p95']} ms "
               f"rejected={summary['rejected']} failed={summary['failed']} generator_dropped={summary['generator_dropped']}")
-    print(f"Saved {args.output}" + (f" (incomplete: {result['incomplete_reason']})" if not result["complete"] else ""))
+    saved_path = output if result["complete"] else Path(str(output) + ".partial.json")
+    print(f"Saved {saved_path}" + (f" (incomplete: {result['incomplete_reason']})" if not result["complete"] else ""))
     return 0 if result["complete"] else 1
 
 

@@ -45,7 +45,8 @@ result_volume = modal.Volume.from_name(RESULT_VOLUME, create_if_missing=True)
 
 SOURCE_EXCLUDES = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
                    ".ruff_cache", "build", "build-env", "dist", "target", "node_modules",
-                   ".ua", "benchmark-results", "models", "two-gpu-validation-results"}
+                   ".ua", ".lavish", "benchmark-results", "models", "two-gpu-validation-results",
+                   "capacity-calibration-results"}
 
 
 def _ignore_source_path(path, root=ROOT):
@@ -696,6 +697,106 @@ def _calibration_telemetry_complete(summary):
             and calibrated_models == {"Qwen/Qwen2.5-0.5B-Instruct", "Qwen/Qwen3-1.7B"})
 
 
+def _assess_calibration_artifact(payload, model, config_path):
+    """Independently check the fixed D-run contract before accepting a child result."""
+    reasons = []
+    if not isinstance(payload, dict) or payload.get("schema_version") != 2:
+        return {"complete": False, "valid": False, "reasons": ["unsupported_artifact_schema"],
+                "completed_requests": 0}
+    if payload.get("kind") != "vllm_capacity_calibration":
+        reasons.append("wrong_artifact_kind")
+    if payload.get("complete") is not True:
+        reasons.append("sample_collection_incomplete")
+    target = payload.get("target", {})
+    target = target if isinstance(target, dict) else {}
+    if target.get("model") != model:
+        reasons.append("model_mismatch")
+    if target.get("placement") != "D" or payload.get("client_limited") is not False:
+        reasons.append("placement_or_client_limit_mismatch")
+    try:
+        expected_digest = _sha256(Path(config_path).read_bytes())
+        from src.serving_config import load_config
+        serving = load_config(config_path)
+        model_spec = next((item for item in serving.models.values() if item.id == model), None)
+        expected_workers = sorted(worker.id for worker in serving.workers if worker.model == model)
+    except OSError:
+        expected_digest = None
+        model_spec = None
+        expected_workers = []
+    if target.get("config_sha256") != expected_digest:
+        reasons.append("config_digest_mismatch")
+    if (model_spec is None or target.get("model_revision") != model_spec.revision
+            or target.get("worker_ids") != expected_workers):
+        reasons.append("configured_model_identity_mismatch")
+    workload = payload.get("workload", {})
+    workload = workload if isinstance(workload, dict) else {}
+    fixed_workload = {
+        "rates_rps": [0.1, 0.2, 0.4], "duration_seconds_per_rate": 30,
+        "max_tokens": 32, "max_inflight": 4, "max_pending": 8,
+        "request_timeout_seconds": 20, "slo_ms": 10_000,
+        "arrival_process": "constant_open_loop",
+    }
+    if any(workload.get(name) != value for name, value in fixed_workload.items()):
+        reasons.append("workload_profile_mismatch")
+    warmups = payload.get("warmups", [])
+    if (len(warmups) != 3 or any(
+            not isinstance(sample, dict) or sample.get("status") != "success"
+            or sample.get("http_status") != 200
+            or not isinstance(sample.get("response_id"), str)
+            or not sample["response_id"].startswith("chatcmpl-")
+            or sample.get("finish_reason") not in {"stop", "length"}
+            or type(sample.get("prompt_tokens")) is not int or sample["prompt_tokens"] < 0
+            or type(sample.get("completion_tokens")) is not int
+            or not 0 <= sample["completion_tokens"] <= 32
+            or (sample.get("finish_reason") == "length" and sample["completion_tokens"] != 32)
+            for sample in warmups)):
+        reasons.append("warmup_validation_failed")
+    steps = payload.get("steps", [])
+    steps = steps if isinstance(steps, list) else []
+    completed_requests = 0
+    if len(steps) != 3:
+        reasons.append("rate_step_count_mismatch")
+    expected_counts = [3, 6, 12]
+    for index, step in enumerate(steps[:3]):
+        summary = step.get("summary", {}) if isinstance(step, dict) else {}
+        completed_requests += summary.get("completed", 0) if type(summary.get("completed", 0)) is int else 0
+        count_fields = ("scheduled", "completed", "submitted", "failed", "rejected",
+                        "generator_dropped", "incomplete")
+        if (not isinstance(step, dict) or step.get("complete") is not True
+                or step.get("offered_rate_rps") != [0.1, 0.2, 0.4][index]
+                or any(type(summary.get(name)) is not int for name in count_fields)
+                or summary.get("scheduled") != expected_counts[index]
+                or summary.get("completed") != expected_counts[index]
+                or summary.get("submitted") != expected_counts[index]
+                or any(summary.get(name) != 0 for name in
+                       ("failed", "rejected", "generator_dropped", "incomplete"))
+                or not isinstance(step.get("rows"), list)
+                or len(step["rows"]) != expected_counts[index]
+                or len({row.get("response_id") for row in step.get("rows", [])
+                        if isinstance(row, dict) and isinstance(row.get("response_id"), str)})
+                    != expected_counts[index]
+                or any(not isinstance(row, dict) or row.get("status") != "success"
+                       or row.get("http_status") != 200 or row.get("model") != model
+                       or row.get("submitted") is not True or row.get("offered") is not True
+                       or not isinstance(row.get("response_id"), str)
+                       or not row["response_id"].startswith("chatcmpl-")
+                       or type(row.get("prompt_tokens")) is not int or row["prompt_tokens"] < 0
+                       or type(row.get("completion_tokens")) is not int
+                       or not 0 <= row["completion_tokens"] <= 32
+                       or type(row.get("total_tokens")) is not int
+                       or row["total_tokens"] != row["prompt_tokens"] + row["completion_tokens"]
+                       or row.get("finish_reason") not in {"stop", "length"}
+                       or (row.get("finish_reason") == "length" and row["completion_tokens"] != 32)
+                       for row in step.get("rows", []))):
+            reasons.append(f"rate_step_{index + 1}_not_all_valid")
+    collection_complete = (payload.get("complete") is True and len(steps) == 3
+                           and all(isinstance(step, dict) and step.get("complete") is True
+                                   for step in steps))
+    return {"complete": collection_complete,
+            "valid": not reasons, "reasons": reasons,
+            "completed_requests": completed_requests}
+
+
 def _verify_worker_gpu_assignment(worker_id, expected_uuid, pgid, gpu_processes, pid_groups):
     group_apps = [row for row in gpu_processes if pid_groups.get(row["pid"]) == pgid]
     if not group_apps or any(row.get("gpu_uuid") != expected_uuid for row in group_apps):
@@ -961,15 +1062,29 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown", 
                         return value.decode(errors="replace") if isinstance(value, bytes) else value or ""
                     completed = subprocess.CompletedProcess(command, 124,
                                                             decoded(error.stdout), decoded(error.stderr))
+                except OSError as error:
+                    completed = subprocess.CompletedProcess(command, 125, "",
+                                                            f"child_start_failed:{type(error).__name__}")
                 log_path = calibration_dir / f"{label}.log"
                 log_path.write_bytes(_sanitize_log((completed.stdout + completed.stderr).encode()))
                 record = {"model": model, "exit_code": completed.returncode,
                           "output": str(output_path), "log_tail": _tail(log_path)}
-                if output_path.exists():
-                    calibration_payload = json.loads(output_path.read_text())
-                    record["complete"] = calibration_payload.get("complete") is True
-                    total_completed = sum(step.get("summary", {}).get("completed", 0)
-                                          for step in calibration_payload.get("steps", []))
+                partial_path = Path(str(output_path) + ".partial.json")
+                artifact_path = output_path if output_path.exists() else partial_path
+                if artifact_path.exists():
+                    try:
+                        from benchmarks.workload_generator.executor import _strict_json
+                        calibration_payload = _strict_json(artifact_path.read_bytes())
+                        assessment = _assess_calibration_artifact(calibration_payload, model, config_path)
+                    except (OSError, ValueError, TypeError):
+                        calibration_payload = None
+                        assessment = {"complete": False, "valid": False,
+                                      "reasons": ["artifact_unreadable"], "completed_requests": 0}
+                    record.update({"artifact": str(artifact_path),
+                                   "collection_complete": assessment["complete"],
+                                   "calibration_passed": assessment["valid"],
+                                   "validation_reasons": assessment["reasons"]})
+                    total_completed = assessment["completed_requests"]
                     remaining = deadline - time.monotonic()
                     if remaining > 0:
                         _, gpu_environment = _gpu_snapshot(timeout=min(10, remaining))
@@ -978,12 +1093,13 @@ def run_placement(placement, repository_sha="unknown", source_sha256="unknown", 
                             "recorded_at": datetime.now(timezone.utc).isoformat(),
                             "nvidia_smi": gpu_environment["nvidia_smi"],
                             "traffic_evidence": {"model": model, "completed_requests": total_completed,
-                                                 "confirmed": record["complete"] and total_completed > 0},
+                                                 "confirmed": record["calibration_passed"]
+                                                     and total_completed == 21},
                         })
                 summary["calibrations"][label] = record
                 _checkpoint(run_dir, summary, deadline - CLEANUP_RESERVE_SECONDS)
-                if completed.returncode != 0 or not record.get("complete"):
-                    raise RuntimeError(f"Capacity calibration for {label} did not complete.")
+                if completed.returncode != 0 or not record.get("calibration_passed"):
+                    raise RuntimeError(f"Capacity calibration for {label} failed its complete-sample validation.")
             summary["checks"]["both_model_calibrations"] = True
             summary["status"] = "completed"
             return summary

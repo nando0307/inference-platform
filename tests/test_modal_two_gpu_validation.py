@@ -1,5 +1,6 @@
 import asyncio
 import builtins
+import hashlib
 import importlib.metadata
 import importlib.util
 import io
@@ -344,6 +345,58 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertFalse(runner._calibration_telemetry_complete({"gpu_samples": samples[:-1]}))
         samples[-1]["status"] = "unknown"
         self.assertFalse(runner._calibration_telemetry_complete({"gpu_samples": samples}))
+
+    def test_calibration_artifact_acceptance_requires_all_warmups_and_rate_samples(self):
+        model = "Qwen/Qwen2.5-0.5B-Instruct"
+        config = Path("configs/serving-d.json")
+        from src.serving_config import load_config
+        serving = load_config(config)
+        spec = next(item for item in serving.models.values() if item.id == model)
+        payload = {
+            "schema_version": 2, "kind": "vllm_capacity_calibration", "complete": True,
+            "client_limited": False,
+            "target": {"model": model, "placement": "D", "model_revision": spec.revision,
+                       "worker_ids": sorted(worker.id for worker in serving.workers if worker.model == model),
+                       "config_sha256": hashlib.sha256(config.read_bytes()).hexdigest()},
+            "workload": {"rates_rps": [0.1, 0.2, 0.4], "duration_seconds_per_rate": 30,
+                         "max_tokens": 32, "max_inflight": 4, "max_pending": 8,
+                         "request_timeout_seconds": 20, "slo_ms": 10_000,
+                         "arrival_process": "constant_open_loop"},
+            "warmups": [{"status": "success", "http_status": 200,
+                          "response_id": f"chatcmpl-warm-{index}",
+                          "finish_reason": "stop", "prompt_tokens": 1, "completion_tokens": 1}
+                         for index in range(3)],
+            "steps": [],
+        }
+        for rate, count in zip((0.1, 0.2, 0.4), (3, 6, 12)):
+            payload["steps"].append({"complete": True, "offered_rate_rps": rate,
+                "summary": {"scheduled": count, "submitted": count, "completed": count,
+                            "failed": 0, "rejected": 0, "generator_dropped": 0, "incomplete": 0},
+                "rows": [{"status": "success", "http_status": 200, "model": model,
+                          "submitted": True, "offered": True,
+                          "response_id": f"chatcmpl-request-{rate}-{index}", "prompt_tokens": 1,
+                          "completion_tokens": 2, "total_tokens": 3,
+                          "finish_reason": "stop"} for index in range(count)]})
+        accepted = runner._assess_calibration_artifact(payload, model, config)
+        self.assertTrue(accepted["complete"])
+        self.assertTrue(accepted["valid"])
+        self.assertEqual(accepted["completed_requests"], 21)
+
+        payload["steps"][1]["rows"][0]["status"] = "error"
+        rejected = runner._assess_calibration_artifact(payload, model, config)
+        self.assertTrue(rejected["complete"])
+        self.assertFalse(rejected["valid"])
+
+        payload["steps"][1]["rows"][0]["status"] = "success"
+        payload["steps"][1]["rows"][0]["total_tokens"] = 999
+        self.assertFalse(runner._assess_calibration_artifact(payload, model, config)["valid"])
+        payload["steps"][1]["rows"][0]["total_tokens"] = 3
+        payload["target"]["model_revision"] = "wrong-revision"
+        self.assertFalse(runner._assess_calibration_artifact(payload, model, config)["valid"])
+
+    def test_private_review_and_local_calibration_artifacts_are_excluded_from_modal_source(self):
+        self.assertTrue(runner._ignore_source_path(Path(".lavish/review.html")))
+        self.assertTrue(runner._ignore_source_path(Path("capacity-calibration-results/run.json")))
 
     def test_expired_local_finalization_preserves_incomplete_summary(self):
         with tempfile.TemporaryDirectory() as directory:

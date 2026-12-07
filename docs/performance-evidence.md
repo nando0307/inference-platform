@@ -7,7 +7,7 @@
 | Implementation status | Comparison tooling and the one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The runner requires explicit operator approval for the exact allocation. |
 | Automated acceptance status | Benchmark/replay and CPU gateway fixture suites passed; the Modal launcher follow-up passed 22 runner tests (including real Uvicorn HTTP shutdown regression), targeted Ruff, Rust tests, formatting, and Clippy. PR checks passed at the verified source head before the operator's hardware run. |
 | Verified source commit | `d7aab74d549be431181d003b1d2e36dd2295ef9a` |
-| PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
+| PR | [#29](https://github.com/nando0307/inference-platform/pull/29), merged |
 | GPU validation status | Operator-run comparison completed all six replay arms on two observed Tesla T4 devices; process cleanup and GPU-clear checks passed. Device identity was supplied and checked by the replay runner, not independently queried from the GPU host. |
 | Performance measurement status | Matched Python/Rust measurements are available below. Results vary by pair and do not establish a consistent winner or production performance guarantee. |
 
@@ -17,6 +17,25 @@ CPU-only checks for Modal's pre-allocation gate, GPU UUID mapping, and exact
 serving-config rendering. The local CPU fixture exercises both gateway HTTP
 paths. This CPU acceptance alone is gateway/control-path evidence, not hardware
 validation. The later operator-run T4 comparison is recorded below.
+
+## Capacity calibration runner correctness maintenance
+
+| Field | Status |
+|---|---|
+| Implementation status | The calibration client now validates complete chat-completion JSON identity, choices, finish reason, and usage before counting success. It uses scheduled-arrival SLO timing and preserves interrupted runs as owner-only partial artifacts. |
+| Automated acceptance status | Local pre-publication checks passed: full Python suite (639 tests, 49 skipped), focused calibration/Modal suite (92 tests), real Python gateway CPU HTTP acceptance for both models, Rust gateway/control-plane/selector tests, Rust formatting and Clippy, targeted Ruff, and Python compilation. Final independent review and PR CI remain part of publication. |
+| Verified source commit | Pending final PR head |
+| PR | Pending |
+| GPU validation status | No new GPU validation run was performed for this maintenance; the historical D evidence above is unchanged. |
+| Performance measurement status | No new performance measurements were performed. This maintenance corrects evidence validity and collection, not inference speed. |
+
+The CLI's `complete` field means the planned samples and observation windows
+were collected. `calibration_passed` is a separate acceptance result requiring
+every warmup and measured request to validate successfully, with no rejection,
+failure, timeout, or generator drop. The D Modal runner accepts only schema-v2
+artifacts matching its fixed profile and all 21 successful measured requests
+per model. Diagnostic artifacts with invalid samples remain available but do
+not pass D calibration.
 
 The benchmark rejects invalid JSON/SSE completions as successful throughput,
 observes the complete trace window including drain, preserves incomplete and
