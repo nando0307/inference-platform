@@ -1,4 +1,5 @@
 """Subprocess fixture running the real Python lifecycle and Unix-socket service."""
+
 import asyncio
 import json
 import os
@@ -31,9 +32,18 @@ class ProcessEngine:
         self.model = model
         port = self.definition.endpoint.rsplit(":", 1)[1]
         self.process = subprocess.Popen(
-            [sys.executable, str(WORKER), port, model, self.definition.service_token_env],
-            env=os.environ.copy(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
+            [
+                sys.executable,
+                str(WORKER),
+                port,
+                model,
+                self.definition.service_token_env,
+            ],
+            env=os.environ.copy(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         if self.on_spawn is not None:
             self.on_spawn(self.process)
         deadline = asyncio.get_running_loop().time() + 5
@@ -50,17 +60,24 @@ class ProcessEngine:
         raise RuntimeError("HTTP worker failed to start")
 
     async def prepare(self, model, messages, max_tokens):
-        if (os.environ.get("GATEWAY_COMPARISON_INJECT_FAILURE") == "1"
-                and any(message.get("content") == "FAIL_FOR_BENCHMARK" for message in messages)):
+        if os.environ.get("GATEWAY_COMPARISON_INJECT_FAILURE") == "1" and any(
+            message.get("content") == "FAIL_FOR_BENCHMARK" for message in messages
+        ):
             raise ValueError("controlled comparison preparation failure")
-        RoutingRequest.model_validate({"model": model, "messages": messages,
-                                       "max_tokens": max_tokens})
+        RoutingRequest.model_validate(
+            {"model": model, "messages": messages, "max_tokens": max_tokens}
+        )
         if model != self.definition.model:
             raise ValueError("invalid test preparation")
         if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
             await asyncio.sleep(6)
-        return {"prompt_tokens": 1, "prompt_token_ids": [11], "eos_token_ids": [7],
-                "formatted_prompt_sha256": "a" * 64, "chat_template_sha256": "b" * 64}
+        return {
+            "prompt_tokens": 1,
+            "prompt_token_ids": [11],
+            "eos_token_ids": [7],
+            "formatted_prompt_sha256": "a" * 64,
+            "chat_template_sha256": "b" * 64,
+        }
 
     async def stop(self):
         if self.process is not None and self.process.poll() is None:
@@ -79,14 +96,21 @@ class AcceptanceControlServer(ControlServer):
     async def _dispatch(self, name, args, lease, session):
         result = await super()._dispatch(name, args, lease, session)
         if name == "complete" and os.environ.get("GATEWAY_CONTROL_DELAY_COMPLETE"):
-            marker = Path(os.environ["GATEWAY_CONTROL_STREAM_HOLD"]) / "complete-ack-pending"
+            marker = (
+                Path(os.environ["GATEWAY_CONTROL_STREAM_HOLD"]) / "complete-ack-pending"
+            )
             marker.touch()
-            await asyncio.sleep(3 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 1)
+            await asyncio.sleep(
+                3 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 1
+            )
         if name == "authorize_dispatch":
             marker = os.environ.get("GATEWAY_CONTROL_ORDER_MARKER")
             if marker:
                 with open(marker, "a", encoding="utf-8") as evidence:
-                    evidence.write(json.dumps({"event": "authorized", "request": args["request"]}) + "\n")
+                    evidence.write(
+                        json.dumps({"event": "authorized", "request": args["request"]})
+                        + "\n"
+                    )
             if os.environ.get("GATEWAY_CONTROL_REVOKE_AFTER_AUTHORIZE"):
                 worker = args["worker"]
                 self.manager.lifecycle.quarantined.add(worker)
@@ -104,9 +128,19 @@ async def main(config_path, socket_path):
     service = AcceptanceControlServer(manager, socket_path, config_bytes)
     await service.start()
     Path(socket_path + ".ready").touch()
-    print(json.dumps({"ready": True, "workers": list(manager.workers),
-                      "worker_groups": {key: worker.engine.process.pid
-                                        for key, worker in manager.workers.items()}}), flush=True)
+    print(
+        json.dumps(
+            {
+                "ready": True,
+                "workers": list(manager.workers),
+                "worker_groups": {
+                    key: worker.engine.process.pid
+                    for key, worker in manager.workers.items()
+                },
+            }
+        ),
+        flush=True,
+    )
     try:
         while True:
             command = await asyncio.to_thread(sys.stdin.readline)
@@ -115,9 +149,16 @@ async def main(config_path, socket_path):
             command = command.strip()
             if command == "recover":
                 generation = await manager.lifecycle.drain("small-0")
-                print(json.dumps({"recovered_generation": generation,
-                                  "pins": len(manager.lifecycle.pins),
-                                  "quarantined": sorted(manager.lifecycle.quarantined)}), flush=True)
+                print(
+                    json.dumps(
+                        {
+                            "recovered_generation": generation,
+                            "pins": len(manager.lifecycle.pins),
+                            "quarantined": sorted(manager.lifecycle.quarantined),
+                        }
+                    ),
+                    flush=True,
+                )
             elif command == "stop":
                 break
             else:

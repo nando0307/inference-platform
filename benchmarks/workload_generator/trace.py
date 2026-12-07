@@ -33,7 +33,13 @@ def generate_trace(scenario: Scenario, *, prompt_provider=None):
     records = []
     sequence = 0
     for phase in scenario.phases:
-        phase_arrivals = arrivals(phase.start_s, phase.end_s, phase.rate_rps, phase.arrival_process, _rng(scenario.seed, f"arrival:{phase.id}"))
+        phase_arrivals = arrivals(
+            phase.start_s,
+            phase.end_s,
+            phase.rate_rps,
+            phase.arrival_process,
+            _rng(scenario.seed, f"arrival:{phase.id}"),
+        )
         model_rng = _rng(scenario.seed, f"model:{phase.id}")
         prompt_rng = _rng(scenario.seed, f"prompt:{phase.id}")
         output_rng = _rng(scenario.seed, f"output:{phase.id}")
@@ -47,35 +53,46 @@ def generate_trace(scenario: Scenario, *, prompt_provider=None):
             output_profile = phase.output_profile
             if output_profile == "mixed":
                 output_profile = ("short", "medium", "long")[output_rng.randrange(3)]
-            messages, actual_prompt_tokens = provider.prompt(model, input_profile, sequence)
+            messages, actual_prompt_tokens = provider.prompt(
+                model, input_profile, sequence
+            )
             low, high = OUTPUTS[output_profile]
             max_tokens = output_rng.randint(low, high)
-            if actual_prompt_tokens is not None and actual_prompt_tokens + max_tokens > 2048:
-                raise ValueError(f"Prompt and output exceed the 2048-token context for {model}.")
+            if (
+                actual_prompt_tokens is not None
+                and actual_prompt_tokens + max_tokens > 2048
+            ):
+                raise ValueError(
+                    f"Prompt and output exceed the 2048-token context for {model}."
+                )
             cancel_after = None
             if cancel_rng.random() < phase.cancellation_probability:
-                cancel_after = round(cancel_rng.uniform(0.1, scenario.request_timeout_s), 3)
-            records.append({
-                "trace_schema_version": 1,
-                "trace_id": f"{scenario.id}-seed-{scenario.seed}",
-                "request_id": f"{scenario.id}-{sequence:08d}",
-                "scenario_id": scenario.id,
-                "phase_id": phase.id,
-                "scheduled_offset_s": offset,
-                "model": model,
-                "model_revision": MODEL_SPECS[model]["revision"],
-                "messages": messages,
-                "input_profile": input_profile,
-                "target_prompt_tokens": None,
-                "actual_prompt_tokens": actual_prompt_tokens,
-                "output_profile": output_profile,
-                "max_tokens": max_tokens,
-                "temperature": 0,
-                "top_p": 1,
-                "stream": stream_rng.random() < phase.stream_probability,
-                "request_timeout_s": scenario.request_timeout_s,
-                "cancel_after_s": cancel_after,
-            })
+                cancel_after = round(
+                    cancel_rng.uniform(0.1, scenario.request_timeout_s), 3
+                )
+            records.append(
+                {
+                    "trace_schema_version": 1,
+                    "trace_id": f"{scenario.id}-seed-{scenario.seed}",
+                    "request_id": f"{scenario.id}-{sequence:08d}",
+                    "scenario_id": scenario.id,
+                    "phase_id": phase.id,
+                    "scheduled_offset_s": offset,
+                    "model": model,
+                    "model_revision": MODEL_SPECS[model]["revision"],
+                    "messages": messages,
+                    "input_profile": input_profile,
+                    "target_prompt_tokens": None,
+                    "actual_prompt_tokens": actual_prompt_tokens,
+                    "output_profile": output_profile,
+                    "max_tokens": max_tokens,
+                    "temperature": 0,
+                    "top_p": 1,
+                    "stream": stream_rng.random() < phase.stream_probability,
+                    "request_timeout_s": scenario.request_timeout_s,
+                    "cancel_after_s": cancel_after,
+                }
+            )
             sequence += 1
     records.sort(key=lambda row: row["scheduled_offset_s"])
     return records
@@ -88,11 +105,23 @@ def metadata(scenario: Scenario, records):
         "scenario_id": scenario.id,
         "seed": scenario.seed,
         "duration_s": scenario.duration_s,
-        "phases": [{"id": phase.id, "start_s": phase.start_s, "end_s": phase.end_s,
-                    "rate_rps": phase.rate_rps} for phase in scenario.phases],
-        "active_observation_end_s": max((phase.end_s for phase in scenario.phases if phase.rate_rps > 0), default=0),
+        "phases": [
+            {
+                "id": phase.id,
+                "start_s": phase.start_s,
+                "end_s": phase.end_s,
+                "rate_rps": phase.rate_rps,
+            }
+            for phase in scenario.phases
+        ],
+        "active_observation_end_s": max(
+            (phase.end_s for phase in scenario.phases if phase.rate_rps > 0), default=0
+        ),
         "request_count": len(records),
-        "models": {model: {"id": model, "revision": MODEL_SPECS[model]["revision"]} for model in (LOW_MODEL, HIGH_MODEL)},
+        "models": {
+            model: {"id": model, "revision": MODEL_SPECS[model]["revision"]}
+            for model in (LOW_MODEL, HIGH_MODEL)
+        },
         "prompt_corpus_id": scenario.prompt_corpus_id,
         "generator_policy": "independent-sha256-derived-random-streams",
     }

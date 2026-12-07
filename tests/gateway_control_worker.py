@@ -1,4 +1,5 @@
 """Small HTTP worker process used by the Python/Rust control acceptance test."""
+
 import json
 import sys
 import os
@@ -32,10 +33,14 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("content-length", "0"))
         request = json.loads(self.rfile.read(length))
         expected_token = os.environ.get(token_env)
-        if (self.path != "/v1/chat/completions" or request.get("model") != model
-                or request.get("stop_token_ids") != [7]
-                or request.get("temperature") != 0 or request.get("top_p") != 1
-                or self.headers.get("authorization") != f"Bearer {expected_token}"):
+        if (
+            self.path != "/v1/chat/completions"
+            or request.get("model") != model
+            or request.get("stop_token_ids") != [7]
+            or request.get("temperature") != 0
+            or request.get("top_p") != 1
+            or self.headers.get("authorization") != f"Bearer {expected_token}"
+        ):
             self.send_error(400)
             return
         delay_ms = int(os.environ.get("GATEWAY_COMPARISON_DELAY_MS", "0"))
@@ -45,8 +50,15 @@ class Handler(BaseHTTPRequestHandler):
             marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
             if marker:
                 with open(marker, "a", encoding="utf-8") as evidence:
-                    evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
-                                               "request": request}) + "\n")
+                    evidence.write(
+                        json.dumps(
+                            {
+                                "id": self.headers.get("x-request-id", "missing"),
+                                "request": request,
+                            }
+                        )
+                        + "\n"
+                    )
             self.send_response(200)
             self.send_header("content-type", "text/event-stream; charset=utf-8")
             invalid_mode = os.environ.get("GATEWAY_CONTROL_STREAM_INVALID")
@@ -56,32 +68,65 @@ class Handler(BaseHTTPRequestHandler):
             elif chunked:
                 self.send_header("transfer-encoding", "chunked")
             self.end_headers()
+
             def write_sse(payload):
                 if chunked:
-                    self.wfile.write(f"{len(payload):X}\r\n".encode() + payload + b"\r\n")
+                    self.wfile.write(
+                        f"{len(payload):X}\r\n".encode() + payload + b"\r\n"
+                    )
                 else:
                     self.wfile.write(payload)
                 self.wfile.flush()
 
-            common = {"id": "chatcmpl-" + self.headers.get("x-request-id", "missing"),
-                      "object": "chat.completion.chunk", "created": 1, "model": model}
-            first = {**common, "prompt_token_ids": [11], "choices": [{"index": 0,
-                    "delta": {"role": "assistant", "content": "ok"},
-                    "finish_reason": None, "token_ids": [13]}]}
+            common = {
+                "id": "chatcmpl-" + self.headers.get("x-request-id", "missing"),
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": model,
+            }
+            first = {
+                **common,
+                "prompt_token_ids": [11],
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"role": "assistant", "content": "ok"},
+                        "finish_reason": None,
+                        "token_ids": [13],
+                    }
+                ],
+            }
             write_sse(("data: " + json.dumps(first) + "\n\n").encode())
             hold = os.environ.get("GATEWAY_CONTROL_STREAM_HOLD")
             if hold:
                 from pathlib import Path
+
                 directory = Path(hold)
                 (directory / "started").write_text("started", encoding="utf-8")
-                deadline = time.monotonic() + (130 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 15)
-                while not (directory / "release").exists() and time.monotonic() < deadline:
+                deadline = time.monotonic() + (
+                    130 if os.environ.get("GATEWAY_CONTROL_LATE_COMPLETE") else 15
+                )
+                while (
+                    not (directory / "release").exists() and time.monotonic() < deadline
+                ):
                     time.sleep(0.01)
-            finish = {**common, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [7]}]}
+            finish = {
+                **common,
+                "choices": [
+                    {"index": 0, "delta": {}, "finish_reason": "stop", "token_ids": [7]}
+                ],
+            }
             if os.environ.get("GATEWAY_CONTROL_STREAM_INVALID") == "wrong_model":
                 finish["model"] = "unexpected-model"
-            usage = {**common, "choices": [], "usage": {"prompt_tokens": 1,
-                     "completion_tokens": 1, "total_tokens": 2}}
+            usage = {
+                **common,
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
             for event in (finish, usage):
                 write_sse(("data: " + json.dumps(event) + "\n\n").encode())
             write_sse(b"data: [DONE]\n\n")
@@ -97,8 +142,13 @@ class Handler(BaseHTTPRequestHandler):
             "id": "chatcmpl-" + self.headers.get("x-request-id", "missing"),
             "object": "chat.completion",
             "model": model,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                         "finish_reason": "stop"}],
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "ok"},
+                    "finish_reason": "stop",
+                }
+            ],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
             "prompt_token_ids": [11],
         }
@@ -111,18 +161,36 @@ class Handler(BaseHTTPRequestHandler):
             result["usage"]["completion_tokens"] = 0
         result = json.dumps(result)
         if invalid == "duplicate":
-            result = result.replace('"object": "chat.completion"', '"object": "chat.completion", "object": "chat.completion"')
+            result = result.replace(
+                '"object": "chat.completion"',
+                '"object": "chat.completion", "object": "chat.completion"',
+            )
         result = result.encode()
         self.server.received = getattr(self.server, "received", 0) + 1
         marker = os.environ.get("GATEWAY_CONTROL_WORKER_MARKER")
         if marker:
             with open(marker, "a", encoding="utf-8") as evidence:
-                evidence.write(json.dumps({"id": self.headers.get("x-request-id", "missing"),
-                                           "request": request}) + "\n")
+                evidence.write(
+                    json.dumps(
+                        {
+                            "id": self.headers.get("x-request-id", "missing"),
+                            "request": request,
+                        }
+                    )
+                    + "\n"
+                )
         order_marker = os.environ.get("GATEWAY_CONTROL_ORDER_MARKER")
         if order_marker:
             with open(order_marker, "a", encoding="utf-8") as evidence:
-                evidence.write(json.dumps({"event": "forwarded", "request": self.headers.get("x-request-id", "missing")}) + "\n")
+                evidence.write(
+                    json.dumps(
+                        {
+                            "event": "forwarded",
+                            "request": self.headers.get("x-request-id", "missing"),
+                        }
+                    )
+                    + "\n"
+                )
         if os.environ.get("GATEWAY_CONTROL_SLOW_OPERATIONS"):
             time.sleep(6)
         self.send_response(200)

@@ -17,7 +17,11 @@ def summarize_results(results, intended_count=None):
     scheduled = intended_count if intended_count is not None else len(results)
     submitted = sum(row.get("actual_submit_offset_s") is not None for row in results)
     not_submitted = sum(row.get("status") == "not_submitted" for row in results)
-    delays = [row["scheduling_delay_ms"] for row in results if row.get("scheduling_delay_ms") is not None]
+    delays = [
+        row["scheduling_delay_ms"]
+        for row in results
+        if row.get("scheduling_delay_ms") is not None
+    ]
     submitted_ratio = submitted / scheduled if scheduled else 1.0
     return {
         "scheduled_requests": scheduled,
@@ -39,11 +43,23 @@ def write_results(results, path: str | Path, *, intended_count=None, run_metadat
     path.parent.mkdir(parents=True, exist_ok=True)
     summary = summarize_results(results, intended_count=intended_count)
     if run_metadata is not None and run_metadata.get("complete") is not True:
-        summary.update(status="incomplete", incomplete_reason=run_metadata.get("incomplete_reason"))
-    outputs = [(path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in results)),
-               (path.with_suffix(".summary.json"), json.dumps(summary, indent=2, sort_keys=True) + "\n")]
+        summary.update(
+            status="incomplete", incomplete_reason=run_metadata.get("incomplete_reason")
+        )
+    outputs = [
+        (path, "".join(json.dumps(row, sort_keys=True) + "\n" for row in results)),
+        (
+            path.with_suffix(".summary.json"),
+            json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        ),
+    ]
     if run_metadata is not None:
-        outputs.append((path.with_suffix(".run.json"), json.dumps(run_metadata, indent=2, sort_keys=True) + "\n"))
+        outputs.append(
+            (
+                path.with_suffix(".run.json"),
+                json.dumps(run_metadata, indent=2, sort_keys=True) + "\n",
+            )
+        )
     reserved = []
     complete = False
     try:
@@ -54,7 +70,7 @@ def write_results(results, path: str | Path, *, intended_count=None, run_metadat
         for (_, content), (_, fd) in zip(outputs, reserved):
             data = memoryview(content.encode("utf-8"))
             while data:
-                data = data[os.write(fd, data):]
+                data = data[os.write(fd, data) :]
         complete = True
     finally:
         for _, fd in reserved:
