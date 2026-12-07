@@ -92,6 +92,74 @@ All raw files live in a mode-0700 temporary directory and are removed by the
 test. This is a gateway/control-path check, not a speed result: its delay and
 failure are deliberate, the workers do not run vLLM, and no GPU is used.
 
+## Operator-started T4 procedure
+
+This is the fixed six-arm procedure for gateways started and cleaned up by the
+operator. It does not launch Modal or allocate a GPU. Obtain separate approval
+for the T4 allocation before starting. Set `PYTHON_URL` or `RUST_URL` to the
+operator-started loopback/tunnel endpoint for the current arm; keep the exact
+serving-config bytes, runtime manifest, source commit, and release binary the
+same throughout. The manifest must contain runtime versions and observed
+hardware evidence accepted by the replay client. Start one stack at a time,
+wait for health/readiness and all configured workers, send three unmeasured
+warmups per model, then stop it and verify cleanup before starting the next.
+
+Run from the repository root in a private directory outside the checkout. The
+scenario already declares seed 42, a 900-second duration, 720 seconds of offered
+traffic, and a 180-second drain. Generate this trace once and reuse it for all
+six arms:
+
+```sh
+umask 077
+mkdir -m 700 -p "$HOME/inference-gateway-benchmark"
+cd "$HOME/inference-gateway-benchmark"
+REPO=/path/to/inference-platform
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
+TRACE="$PWD/mixed-15min-seed42.jsonl"
+CONFIG=/path/to/placement-a-serving-config.json
+RUNTIME=/path/to/server-runtime-manifest.json
+RUST_BINARY="$REPO/rust-gateway/target/release/rust-gateway"
+SOURCE_COMMIT=$(git -C "$REPO" rev-parse HEAD)
+python3 -m benchmarks.workload_generator.cli generate \
+  --scenario "$REPO/configs/workloads/mixed_15min.json" --output "$TRACE"
+```
+
+Replace `/path/to/...` with the operator's actual paths. Each invocation below
+runs after starting and checking the named implementation; export its endpoint
+as `ENDPOINT`. Stop and verify cleanup between invocations. The ordering is
+Python/Rust, Rust/Python, Python/Rust:
+
+```sh
+run_arm() {
+  implementation=$1 pair=$2 output=$3
+  extra=()
+  if [ "$implementation" = rust ]; then extra=(--rust-binary "$RUST_BINARY"); fi
+  python3 -m benchmarks.workload_generator.cli replay \
+    --trace "$TRACE" --endpoint "$ENDPOINT" --output "$output.jsonl" \
+    --implementation "$implementation" --pair-number "$pair" \
+    --config "$CONFIG" --source-commit "$SOURCE_COMMIT" \
+    --server-runtime-manifest "$RUNTIME" --max-inflight 64 \
+    --max-connections 64 --time-scale 1 --drain-timeout 180 \
+    "${extra[@]}"
+}
+run_arm python 1 python-pair-1
+run_arm rust  1 rust-pair-1
+run_arm rust  2 rust-pair-2
+run_arm python 2 python-pair-2
+run_arm python 3 python-pair-3
+run_arm rust  3 rust-pair-3
+python3 -m benchmarks.workload_generator.gateway_compare \
+  --trace "$TRACE" \
+  --python python-pair-1.jsonl python-pair-2.jsonl python-pair-3.jsonl \
+  --rust rust-pair-1.jsonl rust-pair-2.jsonl rust-pair-3.jsonl \
+  --output python-vs-rust.json
+```
+
+The `ENDPOINT` must point to the currently running gateway before each call.
+The comparison emits diagnostic evidence even when a run is incomplete or
+client-limited; check `comparison_eligible` before interpreting it. Keep the
+trace and evidence private because trace prompts are included.
+
 ## Run the full comparison on Modal
 
 The Modal runner keeps the Python lifecycle owner, both gateway implementations,
