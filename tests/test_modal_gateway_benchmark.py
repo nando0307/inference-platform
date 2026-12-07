@@ -77,6 +77,14 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                                if name in {"uv_pip_install", "apt_install", "run_commands"}),
                            max(source_indices))
 
+    def test_source_filter_accepts_modal_relative_paths_and_keeps_rust_sources(self):
+        self.assertFalse(runner._ignore_source_path(Path("rust-gateway/Cargo.toml")))
+        self.assertFalse(runner._ignore_source_path(Path("rust-gateway/src/main.rs")))
+        self.assertFalse(runner._ignore_source_path(Path("src/live_placement_adapter.py")))
+        self.assertTrue(runner._ignore_source_path(Path("rust-gateway/target/release/rust-gateway")))
+        self.assertTrue(runner._ignore_source_path(Path("../outside/Cargo.toml")))
+        self.assertTrue(runner._ignore_source_path(Path("/tmp/outside/Cargo.toml")))
+
     def test_gpu_uuid_inventory_is_mapped_to_cuda_ordinals(self):
         inventory = (f"0, {self.uuids[1]}, Tesla T4\n"
                      f"1, {self.uuids[0]}, Tesla T4\n")

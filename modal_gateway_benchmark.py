@@ -49,9 +49,14 @@ result_volume = modal.Volume.from_name(RESULT_VOLUME_NAME, create_if_missing=Tru
 
 def _ignore_source_path(path):
     path = Path(path)
-    try:
-        relative = path.relative_to(ROOT)
-    except ValueError:
+    if path.is_absolute():
+        try:
+            relative = path.relative_to(ROOT)
+        except ValueError:
+            return True
+    else:
+        relative = path
+    if ".." in relative.parts:
         return True
     ignored = {".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
                ".ruff_cache", "build", "build-env", "dist", "target", "node_modules",
