@@ -130,7 +130,7 @@ runs after starting and checking the named implementation; export its endpoint
 as `ENDPOINT`. Stop and verify cleanup between invocations. The ordering is
 Python/Rust, Rust/Python, Python/Rust:
 
-```sh
+```bash
 run_arm() {
   implementation=$1 pair=$2 output=$3
   extra=()
