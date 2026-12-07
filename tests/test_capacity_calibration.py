@@ -484,8 +484,8 @@ class CapacityCalibrationTests(unittest.TestCase):
              "scheduled_offset_s": 0, "completion_offset_s": 0.8, "offered": True,
              "scheduling_delay_ms": 0, "submitted": True, "queue_wait_ms": 500,
              "prompt_tokens": 2, "completion_tokens": 2},
-            {"status": "success", "e2e_ms": 80, "offered_to_completion_ms": 80,
-             "scheduled_to_completion_ms": 600,
+            {"status": "success", "e2e_ms": 900, "offered_to_completion_ms": 900,
+             "scheduled_to_completion_ms": 900,
              "scheduled_offset_s": 0.5, "completion_offset_s": 1.1, "offered": True,
              "scheduling_delay_ms": 0, "submitted": True, "queue_wait_ms": 0,
              "prompt_tokens": 2, "completion_tokens": 2},
@@ -499,6 +499,9 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(summary["successful_output_tokens_per_second"], 2)
         self.assertEqual(summary["slo_goodput_rps"], 0)
         self.assertEqual(summary["goodput_fraction"], 0)
+        for name in ("latency_ms", "offered_to_completion_ms", "scheduled_to_completion_ms"):
+            self.assertEqual(summary[name]["n"], 1)
+            self.assertEqual(summary[name]["max"], 80)
 
     def test_slo_includes_completion_exactly_at_the_configured_boundary(self):
         row = {"status": "success", "e2e_ms": 50, "offered_to_completion_ms": 90,

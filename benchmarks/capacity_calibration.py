@@ -97,12 +97,10 @@ def _calibration_distribution(values):
 
 def _response_summary(rows, elapsed_s, slo_ms):
     successes = [r for r in rows if r["status"] == "success"]
-    latencies = [r["e2e_ms"] for r in successes]
-    good = [r for r in successes
-            if r["completion_offset_s"] < elapsed_s
-            and r["scheduled_to_completion_ms"] <= slo_ms]
     count = len(rows)
     completed_in_window = [r for r in successes if r["completion_offset_s"] < elapsed_s]
+    latencies = [r["e2e_ms"] for r in completed_in_window]
+    good = [r for r in completed_in_window if r["scheduled_to_completion_ms"] <= slo_ms]
     drained = [r for r in successes if r["completion_offset_s"] >= elapsed_s]
     output_tokens_in_window = sum(r["completion_tokens"] for r in completed_in_window)
     output_tokens_in_drain = sum(r["completion_tokens"] for r in drained)
@@ -130,9 +128,9 @@ def _response_summary(rows, elapsed_s, slo_ms):
         "queue_wait_ms": _calibration_distribution([r["queue_wait_ms"] for r in rows if r["submitted"]]),
         "scheduling_delay_ms": _calibration_distribution([r["scheduling_delay_ms"] for r in rows if r["offered"]]),
         "offered_to_completion_ms": _calibration_distribution([
-            r["offered_to_completion_ms"] for r in successes]),
+            r["offered_to_completion_ms"] for r in completed_in_window]),
         "scheduled_to_completion_ms": _calibration_distribution([
-            r["scheduled_to_completion_ms"] for r in successes]),
+            r["scheduled_to_completion_ms"] for r in completed_in_window]),
         "slo_ms": slo_ms,
         "measurement_seconds": elapsed_s,
     }
