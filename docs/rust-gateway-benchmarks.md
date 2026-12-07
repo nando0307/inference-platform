@@ -149,7 +149,11 @@ control session and Rust gateway on port 8001 and send traffic there. The Python
 owner is shut down after every arm so worker processes are stopped before the
 next arm starts.
 
-The Sandbox returns a run ID and result Volume path. Download all raw data,
+The Sandbox returns a run ID and result Volume path. It writes
+`mixed-15min-seed42.jsonl` and its `.meta.json` trace metadata,
+`python-pair-{1,2,3}.jsonl` and `rust-pair-{1,2,3}.jsonl` with each run's
+`.summary.json` and `.run.json` sidecars, `summary-v1.json`, and
+`python-vs-rust.json` when all six run artifacts exist. Download all raw data,
 snapshots, runtime manifests, summary, and comparison report with:
 
 ```sh
