@@ -1,6 +1,6 @@
 # Autonomous Engineering and Feature Delivery Mandate
 
-Updated 2026-12-06. This repository-owned mandate records Captain's standing instructions. Earlier external contracts were not recovered from repository files or Git history; protocol design uses the approved contract-first fallback.
+Updated 2026-12-07. This repository-owned mandate records Captain's standing instructions. Earlier external contracts were not recovered from repository files or Git history; protocol design uses the approved contract-first fallback.
 
 ## Delivery authority
 

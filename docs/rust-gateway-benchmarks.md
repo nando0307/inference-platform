@@ -2,7 +2,8 @@
 
 Status: comparison tooling is implemented as an opt-in benchmark. Python remains
 the default gateway. The CPU fixture validates the benchmark path with controlled
-workers. T4 performance has not been measured by this feature.
+workers. An operator-run matched T4 comparison is complete; descriptive results
+and limitations are recorded in the [performance evidence index](performance-evidence.md#python-and-rust-gateway-comparison---completed-t4-run-2026-12-07).
 
 ## What the comparison measures
 
