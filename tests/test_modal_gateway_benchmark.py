@@ -452,7 +452,10 @@ class ModalGatewayBenchmarkTests(unittest.TestCase):
                         )
                     self.assertEqual((root / "shutdown-complete").read_text(), "done")
                     self.assertEqual(cleanup["status"], "complete", cleanup)
-                    self.assertIn(process.returncode, (0, -stop_signal))
+                    if stop_signal == signal.SIGTERM:
+                        self.assertEqual(process.returncode, -stop_signal)
+                    else:
+                        self.assertIn(process.returncode, (0, -stop_signal))
                 finally:
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGKILL)

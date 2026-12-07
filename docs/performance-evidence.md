@@ -5,7 +5,7 @@
 | Field | Status |
 |---|---|
 | Implementation status | Comparison tooling and a one-allocation Modal runner are implemented on `feat/rust-gateway-benchmarks`; Python remains the default. The Modal runner requires an explicit local allocation phrase. The latest operator run completed Python pair 1; cleanup exit classification stopped the remaining five arms (see incomplete-run record below). |
-| Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: five CPU-only runner tests, targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
+| Automated acceptance status | Previously verified benchmark, replay, and CPU gateway fixture suite: 48 tests and 88 subtests. Current Modal-launcher follow-up: all 22 runner tests (including real Uvicorn HTTP shutdown regression), targeted Ruff, Rust tests, formatting, Clippy, and the CPU gateway fixture passed locally. Exact final-head CI is pending. |
 | Verified source commit | Prior verified commit `37c8adab883b953b6d3285a2c0aeab4145fa3af7`; Modal-runner changes are pending final pipeline verification. |
 | PR | [#29](https://github.com/nando0307/inference-platform/pull/29), open for review |
 | GPU validation status | The latest T4:2 run completed one Python replay; the Rust arms and full six-arm comparison remain unvalidated |
