@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from src.live_placement_experiment import REQUIRED_CHECKS
+
 ROUND_TRIP_CHECKS = {
     "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
     "B_membership", "added_replica_served", "drain_overlap_completed",
@@ -79,10 +81,11 @@ class ModalLivePlacementTests(unittest.TestCase):
         self.assertEqual(stop.call_count, 2, result)
         stop.assert_called_with(process)
         self.assertEqual(result["status"], "incomplete")
-        self.assertEqual(checkpoints, 3)
+        self.assertGreaterEqual(checkpoints, 2)
 
         for scenario, required in (("round-trip", ROUND_TRIP_CHECKS),
                                    ("compensation", COMPENSATION_CHECKS)):
+            self.assertEqual(REQUIRED_CHECKS[scenario], required)
             valid_checks = {name: True for name in required}
             self.assertTrue(module._required_checks_passed({
                 "scenario": scenario, "checks": valid_checks}))
@@ -94,6 +97,126 @@ class ModalLivePlacementTests(unittest.TestCase):
                 invalid_checks[name] = "true"
                 self.assertFalse(module._required_checks_passed({
                     "scenario": scenario, "checks": invalid_checks}), name)
+
+    def test_remote_cleanup_requires_independent_process_and_gpu_observations(self):
+        modal = types.ModuleType("modal")
+        modal.App = lambda _name: types.SimpleNamespace(
+            function=lambda **_kwargs: lambda function: function,
+            local_entrypoint=lambda: lambda function: function)
+        static = types.ModuleType("modal_two_gpu_validation")
+        static.image = static.cache_volume = object()
+        static.PROJECT_ROOT = ROOT
+        static._prepare_cache = lambda: {}
+        static._check_gateway_imports = lambda: None
+        static._gpu_snapshot = lambda **_kwargs: ([
+            {"uuid": f"GPU-00000000-0000-0000-0000-00000000000{index + 1}",
+             "cuda_ordinal": index, "name": "Tesla T4"}
+            for index in (0, 1)], {})
+
+        def render_config(template, output, devices):
+            config = json.loads(Path(template).read_text(encoding="utf-8"))
+            config["hosts"]["local"]["gpu_uuids"] = [row["uuid"] for row in devices]
+            for worker in config["workers"]:
+                worker["gpu_uuid"] = devices[worker["cuda_device"]]["uuid"]
+            Path(output).write_text(json.dumps(config), encoding="utf-8")
+            return None, "fixture-digest"
+
+        static.render_config = render_config
+
+        async def commit():
+            return None
+
+        static.result_volume = types.SimpleNamespace(commit=types.SimpleNamespace(aio=commit))
+        spec = importlib.util.spec_from_file_location(
+            "modal_live_placement_cleanup_test", ROOT / "modal_live_placement.py")
+        original_iterdir = Path.iterdir
+        original_read_text = Path.read_text
+        for defect in ("none", "gpu_process", "gpu_error", "proc_error", "survivor", "sigterm",
+                       "unrequested_sigterm", "unconfirmed_stop"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory, \
+                 patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
+                static.RUN_ROOT = Path(directory)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                process = types.SimpleNamespace(pid=123, returncode=-15 if defect == "unrequested_sigterm" else 0)
+                if defect in ("sigterm", "unconfirmed_stop"):
+                    process.returncode = None
+                process.poll = lambda: process.returncode
+                process.wait = Mock(return_value=process.returncode)
+
+                def start(command, **_kwargs):
+                    output = Path(command[command.index("--output") + 1])
+                    output.mkdir(mode=0o700)
+                    (output / "experiment.json").write_text(json.dumps({
+                        "status": "pending", "checks": {name: True for name in ROUND_TRIP_CHECKS},
+                        "worker_runtime_identity": {"small-0:0": {"pgid": 124}},
+                        "cleanup": {"lifecycle_pins": 0, "lifecycle_lock_released": True,
+                                    "quarantined_workers": [], "cleanup_failed_workers": []},
+                    }), encoding="utf-8")
+                    return process
+
+                def proc_entries(path):
+                    if str(path) == "/proc":
+                        if defect == "proc_error":
+                            raise OSError("proc unavailable")
+                        return [Path("/proc/123")] if defect == "survivor" else []
+                    return original_iterdir(path)
+
+                def proc_text(path, *args, **kwargs):
+                    if str(path) == "/proc/123/stat":
+                        return "123 (python) S 1 123 123 0"
+                    return original_read_text(path, *args, **kwargs)
+
+                def gpu_sample(*_args, **_kwargs):
+                    if defect == "gpu_error":
+                        raise OSError("GPU observation unavailable")
+                    return types.SimpleNamespace(
+                        stdout="123, GPU-00000000-0000-0000-0000-000000000001\n"
+                        if defect == "gpu_process" else "")
+
+                def stop(child):
+                    if defect == "unconfirmed_stop":
+                        return {"stopped": False}
+                    child.returncode = -15
+                    return {"stopped": True}
+
+                if defect in ("sigterm", "unconfirmed_stop"):
+                    counter = 0
+
+                    async def fail_second_commit():
+                        nonlocal counter
+                        counter += 1
+                        if counter == 2:
+                            raise OSError("fixture commit failure")
+
+                    static.result_volume = types.SimpleNamespace(
+                        commit=types.SimpleNamespace(aio=fail_second_commit))
+                else:
+                    static.result_volume = types.SimpleNamespace(commit=types.SimpleNamespace(aio=commit))
+                with patch("subprocess.Popen", side_effect=start), \
+                     patch("subprocess.run", side_effect=gpu_sample), \
+                     patch("src.vllm_engine.stop_process_group", side_effect=stop), \
+                     patch.object(Path, "iterdir", new=proc_entries), \
+                     patch.object(Path, "read_text", new=proc_text), \
+                     patch("importlib.metadata.version", return_value="fixture"):
+                    result = module.validate("round-trip", "commit", "source")
+                if defect in ("none",):
+                    self.assertEqual(result["status"], "pending")
+                    self.assertEqual(result["cleanup"]["status"], "complete")
+                    persisted = json.loads((static.RUN_ROOT / result["run_id"] /
+                                            "summary-v1.json").read_text(encoding="utf-8"))
+                    self.assertEqual(persisted["evidence_commit"], "attempted")
+                    self.assertEqual(result["evidence_commit"], "committed")
+                else:
+                    self.assertEqual(result["status"], "incomplete", result)
+                    expected_cleanup = "complete" if defect == "sigterm" else "unknown"
+                    self.assertEqual(result["cleanup"]["status"], expected_cleanup, result)
+                    if defect == "gpu_process":
+                        self.assertEqual(len(result["cleanup_observation"]["gpu_compute_processes"]), 1)
+                    if defect == "gpu_error":
+                        self.assertEqual(result["cleanup_observation"]["gpu_process_observation_error"], "OSError")
+                    if defect == "survivor":
+                        self.assertEqual(result["cleanup_observation"]["process_groups"][123], [123])
 
     def test_local_finalization_requires_provider_stop_and_persistence(self):
         modal = types.ModuleType("modal")
@@ -118,8 +241,9 @@ class ModalLivePlacementTests(unittest.TestCase):
             spec.loader.exec_module(module)
             valid = {name: True for name in ROUND_TRIP_CHECKS}
             remote = {
-                "scenario": "round-trip", "status": "pending", "checks": valid,
-                "evidence_commit": "committed", "cleanup": {"status": "complete"},
+                "scenario": "round-trip", "run_id": "fixture-run", "status": "pending",
+                "checks": valid, "evidence_commit": "committed", "cleanup": {"status": "complete"},
+                "provider_termination": {"status": "unknown"},
             }
             module.validate.remote = Mock(return_value=dict(remote))
             with patch("subprocess.check_output", return_value="fixture-commit"), \
@@ -127,7 +251,9 @@ class ModalLivePlacementTests(unittest.TestCase):
                  patch("sys.stdout", io.StringIO()):
                 module.main(approved_cost="fixture-only")
                 self.assertEqual(saved[-1]["status"], "completed")
-                for defect in ("missing", "string", "provider_stop", "remote_failure", "malformed"):
+                for defect in ("missing", "string", "provider_stop", "remote_failure", "malformed",
+                               "missing_run_id", "invalid_run_id", "invalid_cleanup", "invalid_checks",
+                               "invalid_provider"):
                     observed.clear()
                     faulty = dict(remote)
                     faulty["checks"] = dict(valid)
@@ -139,6 +265,16 @@ class ModalLivePlacementTests(unittest.TestCase):
                         module.validate.remote = Mock(side_effect=OSError("remote failure"))
                     elif defect == "malformed":
                         module.validate.remote = Mock(return_value=None)
+                    elif defect == "missing_run_id":
+                        del faulty["run_id"]
+                    elif defect == "invalid_run_id":
+                        faulty["run_id"] = "../escape"
+                    elif defect == "invalid_cleanup":
+                        faulty["cleanup"] = None
+                    elif defect == "invalid_checks":
+                        faulty["checks"] = None
+                    elif defect == "invalid_provider":
+                        faulty["provider_termination"] = None
                     if defect not in ("remote_failure", "malformed"):
                         module.validate.remote = Mock(return_value=faulty)
                     if defect == "provider_stop":

@@ -297,6 +297,10 @@ class MultiWorkerManager:
                     self._verify_replica_identity(worker, worker.generation, launch)
                 else:
                     await worker.engine.start(worker.definition.model)
+                    if (getattr(self, "require_runtime_identity", False)
+                            and callable(getattr(worker.engine, "runtime_evidence", None))):
+                        self._verify_replica_identity(
+                            worker, worker.generation, None, worker.engine.runtime_evidence)
 
         async def start_worker(worker):
             try:

@@ -4,6 +4,7 @@ import asyncio
 import csv
 import json
 import os
+import re
 import importlib.metadata
 import subprocess
 import sys
@@ -83,14 +84,13 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             return False
         try:
             asyncio.run(asyncio.wait_for(commit_async(), timeout=remaining))
-            summary["evidence_commit"] = "committed"
-            save_atomic(summary_path, summary)
-            return True
         except Exception as error:
             summary["evidence_commit"] = "unknown"
             summary["evidence_commit_error"] = type(error).__name__
             save_atomic(summary_path, summary)
             return False
+        summary["evidence_commit"] = "committed"
+        return True
 
     def group_members(group_ids):
         members = {int(group): [] for group in group_ids if type(group) is int and group > 1}
@@ -118,6 +118,51 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         for pid, gpu_uuid in csv.reader(completed.stdout.splitlines()):
             rows.append({"pid": int(pid.strip()), "gpu_uuid": gpu_uuid.strip()})
         return rows
+
+    def observe_cleanup():
+        progress_file = run_dir / "local" / "experiment.json"
+        if progress_file.exists():
+            payload = json.loads(progress_file.read_text(encoding="utf-8"))
+            summary["experiment"] = payload
+            summary["checks"] = payload.get("checks", {})
+            summary["child_cleanup"] = payload.get("cleanup", {"status": "unknown"})
+        identities = summary.get("experiment", {}).get("worker_runtime_identity", {})
+        worker_groups = {row.get("pgid") for row in identities.values()
+                         if isinstance(row, dict) and type(row.get("pgid")) is int and row["pgid"] > 1}
+        members = group_members(worker_groups | {child.pid})
+        summary["cleanup_observation"] = {"process_groups": members}
+        try:
+            gpu_processes = gpu_compute_processes(max(0.1, min(5, deadline - time.monotonic())))
+        except (OSError, subprocess.SubprocessError, ValueError, csv.Error) as error:
+            gpu_processes = None
+            summary["cleanup_observation"]["gpu_process_observation_error"] = type(error).__name__
+        summary["cleanup_observation"]["gpu_compute_processes"] = gpu_processes
+        child_cleanup = summary.get("child_cleanup", {})
+        stopped_normally = child.returncode == 0 or (
+            child.returncode == -15 and summary.get("runner_requested_child_stop") is True
+            and isinstance(summary.get("child_stop"), dict)
+            and summary["child_stop"].get("stopped") is True)
+        summary["cleanup"] = {
+            "status": "complete" if (
+                stopped_normally and members is not None
+                and all(not pids for pids in members.values())
+                and gpu_processes == []
+                and child_cleanup.get("lifecycle_pins") == 0
+                and child_cleanup.get("lifecycle_lock_released") is True
+                and child_cleanup.get("quarantined_workers") == []
+                and child_cleanup.get("cleanup_failed_workers") == []
+                and all(not members.get(group, [None]) for group in worker_groups)
+                and not members.get(child.pid, [None])
+            ) else "unknown",
+            "gateway_process_group_gone": bool(members is not None and not members.get(child.pid)),
+            "worker_process_groups_gone": bool(members is not None and all(
+                not members.get(group) for group in worker_groups)),
+            "gpu_compute_processes": gpu_processes,
+            "lifecycle_pins": child_cleanup.get("lifecycle_pins"),
+            "lifecycle_lock_released": child_cleanup.get("lifecycle_lock_released"),
+            "quarantined_workers": child_cleanup.get("quarantined_workers"),
+            "cleanup_failed_workers": child_cleanup.get("cleanup_failed_workers"),
+        }
 
     try:
         if scenario not in {"round-trip", "compensation"}:
@@ -185,53 +230,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
                 if not checkpoint():
                     raise RuntimeError("periodic_evidence_checkpoint_failed")
         summary["gateway_child"]["exit_code"] = child.returncode
-        progress_file = child_output / "experiment.json"
-        if progress_file.exists():
-            payload = json.loads(progress_file.read_text(encoding="utf-8"))
-            summary["experiment"] = payload
-            summary["checks"] = payload.get("checks", {})
-            summary["child_cleanup"] = payload.get("cleanup", {"status": "unknown"})
-
-        worker_ids = {
-            row.get("pgid") for row in summary.get("experiment", {})
-                .get("worker_runtime_identity", {}).values()
-            if isinstance(row, dict) and type(row.get("pgid")) is int and row["pgid"] > 1
-        }
-        if child.pid > 1:
-            worker_ids.add(child.pid)
-        members = group_members(worker_ids)
-        summary["cleanup_observation"] = {"process_groups": members}
-        try:
-            gpu_processes = gpu_compute_processes(max(0.1, min(5, deadline - time.monotonic())))
-        except (OSError, subprocess.SubprocessError, ValueError, csv.Error) as error:
-            gpu_processes = None
-            summary["cleanup_observation"]["gpu_process_observation_error"] = type(error).__name__
-        summary["cleanup_observation"]["gpu_compute_processes"] = gpu_processes
-        child_cleanup = summary.get("child_cleanup", {})
-        identities = summary.get("experiment", {}).get("worker_runtime_identity", {})
-        worker_groups = {row.get("pgid") for row in identities.values()
-                         if isinstance(row, dict) and type(row.get("pgid")) is int and row["pgid"] > 1}
-        summary["cleanup"] = {
-            "status": "complete" if (
-                child.returncode == 0 and members is not None
-                and all(not pids for pids in members.values())
-                and gpu_processes == []
-                and child_cleanup.get("lifecycle_pins") == 0
-                and child_cleanup.get("lifecycle_lock_released") is True
-                and child_cleanup.get("quarantined_workers") == []
-                and child_cleanup.get("cleanup_failed_workers") == []
-                and all(not members.get(group, [None]) for group in worker_groups)
-                and not members.get(child.pid, [None])
-            ) else "unknown",
-            "gateway_process_group_gone": bool(members is not None and not members.get(child.pid)),
-            "worker_process_groups_gone": bool(members is not None and all(
-                not members.get(group) for group in worker_groups)),
-            "gpu_compute_processes": gpu_processes,
-            "lifecycle_pins": child_cleanup.get("lifecycle_pins"),
-            "lifecycle_lock_released": child_cleanup.get("lifecycle_lock_released"),
-            "quarantined_workers": child_cleanup.get("quarantined_workers"),
-            "cleanup_failed_workers": child_cleanup.get("cleanup_failed_workers"),
-        }
+        observe_cleanup()
         if summary["cleanup"]["status"] == "complete":
             summary["status"] = "pending"
         checkpoint()
@@ -243,13 +242,19 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             summary["runner_requested_child_stop"] = True
             try:
                 from src.vllm_engine import stop_process_group
-                stop_process_group(child)
+                summary["child_stop"] = stop_process_group(child)
             except BaseException as stop_error:
                 summary["child_stop_error"] = type(stop_error).__name__
             try:
                 child.wait(timeout=min(15, max(0.1, deadline - time.monotonic())))
             except BaseException as wait_error:
                 summary["child_wait_error"] = type(wait_error).__name__
+        if child is not None and child.poll() is not None:
+            try:
+                summary["gateway_child"]["exit_code"] = child.returncode
+                observe_cleanup()
+            except BaseException as observation_error:
+                summary["cleanup"] = {"status": "unknown", "error": type(observation_error).__name__}
         try:
             checkpoint()
         except BaseException as persist_error:
@@ -259,7 +264,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         if child is not None and child.poll() is None:
             try:
                 from src.vllm_engine import stop_process_group
-                stop_process_group(child)
+                summary["child_stop"] = stop_process_group(child)
                 child.wait(timeout=15)
             except BaseException as error:
                 summary.setdefault("cleanup", {})["status"] = "unknown"
@@ -327,7 +332,12 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
     remote_error = None
     try:
         received = validate.remote(scenario, sha, static.source_bundle_hash())
-        if not isinstance(received, dict):
+        if (not isinstance(received, dict)
+                or not isinstance(received.get("run_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9-]+", received["run_id"])
+                or not isinstance(received.get("checks"), dict)
+                or not isinstance(received.get("cleanup"), dict)
+                or not isinstance(received.get("provider_termination"), dict)):
             raise TypeError("Malformed live-placement result")
         result = received
     except BaseException as error:
@@ -337,8 +347,11 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
         previous_app = static.app
         static.app = app
         try:
-            result["provider_termination"] = static._observe_provider_termination(
+            observed_stop = static._observe_provider_termination(
                 time.monotonic() + LOCAL_PROVIDER_STOP)
+            result["provider_termination"] = (
+                observed_stop if isinstance(observed_stop, dict)
+                else {"status": "unknown", "reason": "MalformedProviderObservation"})
         except BaseException as error:
             result["provider_termination"] = {"status": "unknown", "reason": type(error).__name__}
         finally:

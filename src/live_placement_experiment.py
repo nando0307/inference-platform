@@ -248,6 +248,15 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
         )
         _atomic_json(output / "experiment.json", summary)
 
+    def record_operation(result):
+        summary["operations"].append(result)
+        summary["snapshots"].append({
+            "phase": phase[0], "operation_id": result.get("operation_id"),
+            "observed_at": time.time(), "manager": manager.snapshot(),
+            "lifecycle": manager.lifecycle.snapshot(),
+        })
+        checkpoint()
+
     async def periodic_checkpoint():
         while not stop_traffic.is_set():
             try:
@@ -450,8 +459,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     add_result = await executor.execute_live(
                         "B", adapter, operation_id="add-small-1",
                         deadline=min(experiment_deadline, loop.time() + 390))
-                    summary["operations"].append(add_result)
-                    checkpoint()
+                    record_operation(add_result)
                     if add_result.get("status") != "succeeded":
                         raise RuntimeError("addition_failed")
                     ready_events = [row for row in evidence.events[op_start:]
@@ -463,8 +471,9 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     identity = manager.runtime_identity.get(("small-1", added_generation))
                     summary["worker_runtime_identity"][f"small-1:{added_generation}"] = identity
                     summary["checks"]["added_replica_ready"] = bool(ready_events and identity
-                        and identity.get("gpu_uuid") == manager.workers["small-1"].definition.gpu_uuid
-                        and identity.get("cuda_ordinal") == manager.workers["small-1"].definition.cuda_device)
+                        and manager.workers["small-1"].definition.cuda_device == 1
+                        and identity.get("gpu_uuid") == catalog.hosts["local"].gpu_uuids[1]
+                        and identity.get("cuda_ordinal") == 0)
                     summary["checks"]["no_precommit_admission"] = bool(commit_events) and not any(
                         row.get("event") in {"queued", "admitted"}
                         and row.get("worker") == "small-1"
@@ -485,19 +494,23 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
 
                     def observe_probe(event):
                         original_observer(event)
-                        if (probe["drain_task"] is not None or event.get("event") != "queued"
-                                or event.get("model") != MODEL_IDS["small"]):
+                        if event.get("model") != MODEL_IDS["small"]:
                             return
                         selected_worker = event.get("worker")
-                        if selected_worker == "small-0" and probe["replica_task"] is None:
+                        if (event.get("event") == "queued" and selected_worker == "small-0"
+                                and probe["replica_task"] is None):
                             continuity_allowed.clear()
                             # The selected primary is now in-flight. One additional request makes
                             # least-inflight prefer small-1 without changing the routing policy.
                             probe["replica_task"] = loop.create_task(
                                 completion("B-attribution-probe", "small"),
                                 name="live-placement-replica-attribution")
-                        elif selected_worker == "small-1":
+                        elif (event.get("event") == "queued" and selected_worker == "small-1"
+                              and probe["request_id"] is None):
                             probe["request_id"] = event.get("request_id")
+                        elif (event.get("event") == "admitted" and selected_worker == "small-1"
+                              and event.get("request_id") == probe["request_id"]
+                              and probe["drain_task"] is None):
                             phase[0] = "B-to-D-drain-overlap"
                             probe["drain_task"] = loop.create_task(executor.execute_live(
                                 "D", adapter, operation_id="remove-small-1",
@@ -528,27 +541,31 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             deadline=min(experiment_deadline, loop.time() + 210))
                     else:
                         remove_result = await probe["drain_task"]
+                    record_operation(remove_result)
                     try:
                         if probe["replica_task"] is not None:
                             await probe["replica_task"]
                     finally:
                         continuity_allowed.set()
-                    summary["operations"].append(remove_result)
-                    checkpoint()
                     summary["observed_placements"].append(manager.active_placement)
                     drain_start = next((row for row in evidence.events
                                         if row.get("event") == "placement_drain_started"
                                         and row.get("operation_id") == "remove-small-1"), None)
+                    admitted = next((row for row in evidence.events
+                        if row.get("event") == "admitted"
+                        and row.get("worker") == "small-1"
+                        and row.get("request_id") == probe["request_id"]), None)
                     overlap_release = next((row for row in evidence.events
                         if row.get("event") == "released"
                         and row.get("request_id") == probe["request_id"]), None)
                     summary["checks"]["drain_overlap_completed"] = bool(
-                        probe["request_id"] and drain_start and overlap_release
+                        admitted and drain_start and overlap_release
+                        and admitted["timestamp"] < drain_start["timestamp"]
                         and drain_start.get("pins", 0) > 0
-                        and overlap_release.get("timestamp", 0) > drain_start.get("timestamp", float("inf"))
+                        and overlap_release.get("timestamp", 0) > drain_start["timestamp"]
                         and overlap_release.get("outcome") == "completed")
                     summary["checks"]["no_admission_after_drain"] = bool(drain_start) and not any(
-                        row.get("event") == "queued"
+                        row.get("event") == "admitted"
                         and row.get("worker") == "small-1"
                         and row.get("timestamp", 0) > drain_start["timestamp"]
                         for row in evidence.events)
@@ -599,8 +616,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             deadline=min(experiment_deadline, loop.time() + 390))
                     finally:
                         manager.commit_placement = original_commit
-                    summary["operations"].append(compensation)
-                    checkpoint()
+                    record_operation(compensation)
                     journal = json.loads(adapter._journal.read_text(encoding="utf-8"))
                     added_generation = int(journal["generation"])
                     lifecycle_after = manager.lifecycle.snapshot()["workers"]["small-1"]

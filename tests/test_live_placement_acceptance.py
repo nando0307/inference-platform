@@ -37,6 +37,9 @@ def free_port():
 
 
 class CpuEngine:
+    fixture_processes = {}
+    fixture_revisions = {}
+
     def __init__(self, definition):
         self.definition = definition
         self.base_url = definition.endpoint
@@ -53,6 +56,17 @@ class CpuEngine:
     async def stop(self):
         self.model = None
         self.alive = False
+
+    def runtime_evidence(self, worker, generation):
+        process = self.fixture_processes[worker.id]
+        return {
+            "worker_id": worker.id, "revision": self.fixture_revisions[worker.model],
+            "nonce": f"cpu-fixture-{worker.id}-{generation}",
+            "gpu_uuid": worker.gpu_uuid, "cuda_ordinal": 0,
+            "visible_device_count": 1, "pid": process.pid, "ppid": os.getpid(),
+            "pgid": process.pid, "start_ticks": 1, "source": "cpu_fixture",
+            "process_ancestry": [{"pid": process.pid, "ppid": os.getpid(), "pgid": process.pid}],
+        }
 
     async def prepare(self, model, messages, max_tokens):
         return {
@@ -99,6 +113,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 endpoints.setdefault(worker.id, f"http://127.0.0.1:{free_port()}")
         fixture_tokens = {worker_id: f"fixture-service-token-{worker_id}"
                           for worker_id in endpoints}
+        self.fixture_processes = {}
         for worker_id, endpoint in endpoints.items():
             config = next(config for config in configs.values()
                           if any(row.id == worker_id for row in config.workers))
@@ -123,6 +138,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
             self.workers.append(process)
+            self.fixture_processes[worker_id] = process
             self.event_files[worker_id] = event_file
             await self.assert_worker_ready(endpoint, worker.model)
         rewritten = {}
@@ -154,6 +170,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         actual_create_app = __import__("src.model_router", fromlist=["create_app"]).create_app
         real_adapter_init = LivePlacementAdapter.__init__
         real_verify = MultiWorkerManager._verify_replica_identity
+        CpuEngine.fixture_processes = self.fixture_processes
+        CpuEngine.fixture_revisions = {
+            model.id: model.revision for model in self.configs["D"].models.values()}
 
         def verify_with_fault(manager, worker, generation, evidence_launch, verifier=None):
             real_verify(manager, worker, generation, evidence_launch, verifier)
@@ -170,16 +189,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             return actual_create_app(worker_engine_factory=CpuEngine, **kwargs)
 
         def adapter_with_fixture_identity(instance, manager, configs, **kwargs):
-            kwargs["runtime_evidence_verifier"] = lambda worker, generation: {
-                "worker_id": worker.id, "revision": worker.model_revision if hasattr(worker, "model_revision")
-                    else next(model.revision for model in configs["D"].models.values()
-                              if model.id == worker.model),
-                "nonce": f"cpu-fixture-{worker.id}-{generation}",
-                "gpu_uuid": worker.gpu_uuid, "cuda_ordinal": worker.cuda_device,
-                "visible_device_count": 1, "pid": os.getpid(), "ppid": os.getppid(),
-                "pgid": os.getpgrp(), "start_ticks": 1, "source": "cpu_fixture",
-                "process_ancestry": [],
-            }
+            kwargs["runtime_evidence_verifier"] = lambda worker, generation: (
+                CpuEngine(worker).runtime_evidence(worker, generation))
             real_adapter_init(instance, manager, configs, **kwargs)
 
         port = free_port()
@@ -206,6 +217,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "queued" and row.get("worker") == "small-1"
                     and collector.phase() == "B-attribution-probe"):
                 self.probe_release.write_text("1", encoding="ascii")
+            if (row.get("event") == "admitted" and row.get("worker") == "small-1"
+                    and collector.phase() == "B-attribution-probe"):
                 self.drain_pending.write_text("1", encoding="ascii")
             if row.get("event") == "placement_drain_started" and row.get("operation_id") == "remove-small-1":
                 self.drain_release.write_text("1", encoding="ascii")
@@ -245,7 +258,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_pending.write_text("1", encoding="ascii")
                 elif row.get("worker") == "small-1":
                     self.probe_release.write_text("1", encoding="ascii")
-                    self.drain_pending.write_text("1", encoding="ascii")
+            if (row.get("event") == "admitted" and row.get("worker") == "small-1"
+                    and collector.phase() == "B-attribution-probe"):
+                self.drain_pending.write_text("1", encoding="ascii")
             if (row.get("event") == "placement_drain_started"
                     and row.get("operation_id") == "remove-small-1"):
                 draining.set()
