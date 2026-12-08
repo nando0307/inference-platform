@@ -251,7 +251,7 @@ class CapacityCalibrationTests(unittest.TestCase):
             async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
                 return await _step(
                     client, "http://calibration.invalid", SMALL_MODEL,
-                    [{"role": "user", "content": "test"}], 2, 100, 0.02,
+                    [{"role": "user", "content": "test"}], 2, 2, 0.75,
                     max_inflight=1, max_pending=2, timeout_s=1, slo_ms=1000,
                     temperature=0, top_p=1,
                 )
@@ -499,9 +499,11 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(summary["successful_output_tokens_per_second"], 2)
         self.assertEqual(summary["slo_goodput_rps"], 0)
         self.assertEqual(summary["goodput_fraction"], 0)
-        for name in ("latency_ms", "offered_to_completion_ms", "scheduled_to_completion_ms"):
+        expected_max = {"latency_ms": 80, "offered_to_completion_ms": 580,
+                        "scheduled_to_completion_ms": 800}
+        for name, maximum in expected_max.items():
             self.assertEqual(summary[name]["n"], 1)
-            self.assertEqual(summary[name]["max"], 80)
+            self.assertEqual(summary[name]["max"], maximum)
 
     def test_slo_includes_completion_exactly_at_the_configured_boundary(self):
         row = {"status": "success", "e2e_ms": 50, "offered_to_completion_ms": 90,
