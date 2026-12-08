@@ -141,10 +141,10 @@ completed with cleared GPU processes.
 
 | Field | Status |
 |---|---|
-| Implementation status | JSON and validated incremental SSE paths implemented as an opt-in Rust HTTP gateway; Python remains the default |
-| Automated acceptance status | Parser tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance pass locally; final Linux CI pending |
-| Verified commit | Pending final pushed-head verification |
-| PR | Pending publication |
+| Implementation status | JSON and validated incremental SSE paths merged as an opt-in Rust HTTP gateway; Python remains the default |
+| Automated acceptance status | Parser tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance passed; merged in PRs #27 and #28 |
+| Verified commits | PR #27: `bbed6be92f28c953140066036183655a744f7228`; PR #28: `7819bd2abf38d225b2cc93c4fb1ca4e313516b48` |
+| PRs | [#27](https://github.com/nando0307/inference-platform/pull/27) and [#28](https://github.com/nando0307/inference-platform/pull/28), merged |
 | GPU validation status | Not run; the tests use controlled CPU HTTP workers |
 | Performance measurement status | Not measured; this work makes no performance or production-readiness claim |
 
