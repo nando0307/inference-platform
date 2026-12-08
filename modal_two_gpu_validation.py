@@ -744,7 +744,7 @@ def _assess_calibration_artifact(payload, model, config_path):
             or sample.get("http_status") != 200
             or not isinstance(sample.get("response_id"), str)
             or not sample["response_id"].startswith("chatcmpl-")
-            or sample.get("finish_reason") not in {"stop", "length"}
+            or sample.get("finish_reason") not in ("stop", "length")
             or type(sample.get("prompt_tokens")) is not int or sample["prompt_tokens"] < 0
             or type(sample.get("completion_tokens")) is not int
             or not 0 <= sample["completion_tokens"] <= 32
@@ -785,7 +785,7 @@ def _assess_calibration_artifact(payload, model, config_path):
                        or not 0 <= row["completion_tokens"] <= 32
                        or type(row.get("total_tokens")) is not int
                        or row["total_tokens"] != row["prompt_tokens"] + row["completion_tokens"]
-                       or row.get("finish_reason") not in {"stop", "length"}
+                       or row.get("finish_reason") not in ("stop", "length")
                        or (row.get("finish_reason") == "length" and row["completion_tokens"] != 32)
                        for row in step.get("rows", []))):
             reasons.append(f"rate_step_{index + 1}_not_all_valid")

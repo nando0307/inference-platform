@@ -515,6 +515,26 @@ class CapacityCalibrationTests(unittest.TestCase):
         self.assertEqual(summary["slo_goodput_rps"], 1)
         self.assertEqual(summary["latency_ms"]["n"], 1)
 
+    def test_unhashable_finish_reason_is_recorded_without_stalling_queue(self):
+        async def run(finish):
+            async def handler(_request):
+                return completion_response("test-model", finish=finish)
+
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                return await _step(
+                    client, "http://calibration.invalid", "test-model",
+                    [{"role": "user", "content": "test"}], 2, 100, 0.02,
+                    max_inflight=1, max_pending=1, timeout_s=1, slo_ms=1000,
+                    temperature=0, top_p=1,
+                )
+
+        for finish in ([], {}):
+            with self.subTest(finish=finish):
+                rows = asyncio.run(asyncio.wait_for(run(finish), 1))["rows"]
+                self.assertEqual(len(rows), 2)
+                self.assertTrue(all(row["status"] == "error" for row in rows))
+                self.assertTrue(all(row["error_code"] == "invalid_finish_reason" for row in rows))
+
     def test_malformed_usage_is_recorded_without_stalling_queue(self):
         async def handler(request):
             return httpx.Response(200, json={"model": "test-model", "usage": None},

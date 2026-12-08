@@ -185,7 +185,7 @@ def _validate_json_completion(payload, record, response):
         or choice["index"] != 0
     ):
         raise ValueError("invalid_choice")
-    if choice.get("finish_reason") not in {"stop", "length"}:
+    if choice.get("finish_reason") not in ("stop", "length"):
         raise ValueError("invalid_finish_reason")
     message = choice.get("message")
     if (

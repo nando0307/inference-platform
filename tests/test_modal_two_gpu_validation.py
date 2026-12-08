@@ -382,6 +382,15 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
         self.assertTrue(accepted["valid"])
         self.assertEqual(accepted["completed_requests"], 21)
 
+        payload["warmups"][0]["finish_reason"] = []
+        self.assertIn("warmup_validation_failed",
+                      runner._assess_calibration_artifact(payload, model, config)["reasons"])
+        payload["warmups"][0]["finish_reason"] = "stop"
+        payload["steps"][0]["rows"][0]["finish_reason"] = {}
+        self.assertIn("rate_step_1_not_all_valid",
+                      runner._assess_calibration_artifact(payload, model, config)["reasons"])
+        payload["steps"][0]["rows"][0]["finish_reason"] = "stop"
+
         payload["steps"][1]["rows"][0]["status"] = "error"
         rejected = runner._assess_calibration_artifact(payload, model, config)
         self.assertTrue(rejected["complete"])
