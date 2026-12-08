@@ -14,10 +14,10 @@ Proceed independently with routine engineering, repair, verification, independen
 | Placement executor | Merged #19 | Simulated execution; no hardware claim |
 | Static two-T4 serving | Merged #20 | A-D operator evidence on recorded commits; fresh D protocol run on 2026-12-04 |
 | Live placement adapter | Merged #21 | D/B round-trip and injected activation compensation completed on historical commit 7852be0; recovered summaries linked in evidence index. Later-head acceptance and adaptive benchmarking remain separate |
-| Capacity calibration | CLI merged #22; Modal runner maintenance pending | Low-rate D run completed; see performance evidence index |
+| Capacity calibration | CLI merged #22; D runner merged #23; correctness maintenance in progress | Historical low-rate D evidence remains unchanged; no new GPU run is part of this maintenance |
 | Rust HTTP gateway | Implemented on `feat/rust-gateway-http`; Python remains the default | See the [gateway status and evidence](performance-evidence.md#rust-http-gateway-implementation-status---2026-12-05) |
 | Rust gateway streaming | Implemented on `feat/rust-gateway-streaming`; Python remains the default | HTTP/1.1 chunked subprocess tests cover incremental delivery, terminal acknowledgement ordering, truncation, malformed output, idle streams, and client disconnect. Final PR/CI status is tracked in the evidence index |
-| Rust gateway benchmarks | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default | PR #29 remains open. A complete operator-run matched T4 comparison completed on source `d7aab74`; see the [benchmark evidence](performance-evidence.md#python-and-rust-gateway-comparison---completed-t4-run-2026-12-07). Results are descriptive and do not establish a general winner |
+| Rust gateway benchmarks | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default | PR #29 merged. A complete operator-run matched T4 comparison completed on source `d7aab74`; see the [benchmark evidence](performance-evidence.md#python-and-rust-gateway-comparison---completed-t4-run-2026-12-07). Results are descriptive and do not establish a general winner |
 | Continuous batching | Implemented through vLLM | T4 experimental evidence; no custom scheduler claim |
 | KV-cache behavior | Research implemented | Production-style manager remains open |
 | Adaptive placement | Planner/simulator implemented | Matched adaptive hardware benchmarks remain open |

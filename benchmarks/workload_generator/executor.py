@@ -3,6 +3,7 @@
 import asyncio
 import codecs
 import json
+import math
 from pathlib import Path
 from time import perf_counter
 
@@ -118,7 +119,14 @@ def _strict_json(raw):
     def constant(_value):
         raise ValueError("nonfinite_json_number")
 
-    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite_json_number")
+        return number
+
+    return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant,
+                      parse_float=finite_float)
 
 
 def _integer(value):
@@ -177,7 +185,7 @@ def _validate_json_completion(payload, record, response):
         or choice["index"] != 0
     ):
         raise ValueError("invalid_choice")
-    if choice.get("finish_reason") not in {"stop", "length"}:
+    if choice.get("finish_reason") not in ("stop", "length"):
         raise ValueError("invalid_finish_reason")
     message = choice.get("message")
     if (
