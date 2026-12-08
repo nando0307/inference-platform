@@ -313,8 +313,12 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     payload = {"model": model_id,
                                "messages": [{"role": "user", "content": "Say hello"}],
                                "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False}
+                    request_deadline = min(
+                        experiment_deadline,
+                        asyncio.get_running_loop().time() + REQUEST_TIMEOUT_S,
+                    )
                     try:
-                        remaining = min(REQUEST_TIMEOUT_S, experiment_deadline - asyncio.get_running_loop().time())
+                        remaining = request_deadline - asyncio.get_running_loop().time()
                         if remaining <= 0:
                             raise TimeoutError("request deadline")
                         async with asyncio.timeout(remaining):
@@ -356,7 +360,21 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     row["duration_ms"] = (row["completed_at_monotonic"] - sent_at) * 1000
                     request_id = row.get("request_id")
                     if request_id:
+                        terminal = await evidence.wait_for(
+                            lambda: any(item.get("event") in {"released", "canceled"}
+                                        for item in evidence.event_rows(request_id)),
+                            request_deadline,
+                        )
                         request_events = evidence.event_rows(request_id)
+                        terminal_event = next((item for item in reversed(request_events)
+                                               if item.get("event") in {"released", "canceled"}), None)
+                        if not terminal:
+                            row["outcome"] = "failed"
+                            row["error_code"] = "terminal_manager_event_missing"
+                        elif (terminal_event.get("event") != "released"
+                              or terminal_event.get("outcome") != "completed"):
+                            row["outcome"] = "failed"
+                            row["error_code"] = terminal_event.get("error_code") or "manager_completion_failed"
                         reservation = next((item for item in request_events
                                             if item.get("event") == "queued"), None)
                         if reservation is not None:
@@ -380,9 +398,13 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
 
                 await warmups()
                 initial_snapshot = await inspect_snapshot("initial-D")
+                initial_gpu_zero = catalog.hosts["local"].gpu_uuids[0]
                 summary["checks"]["initial_D"] = (
                     manager.active_placement == "D"
                     and manager.active_worker_ids == {"small-0", "large-0"}
+                    and all(manager.workers[worker_id].definition.cuda_device == 0
+                            and manager.workers[worker_id].definition.gpu_uuid == initial_gpu_zero
+                            for worker_id in ("small-0", "large-0"))
                     and manager.workers["small-1"].state == "stopped"
                     and initial_snapshot["http"]["health"]["status"] == 200
                     and initial_snapshot["http"]["ready"]["status"] == 200
@@ -421,6 +443,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         "B", adapter, operation_id="add-small-1",
                         deadline=min(experiment_deadline, loop.time() + 390))
                     summary["operations"].append(add_result)
+                    checkpoint()
                     if add_result.get("status") != "succeeded":
                         raise RuntimeError("addition_failed")
                     ready_events = [row for row in evidence.events[op_start:]
@@ -497,6 +520,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     if probe["replica_task"] is not None:
                         await probe["replica_task"]
                     summary["operations"].append(remove_result)
+                    checkpoint()
                     summary["observed_placements"].append(manager.active_placement)
                     drain_start = next((row for row in evidence.events
                                         if row.get("event") == "placement_drain_started"
@@ -562,6 +586,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     finally:
                         manager.commit_placement = original_commit
                     summary["operations"].append(compensation)
+                    checkpoint()
                     journal = json.loads(adapter._journal.read_text(encoding="utf-8"))
                     added_generation = int(journal["generation"])
                     lifecycle_after = manager.lifecycle.snapshot()["workers"]["small-1"]

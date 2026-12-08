@@ -92,6 +92,8 @@ class Handler(BaseHTTPRequestHandler):
             completion["id"] = "chatcmpl-wrong"
         elif mode == "invalid_usage":
             completion["usage"]["total_tokens"] = 9
+        elif mode == "invalid_finish":
+            completion["choices"][0]["finish_reason"] = "tool_calls"
         elif mode == "oversized":
             completion["choices"][0]["message"]["content"] = "x" * (1024 * 1024 + 8)
         if mode == "duplicate_key":

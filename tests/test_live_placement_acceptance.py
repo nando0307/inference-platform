@@ -230,7 +230,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                              for row in worker_events))
 
     async def test_malformed_gateway_completions_fail_acceptance_and_keep_diagnostics(self):
-        for mode in ("wrong_model", "wrong_identity", "invalid_usage", "oversized", "truncated"):
+        for mode in ("wrong_model", "wrong_identity", "invalid_usage", "invalid_finish",
+                     "duplicate_key", "oversized", "truncated"):
             with self.subTest(mode=mode):
                 summary = await self.run_experiment("round-trip", mode=mode)
                 self.assertEqual(summary["status"], "incomplete")
