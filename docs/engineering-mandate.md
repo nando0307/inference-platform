@@ -1,6 +1,6 @@
 # Autonomous Engineering and Feature Delivery Mandate
 
-Updated 2026-12-07. This repository-owned mandate records Captain's standing instructions. Earlier external contracts were not recovered from repository files or Git history; protocol design uses the approved contract-first fallback.
+Updated 2026-12-08. This repository-owned mandate records Captain's standing instructions. Earlier external contracts were not recovered from repository files or Git history; protocol design uses the approved contract-first fallback.
 
 ## Delivery authority
 
@@ -14,7 +14,7 @@ Proceed independently with routine engineering, repair, verification, independen
 | Placement executor | Merged #19 | Simulated execution; no hardware claim |
 | Static two-T4 serving | Merged #20 | A-D operator evidence on recorded commits; fresh D protocol run on 2026-12-04 |
 | Live placement adapter | Merged #21 | D/B round-trip and injected activation compensation completed on historical commit 7852be0; recovered summaries linked in evidence index. Later-head acceptance and adaptive benchmarking remain separate |
-| Capacity calibration | CLI merged #22; D runner merged #23; correctness maintenance in progress | Historical low-rate D evidence remains unchanged; no new GPU run is part of this maintenance |
+| Capacity calibration | CLI merged #22; D runner merged #23; correctness maintenance merged #30 | Historical low-rate D evidence remains unchanged; no new GPU run or performance measurement was part of PR #30 |
 | Rust HTTP gateway | Implemented on `feat/rust-gateway-http`; Python remains the default | See the [gateway status and evidence](performance-evidence.md#rust-http-gateway-implementation-status---2026-12-05) |
 | Rust gateway streaming | Implemented on `feat/rust-gateway-streaming`; Python remains the default | HTTP/1.1 chunked subprocess tests cover incremental delivery, terminal acknowledgement ordering, truncation, malformed output, idle streams, and client disconnect. Final PR/CI status is tracked in the evidence index |
 | Rust gateway benchmarks | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default | PR #29 merged. A complete operator-run matched T4 comparison completed on source `d7aab74`; see the [benchmark evidence](performance-evidence.md#python-and-rust-gateway-comparison---completed-t4-run-2026-12-07). Results are descriptive and do not establish a general winner |
@@ -24,7 +24,7 @@ Proceed independently with routine engineering, repair, verification, independen
 
 ## Ordered shipments
 
-Calibration maintenance is separate from gateway work. Then deliver feat/gateway-control-protocol, feat/gateway-control-integration, feat/rust-gateway-http, feat/rust-gateway-streaming, feat/rust-gateway-benchmarks. Check actual prerequisite merges before dependent implementation; do not merge prerequisites yourself. Contract drafting may proceed independently of calibration maintenance. If original contracts cannot be recovered, publish the reviewed protocol specification first and wait for Captain's merge before integration.
+Capacity calibration correctness maintenance is merged as PR #30. The gateway control protocol, integration, Rust HTTP gateway, streaming, and benchmark shipments are merged as PRs #26-#29. These shipments are complete; subsequent work is listed below. Keep hardware validation separate from implementation and obtain explicit allocation authorization before each paid experiment.
 
 Python retains process and GPU lifecycle authority. Preserve owner epochs/fences, generation pins, dispatch authorization, uncertain-request retention until verified completion or generation retirement, bounded admission, process ownership and cleanup proof. Admission closure during placement drain must allow accepted work to finish. No automatic replay of uncertain dispatch.
 
