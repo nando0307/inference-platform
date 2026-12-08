@@ -1,6 +1,7 @@
 """Real TCP acceptance tests for the live-placement experiment runner."""
 
 import asyncio
+import io
 import json
 import os
 import signal
@@ -16,7 +17,7 @@ from unittest.mock import patch
 import httpx
 
 from src.live_placement_adapter import catalog_config, LivePlacementAdapter
-from src.live_placement_experiment import Evidence, experiment, validate_public_completion
+from src.live_placement_experiment import Evidence, experiment, main, validate_public_completion
 from src.serving_config import load_config
 from src.worker_manager import MultiWorkerManager
 
@@ -144,7 +145,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.02)
         raise AssertionError(f"controlled worker did not start: {endpoint}")
 
-    async def run_experiment(self, scenario, mode="valid"):
+    async def run_experiment(self, scenario, mode="valid", *, identity_fault=None):
         self.mode_file.write_text(mode, encoding="utf-8")
         catalog, _ = catalog_config(self.configs, "D")
         order = [worker.id for worker in catalog.workers]
@@ -152,6 +153,18 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         tokens = iter([*credentials, "fixture-public-api-token"])
         actual_create_app = __import__("src.model_router", fromlist=["create_app"]).create_app
         real_adapter_init = LivePlacementAdapter.__init__
+        real_verify = MultiWorkerManager._verify_replica_identity
+
+        def verify_with_fault(manager, worker, generation, evidence_launch, verifier=None):
+            real_verify(manager, worker, generation, evidence_launch, verifier)
+            if worker.definition.id == "small-0" and identity_fault:
+                identity = manager.runtime_identity[(worker.definition.id, generation)]
+                if identity_fault == "missing":
+                    del manager.runtime_identity[(worker.definition.id, generation)]
+                elif identity_fault == "ordinal":
+                    identity["cuda_ordinal"] = 1
+                else:
+                    identity["gpu_uuid"] = self.configs["D"].hosts["local"].gpu_uuids[1]
 
         def create_with_cpu_engines(**kwargs):
             return actual_create_app(worker_engine_factory=CpuEngine, **kwargs)
@@ -175,6 +188,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch("src.live_placement_adapter.LivePlacementAdapter.__init__", new=adapter_with_fixture_identity), \
              patch("src.live_placement_adapter.sys.platform", "linux"), \
              patch.object(MultiWorkerManager, "_nvml_sample", lambda _manager, _uuid: dict(GPU_ROWS)), \
+             patch.object(MultiWorkerManager, "_verify_replica_identity", new=verify_with_fault), \
              patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
@@ -187,10 +201,10 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         def record_barriers(collector, row):
             original(collector, row)
             if (row.get("event") == "queued" and row.get("worker") == "small-0"
-                    and row.get("experiment_phase") == "B-attribution-probe"):
+                    and collector.phase() == "B-attribution-probe"):
                 self.probe_pending.write_text("1", encoding="ascii")
             if (row.get("event") == "queued" and row.get("worker") == "small-1"
-                    and row.get("experiment_phase") == "B-attribution-probe"):
+                    and collector.phase() == "B-attribution-probe"):
                 self.probe_release.write_text("1", encoding="ascii")
                 self.drain_pending.write_text("1", encoding="ascii")
             if row.get("event") == "placement_drain_started" and row.get("operation_id") == "remove-small-1":
@@ -215,6 +229,38 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["authorized"] for row in completions))
         self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
         self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
+
+    async def test_probe_holds_continuity_until_draining_request_finishes(self):
+        original = Evidence.observe_event
+        draining = asyncio.Event()
+        probe_queues = []
+
+        def hold_drain(collector, row):
+            original(collector, row)
+            if row.get("event") == "queued" and row.get("model") == (
+                    "Qwen/Qwen2.5-0.5B-Instruct") and collector.phase() in (
+                    "B-attribution-probe", "B-to-D-drain-overlap"):
+                probe_queues.append(row)
+                if row.get("worker") == "small-0":
+                    self.probe_pending.write_text("1", encoding="ascii")
+                elif row.get("worker") == "small-1":
+                    self.probe_release.write_text("1", encoding="ascii")
+                    self.drain_pending.write_text("1", encoding="ascii")
+            if (row.get("event") == "placement_drain_started"
+                    and row.get("operation_id") == "remove-small-1"):
+                draining.set()
+
+        with patch.object(Evidence, "observe_event", new=hold_drain):
+            run = asyncio.create_task(self.run_experiment("round-trip", "held-probe"))
+            try:
+                await asyncio.wait_for(draining.wait(), 20)
+                await asyncio.sleep(1.2)
+                self.assertLessEqual(len(probe_queues), 2)
+            finally:
+                self.drain_release.write_text("1", encoding="ascii")
+            summary = await run
+        self.assertEqual(summary["status"], "pending", summary.get("failure"))
+        self.assertEqual(len(probe_queues), 2)
 
     async def test_real_tcp_compensation_is_typed_and_never_serves_added_worker(self):
         summary = await self.run_experiment("compensation")
@@ -245,6 +291,66 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "duplicate_json_key"):
             validate_public_completion(raw, status=200, content_type="application/json",
                 request_id="0123456789abcdef0123456789abcdef", model="m")
+
+    async def test_child_cpu_preflight_never_starts_a_gateway(self):
+        for scenario in ("round-trip", "compensation"):
+            arguments = ["live-placement", "--config-b", str(ROOT / "configs/serving-b.json"),
+                         "--config-d", str(ROOT / "configs/serving-d.json"),
+                         "--scenario", scenario, "--preflight"]
+            output = io.StringIO()
+            with patch("sys.argv", arguments), patch("sys.stdout", output), \
+                 patch("src.live_placement_experiment.create_app",
+                       side_effect=AssertionError("preflight started gateway")):
+                main()
+            self.assertEqual(json.loads(output.getvalue())["scenario"], scenario)
+
+    async def test_evidence_failure_still_shuts_down_gateway_and_workers(self):
+        original_shutdown = MultiWorkerManager.shutdown
+        stopped = []
+
+        async def record_shutdown(manager):
+            try:
+                return await original_shutdown(manager)
+            finally:
+                stopped.append(True)
+
+        with patch("src.live_placement_experiment._atomic_json",
+                   side_effect=OSError("fixture disk full")), \
+             patch.object(MultiWorkerManager, "shutdown", new=record_shutdown):
+            summary = await self.run_experiment("compensation", "disk-full")
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertEqual(summary["failure"]["code"], "evidence_persistence_failed")
+        self.assertTrue(stopped)
+        self.assertEqual(summary["cleanup"]["status"], "complete")
+
+    async def test_initial_d_requires_observed_retained_runtime_identity(self):
+        for fault in ("ordinal", "uuid", "missing"):
+            with self.subTest(fault=fault):
+                summary = await self.run_experiment("compensation", f"identity-{fault}",
+                                                    identity_fault=fault)
+                self.assertEqual(summary["status"], "incomplete")
+                self.assertIs(summary["checks"]["initial_D"], False)
+                self.assertFalse(summary["operations"])
+
+    async def test_unattributed_and_overflowed_requests_fail_experiment(self):
+        original = Evidence.observe_event
+        for failure in ("unattributed", "event_overflow", "request_overflow"):
+            with self.subTest(failure=failure):
+                def altered(collector, row):
+                    if failure == "unattributed" and row.get("event") == "queued":
+                        return
+                    original(collector, row)
+                with patch.object(Evidence, "observe_event", new=altered), \
+                     patch("src.live_placement_experiment.EVENT_LIMIT",
+                           1 if failure == "event_overflow" else 16384), \
+                     patch("src.live_placement_experiment.REQUEST_LIMIT",
+                           1 if failure == "request_overflow" else 4096):
+                    summary = await self.run_experiment("compensation", failure)
+                self.assertEqual(summary["status"], "incomplete")
+                if failure == "unattributed":
+                    self.assertTrue(any("worker" not in row for row in summary["request_rows"]))
+                else:
+                    self.assertTrue(summary["evidence_bounds"][failure])
 
     async def test_evidence_collector_marks_request_and_event_overflow(self):
         collector = Evidence()

@@ -9,7 +9,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from src.live_placement_experiment import REQUIRED_CHECKS
+ROUND_TRIP_CHECKS = {
+    "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
+    "B_membership", "added_replica_served", "drain_overlap_completed",
+    "no_admission_after_drain", "added_generation_retired_once", "retained_identities",
+    "restored_D", "all_requests_valid", "evidence_within_bounds", "cleanup_complete",
+}
+COMPENSATION_CHECKS = {
+    "initial_D", "warmups_valid", "failure_injected_after_readiness",
+    "activation_not_committed", "executor_rolled_back", "journal_rolled_back",
+    "fresh_D_after_compensation", "added_replica_never_served",
+    "added_generation_retired_once", "retained_identities", "restored_D",
+    "all_requests_valid", "evidence_within_bounds", "cleanup_complete",
+}
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,15 +81,84 @@ class ModalLivePlacementTests(unittest.TestCase):
         self.assertEqual(result["status"], "incomplete")
         self.assertEqual(checkpoints, 3)
 
-        valid_checks = {name: True for name in REQUIRED_CHECKS["round-trip"]}
-        self.assertTrue(module._required_checks_passed({
-            "scenario": "round-trip", "checks": valid_checks}))
-        self.assertFalse(module._required_checks_passed({
-            "scenario": "round-trip", "checks": {}}))
-        invalid_checks = dict(valid_checks)
-        invalid_checks["cleanup_complete"] = "true"
-        self.assertFalse(module._required_checks_passed({
-            "scenario": "round-trip", "checks": invalid_checks}))
+        for scenario, required in (("round-trip", ROUND_TRIP_CHECKS),
+                                   ("compensation", COMPENSATION_CHECKS)):
+            valid_checks = {name: True for name in required}
+            self.assertTrue(module._required_checks_passed({
+                "scenario": scenario, "checks": valid_checks}))
+            for name in required:
+                invalid_checks = dict(valid_checks)
+                del invalid_checks[name]
+                self.assertFalse(module._required_checks_passed({
+                    "scenario": scenario, "checks": invalid_checks}), name)
+                invalid_checks[name] = "true"
+                self.assertFalse(module._required_checks_passed({
+                    "scenario": scenario, "checks": invalid_checks}), name)
+
+    def test_local_finalization_requires_provider_stop_and_persistence(self):
+        modal = types.ModuleType("modal")
+        modal.App = lambda _name: types.SimpleNamespace(
+            function=lambda **_kwargs: lambda function: function,
+            local_entrypoint=lambda: lambda function: function)
+        static = types.ModuleType("modal_two_gpu_validation")
+        static.image = static.cache_volume = static.result_volume = object()
+        static.ROOT = static.PROJECT_ROOT = ROOT
+        static.app = object()
+        static.RESULT_VOLUME = "cpu-fixture"
+        static.source_bundle_hash = lambda: "fixture-hash"
+        observed = []
+        saved = []
+        static._observe_provider_termination = lambda _deadline: observed.append(True) or {
+            "status": "confirmed"}
+        static._write_local_final_summary = lambda result, _deadline: saved.append(dict(result))
+        spec = importlib.util.spec_from_file_location(
+            "modal_live_placement_finalization_test", ROOT / "modal_live_placement.py")
+        with patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            valid = {name: True for name in ROUND_TRIP_CHECKS}
+            remote = {
+                "scenario": "round-trip", "status": "pending", "checks": valid,
+                "evidence_commit": "committed", "cleanup": {"status": "complete"},
+            }
+            module.validate.remote = Mock(return_value=dict(remote))
+            with patch("subprocess.check_output", return_value="fixture-commit"), \
+                 patch("builtins.input", return_value="RUN-LIVE"), \
+                 patch("sys.stdout", io.StringIO()):
+                module.main(approved_cost="fixture-only")
+                self.assertEqual(saved[-1]["status"], "completed")
+                for defect in ("missing", "string", "provider_stop", "remote_failure", "malformed"):
+                    observed.clear()
+                    faulty = dict(remote)
+                    faulty["checks"] = dict(valid)
+                    if defect == "missing":
+                        del faulty["checks"]["initial_D"]
+                    elif defect == "string":
+                        faulty["checks"]["initial_D"] = "true"
+                    elif defect == "remote_failure":
+                        module.validate.remote = Mock(side_effect=OSError("remote failure"))
+                    elif defect == "malformed":
+                        module.validate.remote = Mock(return_value=None)
+                    if defect not in ("remote_failure", "malformed"):
+                        module.validate.remote = Mock(return_value=faulty)
+                    if defect == "provider_stop":
+                        static._observe_provider_termination = Mock(
+                            side_effect=OSError("provider stop observation failed"))
+                    with self.assertRaises(SystemExit):
+                        module.main(approved_cost="fixture-only")
+                    self.assertEqual(saved[-1]["status"], "incomplete")
+                    if defect == "provider_stop":
+                        static._observe_provider_termination.assert_called_once()
+                    else:
+                        self.assertTrue(observed)
+                    static._observe_provider_termination = lambda _deadline: observed.append(True) or {
+                        "status": "confirmed"}
+                static._write_local_final_summary = Mock(side_effect=OSError("disk full"))
+                module.validate.remote = Mock(return_value=dict(remote))
+                with self.assertRaises(OSError):
+                    module.main(approved_cost="fixture-only")
+                static._write_local_final_summary.assert_called_once()
+                self.assertTrue(observed)
 
     def test_both_preflight_scenarios_do_not_call_modal_remote(self):
         modal = types.ModuleType("modal")

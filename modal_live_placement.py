@@ -326,7 +326,10 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
               "provider_termination": {"status": "unknown"}, "evidence_commit": "unknown"}
     remote_error = None
     try:
-        result = validate.remote(scenario, sha, static.source_bundle_hash())
+        received = validate.remote(scenario, sha, static.source_bundle_hash())
+        if not isinstance(received, dict):
+            raise TypeError("Malformed live-placement result")
+        result = received
     except BaseException as error:
         remote_error = error
         result["failure"] = {"type": type(error).__name__, "code": "remote_invocation_failed"}

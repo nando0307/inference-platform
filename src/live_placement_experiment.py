@@ -236,7 +236,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
     phase = ["startup"]
     evidence = Evidence(lambda: phase[0])
     traffic_task = None
-    cleanup_error = None
     experiment_deadline = asyncio.get_running_loop().time() + budget - 58
 
     def checkpoint():
@@ -402,8 +401,13 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                 summary["checks"]["initial_D"] = (
                     manager.active_placement == "D"
                     and manager.active_worker_ids == {"small-0", "large-0"}
-                    and all(manager.workers[worker_id].definition.cuda_device == 0
+                    and all(manager.workers[worker_id].state == "ready"
+                            and manager.workers[worker_id].engine.is_alive()
+                            and manager.workers[worker_id].definition.cuda_device == 0
                             and manager.workers[worker_id].definition.gpu_uuid == initial_gpu_zero
+                            and isinstance(retained[worker_id]["runtime_identity"], dict)
+                            and retained[worker_id]["runtime_identity"].get("cuda_ordinal") == 0
+                            and retained[worker_id]["runtime_identity"].get("gpu_uuid") == initial_gpu_zero
                             for worker_id in ("small-0", "large-0"))
                     and manager.workers["small-1"].state == "stopped"
                     and initial_snapshot["http"]["health"]["status"] == 200
@@ -413,6 +417,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     raise RuntimeError("initial_D_not_verified")
 
                 phase[0] = "continuity"
+                continuity_allowed = asyncio.Event()
+                continuity_allowed.set()
 
                 async def send_pair():
                     label = phase[0]
@@ -429,6 +435,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             await asyncio.wait_for(stop_traffic.wait(), 1)
                         except TimeoutError:
                             pass
+                        if not stop_traffic.is_set():
+                            await continuity_allowed.wait()
 
                 traffic_task = asyncio.create_task(traffic_loop(), name="live-continuity-traffic")
                 from .placement_executor import PlacementExecutor
@@ -482,6 +490,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             return
                         selected_worker = event.get("worker")
                         if selected_worker == "small-0" and probe["replica_task"] is None:
+                            continuity_allowed.clear()
                             # The selected primary is now in-flight. One additional request makes
                             # least-inflight prefer small-1 without changing the routing policy.
                             probe["replica_task"] = loop.create_task(
@@ -501,6 +510,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         for target_pair in range(first_pair + 1, first_pair + 9):
                             await evidence.wait_for(
                                 lambda: probe["drain_task"] is not None
+                                or (probe["replica_task"] is not None
+                                    and probe["replica_task"].done())
                                 or traffic_counter["pairs"] >= target_pair,
                                 experiment_deadline)
                             if probe["drain_task"] is not None:
@@ -517,8 +528,11 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             deadline=min(experiment_deadline, loop.time() + 210))
                     else:
                         remove_result = await probe["drain_task"]
-                    if probe["replica_task"] is not None:
-                        await probe["replica_task"]
+                    try:
+                        if probe["replica_task"] is not None:
+                            await probe["replica_task"]
+                    finally:
+                        continuity_allowed.set()
                     summary["operations"].append(remove_result)
                     checkpoint()
                     summary["observed_placements"].append(manager.active_placement)
@@ -699,12 +713,14 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         for state in summary["cleanup"]["worker_states"].values())
             )
         except BaseException as error:
-            cleanup_error = error
             summary["cleanup"] = {"status": "unknown", "error_type": type(error).__name__}
             summary["checks"]["cleanup_complete"] = False
         if checkpoint_task is not None:
             checkpoint_task.cancel()
-            await asyncio.gather(checkpoint_task, return_exceptions=True)
+            checkpoint_result = await asyncio.gather(checkpoint_task, return_exceptions=True)
+            if any(isinstance(result, Exception) for result in checkpoint_result):
+                summary["status"] = "incomplete"
+                summary["failure"] = {"code": "evidence_persistence_failed", "type": "OSError"}
         summary["request_rows"] = evidence.requests
         summary["event_rows"] = evidence.events
         summary["evidence_bounds"].update(
@@ -724,8 +740,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
         except BaseException:
             summary["status"] = "incomplete"
             summary["failure"] = {"code": "evidence_persistence_failed", "type": "OSError"}
-            if cleanup_error is None:
-                checkpoint()
     return summary
 
 
