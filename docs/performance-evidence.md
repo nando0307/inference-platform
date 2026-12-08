@@ -18,14 +18,14 @@ serving-config rendering. The local CPU fixture exercises both gateway HTTP
 paths. This CPU acceptance alone is gateway/control-path evidence, not hardware
 validation. The later operator-run T4 comparison is recorded below.
 
-## Capacity calibration runner correctness maintenance
+## Capacity calibration runner correctness maintenance - merged 2026-12-08
 
 | Field | Status |
 |---|---|
-| Implementation status | The calibration client now validates complete chat-completion JSON identity, choices, finish reason, and usage before counting success. It uses scheduled-arrival SLO timing and preserves interrupted runs as owner-only partial artifacts. |
-| Automated acceptance status | Local pre-publication checks passed: full Python suite (639 tests, 49 skipped), focused calibration/Modal suite (92 tests), real Python gateway CPU HTTP acceptance for both models, Rust gateway/control-plane/selector tests, Rust formatting and Clippy, targeted Ruff, and Python compilation. Final independent review and PR CI remain part of publication. |
-| Verified source commit | Pending final PR head |
-| PR | Pending |
+| Implementation status | Merged. The calibration client validates complete chat-completion JSON identity, choices, finish reason, and usage before counting success. It uses scheduled-arrival SLO timing and preserves interrupted runs as owner-only partial artifacts. The shared validator and D artifact assessor reject malformed, unhashable finish reasons as invalid samples instead of crashing a worker. |
+| Automated acceptance status | Independent review and targeted regression tests passed, including localhost HTTP cases for malformed completions and drain-window accounting. Documentation and lint passed. Required GitHub CI checks `tests` and `native-routing` passed on the reviewed PR head. |
+| Verified source commit | Squash merge `dd76789bf6023f9b37367dc23655042456c493e0`; required checks ran on PR head `1e52a15ed97f8ec2215b5739e668203b2c5ccc4d` |
+| PR | [#30](https://github.com/nando0307/inference-platform/pull/30), merged |
 | GPU validation status | No new GPU validation run was performed for this maintenance; the historical D evidence above is unchanged. |
 | Performance measurement status | No new performance measurements were performed. This maintenance corrects evidence validity and collection, not inference speed. |
 
@@ -141,10 +141,10 @@ completed with cleared GPU processes.
 
 | Field | Status |
 |---|---|
-| Implementation status | JSON and validated incremental SSE paths implemented as an opt-in Rust HTTP gateway; Python remains the default |
-| Automated acceptance status | Parser tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance pass locally; final Linux CI pending |
-| Verified commit | Pending final pushed-head verification |
-| PR | Pending publication |
+| Implementation status | JSON and validated incremental SSE paths merged as an opt-in Rust HTTP gateway; Python remains the default |
+| Automated acceptance status | Parser tests and Python lifecycle/Rust server/controlled-worker subprocess acceptance passed; merged in PRs #27 and #28 |
+| Verified commits | PR #27: `bbed6be92f28c953140066036183655a744f7228`; PR #28: `7819bd2abf38d225b2cc93c4fb1ca4e313516b48` |
+| PRs | [#27](https://github.com/nando0307/inference-platform/pull/27) and [#28](https://github.com/nando0307/inference-platform/pull/28), merged |
 | GPU validation status | Not run; the tests use controlled CPU HTTP workers |
 | Performance measurement status | Not measured; this work makes no performance or production-readiness claim |
 
