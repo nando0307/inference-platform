@@ -89,6 +89,8 @@ class Lease:
     dispatched: bool = False
     queued_at: float = field(default_factory=perf_counter)
     ready_at: float | None = None
+    http_status: int | None = None
+    error_code: str | None = None
 
 
 class ModelManager:
@@ -428,6 +430,8 @@ class _LeaseMiddleware:
                     outcome = "completed"
                 else:
                     outcome = "failed"
+                lease.http_status = status
+                lease.error_code = code
                 cleanup = asyncio.create_task(scope["app"].state.manager.release(
                     lease, outcome == "completed", outcome,
                 ))

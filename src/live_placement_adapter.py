@@ -252,7 +252,8 @@ class LivePlacementAdapter:
                     runtime_evidence_verifier=self.runtime_evidence_verifier)
             else:
                 await self.manager.drain_replica(
-                    key, expected_generation=worker.generation, deadline=deadline)
+                    key, expected_generation=worker.generation, deadline=deadline,
+                    operation_id=operation_id)
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("Placement activation deadline expired.")
             result = {"status": "succeeded", "placement": target,

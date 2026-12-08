@@ -1,0 +1,263 @@
+"""Real TCP acceptance tests for the live-placement experiment runner."""
+
+import asyncio
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+
+from src.live_placement_adapter import catalog_config, LivePlacementAdapter
+from src.live_placement_experiment import Evidence, experiment, validate_public_completion
+from src.serving_config import load_config
+from src.worker_manager import MultiWorkerManager
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "tests" / "fixtures" / "live_placement_worker.py"
+GPU_ROWS = {
+    "name": "Tesla T4", "telemetry": "available",
+    "memory_total_bytes": 1_000_000_000, "memory_used_bytes": 100_000_000,
+}
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        return listener.getsockname()[1]
+
+
+class CpuEngine:
+    def __init__(self, definition):
+        self.definition = definition
+        self.base_url = definition.endpoint
+        self.model = None
+        self.alive = False
+
+    def is_alive(self):
+        return self.alive
+
+    async def start(self, model):
+        self.model = model
+        self.alive = True
+
+    async def stop(self):
+        self.model = None
+        self.alive = False
+
+    async def prepare(self, model, messages, max_tokens):
+        return {
+            "prompt_tokens": 1, "prompt_token_ids": [1], "eos_token_ids": [2],
+            "formatted_prompt_sha256": "0" * 64, "chat_template_sha256": "1" * 64,
+        }
+
+
+class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="live-placement-acceptance-")
+        self.root = Path(self.temporary.name)
+        os.chmod(self.root, 0o700)
+        self.drain_pending = self.root / "drain-pending"
+        self.drain_release = self.root / "drain-release"
+        self.probe_pending = self.root / "probe-pending"
+        self.probe_release = self.root / "probe-release"
+        self.mode_file = self.root / "response-mode"
+        self.mode_file.write_text("valid", encoding="utf-8")
+        self.event_files = {}
+        self.workers = []
+        self.configs = await self._start_controlled_workers()
+
+    async def asyncTearDown(self):
+        for process in self.workers:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3)
+        self.temporary.cleanup()
+
+    async def _start_controlled_workers(self):
+        configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json")
+                   for key in ("B", "D")}
+        endpoints = {}
+        for config in configs.values():
+            for worker in config.workers:
+                endpoints.setdefault(worker.id, f"http://127.0.0.1:{free_port()}")
+        fixture_tokens = {worker_id: f"fixture-service-token-{worker_id}"
+                          for worker_id in endpoints}
+        for worker_id, endpoint in endpoints.items():
+            config = next(config for config in configs.values()
+                          if any(row.id == worker_id for row in config.workers))
+            worker = next(row for row in config.workers if row.id == worker_id)
+            event_file = self.root / f"{worker_id}.jsonl"
+            token_file = self.root / f"{worker_id}.token"
+            token_file.write_text(fixture_tokens[worker_id], encoding="utf-8")
+            token_file.chmod(0o600)
+            mode_file = self.root / f"{worker_id}.mode"
+            mode_file.write_text("valid", encoding="utf-8")
+            env = dict(os.environ)
+            env.update({
+                "FIXTURE_WORKER_ID": worker_id, "FIXTURE_MODEL": worker.model,
+                "FIXTURE_TOKEN_FILE": str(token_file), "FIXTURE_EVENT_FILE": str(event_file),
+                "FIXTURE_MODE_FILE": str(self.mode_file if worker_id == "large-0" else mode_file),
+                "FIXTURE_DRAIN_PENDING": str(self.drain_pending),
+                "FIXTURE_DRAIN_RELEASE": str(self.drain_release),
+                "FIXTURE_PROBE_PENDING": str(self.probe_pending),
+                "FIXTURE_PROBE_RELEASE": str(self.probe_release),
+            })
+            process = subprocess.Popen([sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
+                cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+            self.workers.append(process)
+            self.event_files[worker_id] = event_file
+            await self.assert_worker_ready(endpoint, worker.model)
+        rewritten = {}
+        for name, config in configs.items():
+            workers = tuple(replace(worker, endpoint=endpoints[worker.id]) for worker in config.workers)
+            rewritten[name] = replace(config, workers=workers)
+        self.fixture_tokens = fixture_tokens
+        return rewritten
+
+    async def assert_worker_ready(self, endpoint, model):
+        async with httpx.AsyncClient(trust_env=False, timeout=0.5) as client:
+            for _ in range(100):
+                try:
+                    health = await client.get(endpoint + "/health")
+                    models = await client.get(endpoint + "/v1/models")
+                    if health.status_code == 200 and models.json()["data"][0]["id"] == model:
+                        return
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.02)
+        raise AssertionError(f"controlled worker did not start: {endpoint}")
+
+    async def run_experiment(self, scenario, mode="valid"):
+        self.mode_file.write_text(mode, encoding="utf-8")
+        catalog, _ = catalog_config(self.configs, "D")
+        order = [worker.id for worker in catalog.workers]
+        credentials = [self.fixture_tokens[worker_id] for worker_id in order]
+        tokens = iter([*credentials, "fixture-public-api-token"])
+        actual_create_app = __import__("src.model_router", fromlist=["create_app"]).create_app
+        real_adapter_init = LivePlacementAdapter.__init__
+
+        def create_with_cpu_engines(**kwargs):
+            return actual_create_app(worker_engine_factory=CpuEngine, **kwargs)
+
+        def adapter_with_fixture_identity(instance, manager, configs, **kwargs):
+            kwargs["runtime_evidence_verifier"] = lambda worker, generation: {
+                "worker_id": worker.id, "revision": worker.model_revision if hasattr(worker, "model_revision")
+                    else next(model.revision for model in configs["D"].models.values()
+                              if model.id == worker.model),
+                "nonce": f"cpu-fixture-{worker.id}-{generation}",
+                "gpu_uuid": worker.gpu_uuid, "cuda_ordinal": worker.cuda_device,
+                "visible_device_count": 1, "pid": os.getpid(), "ppid": os.getppid(),
+                "pgid": os.getpgrp(), "start_ticks": 1, "source": "cpu_fixture",
+                "process_ancestry": [],
+            }
+            real_adapter_init(instance, manager, configs, **kwargs)
+
+        port = free_port()
+        output = self.root / f"run-{scenario}-{mode}"
+        with patch("src.live_placement_experiment.create_app", side_effect=create_with_cpu_engines), \
+             patch("src.live_placement_adapter.LivePlacementAdapter.__init__", new=adapter_with_fixture_identity), \
+             patch("src.live_placement_adapter.sys.platform", "linux"), \
+             patch.object(MultiWorkerManager, "_nvml_sample", lambda _manager, _uuid: dict(GPU_ROWS)), \
+             patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
+             patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
+                                      "ROUTING_BACKEND": "python"}):
+            return await experiment(self.configs, scenario, 1568, output,
+                                    host="127.0.0.1", port=port)
+
+    async def test_real_tcp_round_trip_has_request_attributed_drain_barrier(self):
+        original = Evidence.observe_event
+
+        def record_barriers(collector, row):
+            original(collector, row)
+            if (row.get("event") == "queued" and row.get("worker") == "small-0"
+                    and row.get("experiment_phase") == "B-attribution-probe"):
+                self.probe_pending.write_text("1", encoding="ascii")
+            if (row.get("event") == "queued" and row.get("worker") == "small-1"
+                    and row.get("experiment_phase") == "B-attribution-probe"):
+                self.probe_release.write_text("1", encoding="ascii")
+                self.drain_pending.write_text("1", encoding="ascii")
+            if row.get("event") == "placement_drain_started" and row.get("operation_id") == "remove-small-1":
+                self.drain_release.write_text("1", encoding="ascii")
+
+        with patch.object(Evidence, "observe_event", new=record_barriers):
+            summary = await self.run_experiment("round-trip")
+        self.assertEqual(summary["status"], "pending", json.dumps({
+            "failure": summary.get("failure"), "checks": summary.get("checks"),
+            "operations": summary.get("operations"),
+        }, sort_keys=True))
+        self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
+        self.assertTrue(summary["checks"]["drain_overlap_completed"])
+        self.assertTrue(summary["checks"]["added_replica_served"])
+        completed = [row for row in summary["request_rows"] if row.get("outcome") == "completed"]
+        self.assertTrue(completed)
+        self.assertTrue(all(row.get("event_join_count", 0) >= 3 for row in completed))
+        worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
+                         for line in path.read_text(encoding="utf-8").splitlines()]
+        completions = [row for row in worker_events if row["kind"] == "completion"]
+        self.assertTrue(completions)
+        self.assertTrue(all(row["authorized"] for row in completions))
+        self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
+        self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
+
+    async def test_real_tcp_compensation_is_typed_and_never_serves_added_worker(self):
+        summary = await self.run_experiment("compensation")
+        self.assertEqual(summary["status"], "pending", json.dumps({
+            "failure": summary.get("failure"), "checks": summary.get("checks"),
+            "operations": summary.get("operations"),
+        }, sort_keys=True))
+        self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
+        self.assertEqual(summary["operations"][0]["status"], "rolled_back")
+        worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
+                         for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertFalse(any(row["kind"] == "completion" and row["worker"] == "small-1"
+                             for row in worker_events))
+
+    async def test_malformed_gateway_completions_fail_acceptance_and_keep_diagnostics(self):
+        for mode in ("wrong_model", "wrong_identity", "invalid_usage", "oversized", "truncated"):
+            with self.subTest(mode=mode):
+                summary = await self.run_experiment("round-trip", mode=mode)
+                self.assertEqual(summary["status"], "incomplete")
+                self.assertTrue(any(row["outcome"] != "completed" for row in summary["request_rows"]))
+                self.assertTrue(all("Say hello" not in json.dumps(row) for row in summary["request_rows"]))
+
+    async def test_strict_shared_response_validator_rejects_duplicate_json_keys(self):
+        raw = (b'{"id":"chatcmpl-0123456789abcdef0123456789abcdef",'
+               b'"object":"chat.completion","created":1,"model":"m","model":"m",'
+               b'"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}')
+        with self.assertRaisesRegex(ValueError, "duplicate_json_key"):
+            validate_public_completion(raw, status=200, content_type="application/json",
+                request_id="0123456789abcdef0123456789abcdef", model="m")
+
+    async def test_evidence_collector_marks_request_and_event_overflow(self):
+        collector = Evidence()
+        with patch("src.live_placement_experiment.REQUEST_LIMIT", 1), \
+             patch("src.live_placement_experiment.EVENT_LIMIT", 1):
+            collector.add_request({"request_id": "one"})
+            collector.add_request({"request_id": "two"})
+            collector.observe_event({"event": "ready", "worker": "small-0", "generation": 1})
+            collector.observe_event({"event": "ready", "worker": "large-0", "generation": 1})
+        self.assertTrue(collector.request_overflow)
+        self.assertTrue(collector.event_overflow)
+        self.assertEqual(len(collector.requests), 1)
+        self.assertEqual(len(collector.events), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

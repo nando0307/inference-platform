@@ -49,7 +49,8 @@ The supported action is an explicit in-process transition request; the normal ga
 
 ## Bounded experiment commands
 
-Inspect the packet on CPU first. This command does not allocate a GPU:
+Inspect either scenario packet on CPU first. The gateway preflight does not
+allocate a GPU:
 
 ```bash
 python -m src.live_placement_experiment \
@@ -57,21 +58,61 @@ python -m src.live_placement_experiment \
   --scenario round-trip --preflight
 ```
 
-After reviewing current Modal rates, workspace budget, and the exact commit,
-launch a single operator-approved experiment:
+The Modal wrapper also has an explicit local preflight for each scenario. It
+prints the immutable source bundle hash and resource/deadline packet, then
+returns without calling the remote function:
 
 ```bash
-modal run modal_live_placement.py --scenario round-trip \
-  --approved-cost 'YOUR REVIEWED COST LIMIT AND RATE CALCULATION'
+modal run modal_live_placement.py --scenario round-trip --preflight
+modal run modal_live_placement.py --scenario compensation --preflight
+```
+
+After reviewing current Modal rates, workspace budget, and the exact commit,
+create a clean detached worktree at the verified implementation PR merge commit.
+Use that same commit for both runs. Confirm the intended Modal profile, offline
+cache, workspace budget, and that no other live-placement run is active. Then
+launch the round-trip interactively:
+
+```bash
+git worktree add --detach /private/tmp/live-placement-t4-approved <verified-merge-sha>
+cd /private/tmp/live-placement-t4-approved
+git rev-parse HEAD
+modal profile current
+modal run -i modal_live_placement.py --scenario round-trip \
+  --approved-cost '<reviewed allocation estimate and workspace budget>'
 ```
 
 The local entrypoint prints the commit, two-T4 allocation, 1568-second envelope,
 evidence volume, and emergency stop instruction before requiring `RUN-LIVE`.
-A separate `--scenario compensation` allocation tests an injected failure after
-replica readiness but before target activation. Approve its cost separately.
+A separate, fresh allocation tests compensation. Review the round-trip result,
+confirm cleanup and provider termination, then review current rates and approve
+the compensation cost independently:
+
+```bash
+modal run -i modal_live_placement.py --scenario compensation \
+  --approved-cost '<separately reviewed allocation estimate and workspace budget>'
+```
+
+Type `RUN-LIVE` only after approving each exact allocation. Inspect the local
+finalized summary and private request, event, cleanup, and provider-stop records
+before proceeding to the next scenario. If a run is incomplete or cleanup is
+uncertain, keep its original artifacts, inspect the provider, and do not retry
+or start the next run until the cause is understood.
 The preflight minimum includes initial D startup, replica startup, traffic,
 graceful drain, stop, recovery, and cleanup. These are ceilings, not measured
 runtime predictions. The wrapper never retries an allocation automatically.
+
+Ordinary continuity traffic has at most one request per model at a time and
+waits one second after each pair completes. The round-trip scenario makes one
+bounded exception after B commits: it submits a second small-model request
+while the first accepted request still owns capacity. Under the configured
+`least-inflight` policy, this lets the second request select `small-1`. The
+runner starts B-to-D from that request's admission event, then requires the
+request to finish and release its pin after drain begins. CPU tests use fixture
+barriers to prove this ordering; the live run records the actual admission,
+drain, and release events by request ID. If the bounded probe does not attribute
+a validated completion to `small-1`, the round-trip acceptance remains
+incomplete.
 
 Control calls execute inside the normal gateway process. Normal authenticated
 HTTP requests continue during changes. Raw operation and process records stay
