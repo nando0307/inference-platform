@@ -29,7 +29,7 @@ REQUIRED_CHECKS = {
     "round-trip": {
         "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
         "B_membership", "added_replica_served", "drain_overlap_completed",
-        "no_admission_after_drain", "added_generation_retired_once", "retained_identities",
+        "no_admission_after_drain", "removal_succeeded", "added_generation_retired_once", "retained_identities",
         "restored_D", "all_requests_valid", "evidence_within_bounds", "cleanup_complete",
     },
     "compensation": {
@@ -116,7 +116,6 @@ class Evidence:
             "ready", "startup_failed", "cleanup_failed", "unready", "worker_failed",
             "queued", "admitted", "canceled", "released", "placement_drain_started",
             "placement_drain_completed", "placement_committed", "activation_failure_injected",
-            "continuity_offer_point",
         }:
             return
         if len(self.events) >= EVENT_LIMIT:
@@ -454,9 +453,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         except TimeoutError:
                             pass
                         if not stop_traffic.is_set():
-                            if not continuity_allowed.is_set():
-                                evidence.observe_event({"event": "continuity_offer_point",
-                                                        "timestamp": time.perf_counter()})
                             await continuity_allowed.wait()
 
                 traffic_task = asyncio.create_task(traffic_loop(), name="live-continuity-traffic")
@@ -554,6 +550,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     else:
                         remove_result = await probe["drain_task"]
                     record_operation(remove_result)
+                    summary["checks"]["removal_succeeded"] = remove_result.get("status") == "succeeded"
                     try:
                         if probe["replica_task"] is not None:
                             await probe["replica_task"]

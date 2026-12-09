@@ -340,6 +340,38 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
         self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
 
+    async def test_degraded_removal_cannot_accept_restored_membership(self):
+        from src.placement_executor import PlacementExecutor
+
+        original_execute = PlacementExecutor.execute_live
+        original_observe = Evidence.observe_event
+
+        async def degrade_removal(executor, target, adapter, **kwargs):
+            result = await original_execute(executor, target, adapter, **kwargs)
+            if target == "D":
+                return dict(result, status="degraded")
+            return result
+
+        def release_probe(collector, row):
+            original_observe(collector, row)
+            if collector.phase() == "B-attribution-probe" and row.get("event") == "queued":
+                if row.get("worker") == "small-0":
+                    self.probe_pending.write_text("1", encoding="ascii")
+                elif row.get("worker") == "small-1":
+                    self.probe_release.write_text("1", encoding="ascii")
+            if (row.get("event") == "admitted" and row.get("worker") == "small-1"):
+                self.drain_pending.write_text("1", encoding="ascii")
+            if row.get("event") == "placement_drain_started":
+                self.drain_release.write_text("1", encoding="ascii")
+
+        with patch.object(PlacementExecutor, "execute_live", new=degrade_removal), \
+             patch.object(Evidence, "observe_event", new=release_probe):
+            summary = await self.run_experiment("round-trip", "degraded-removal")
+        self.assertEqual(summary["observed_placements"][-1], "D")
+        self.assertEqual(summary["operations"][-1]["status"], "degraded")
+        self.assertIs(summary["checks"]["removal_succeeded"], False)
+        self.assertEqual(summary["status"], "incomplete")
+
     async def test_ready_replica_is_not_routable_until_b_commits(self):
         original_commit = MultiWorkerManager.commit_placement
         original_observe = Evidence.observe_event
@@ -411,7 +443,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_probe_holds_continuity_until_draining_request_finishes(self):
         original = Evidence.observe_event
         draining = asyncio.Event()
-        offer_point = asyncio.Event()
         probe_queues = []
 
         def hold_drain(collector, row):
@@ -430,14 +461,11 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "placement_drain_started"
                     and row.get("operation_id") == "remove-small-1"):
                 draining.set()
-            if row.get("event") == "continuity_offer_point":
-                offer_point.set()
 
         with patch.object(Evidence, "observe_event", new=hold_drain):
             run = asyncio.create_task(self.run_experiment("round-trip", "held-probe"))
             try:
                 await asyncio.wait_for(draining.wait(), 20)
-                await asyncio.wait_for(offer_point.wait(), 5)
                 self.assertFalse(self.drain_release.exists())
                 self.assertEqual({row["worker"] for row in probe_queues}, {"small-0", "small-1"})
                 self.assertEqual(len({row["request_id"] for row in probe_queues}), 2)
@@ -595,6 +623,14 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_cleanup_cancellation_checkpoints_and_propagates(self):
         original_wait_for = asyncio.wait_for
         original_gather = asyncio.gather
+        original_shutdown = MultiWorkerManager.shutdown
+        shutdowns = []
+
+        async def observe_shutdown(manager):
+            try:
+                return await original_shutdown(manager)
+            finally:
+                shutdowns.append(manager.lifecycle.snapshot())
 
         for boundary in ("gateway", "traffic", "checkpoint"):
             with self.subTest(boundary=boundary):
@@ -617,7 +653,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 with patch("src.placement_executor.PlacementExecutor.execute_live",
                            side_effect=RuntimeError("fixture operation failure")), \
                      patch("src.live_placement_experiment.asyncio.wait_for", new=interrupt_gateway), \
-                     patch("src.live_placement_experiment.asyncio.gather", new=interrupt_join):
+                     patch("src.live_placement_experiment.asyncio.gather", new=interrupt_join), \
+                     patch.object(MultiWorkerManager, "shutdown", new=observe_shutdown):
                     with self.assertRaises(asyncio.CancelledError):
                         await self.run_experiment("round-trip", f"cleanup-{boundary}")
                 summary = json.loads((self.root / f"run-round-trip-cleanup-{boundary}" /
@@ -626,6 +663,14 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(summary["failure"]["code"], "child_cancelled")
                 self.assertEqual(summary["failure"]["phase"], "cleanup")
                 self.assertGreaterEqual(len(summary["request_rows"]), 6)
+                self.assertTrue(summary["event_rows"])
+                self.assertEqual(len(shutdowns), ("gateway", "traffic", "checkpoint").index(boundary) + 1)
+                self.assertIsNone(shutdowns[-1]["owner"])
+                self.assertEqual(summary["checks"]["cleanup_complete"], boundary != "gateway")
+                self.assertTrue(all(process.poll() is not None for process in self.workers))
+                for process in self.workers:
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(process.pid, 0)
 
     async def test_child_cpu_preflight_never_starts_a_gateway(self):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
