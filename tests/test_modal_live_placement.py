@@ -65,6 +65,47 @@ class ModalLivePlacementTests(unittest.TestCase):
                 self.assertEqual(packet["preflight"]["scenario"], scenario)
             remote.assert_not_called()
 
+    def test_stalled_checkpoint_cannot_claim_committed_evidence(self):
+        modal = types.ModuleType("modal")
+        modal.App = lambda _name: types.SimpleNamespace(
+            function=lambda **_kwargs: lambda function: function,
+            local_entrypoint=lambda: lambda function: function)
+        static = types.ModuleType("modal_two_gpu_validation")
+        static.image = static.cache_volume = object()
+        entered = threading.Event()
+        release = threading.Event()
+        commits = []
+
+        async def commit():
+            commits.append(True)
+
+        def stalled_fsync(_fd):
+            entered.set()
+            release.wait(2)
+
+        static.result_volume = types.SimpleNamespace(commit=types.SimpleNamespace(aio=commit))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {
+                "modal": modal, "modal_two_gpu_validation": static}), \
+             patch("subprocess.Popen", side_effect=AssertionError("worker started")) as start, \
+             patch("os.fsync", side_effect=stalled_fsync):
+            static.RUN_ROOT = Path(directory)
+            spec = importlib.util.spec_from_file_location(
+                "modal_live_placement_stalled_write_test", ROOT / "modal_live_placement.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            module.BUDGET = 0.3
+            module.FINAL_CHECKPOINT_RESERVE = 0.05
+            try:
+                result = module.validate("round-trip", "commit", "source")
+                self.assertTrue(entered.is_set())
+                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["evidence_commit"], "unknown")
+                self.assertEqual(result["failure"]["code"], "runner_failed")
+                self.assertFalse(commits)
+                start.assert_not_called()
+            finally:
+                release.set()
+
     def test_blocked_remote_preparation_checkpoints_without_starting_workers(self):
         for blocked_step in ("cache", "imports", "gpu", "config"):
             with self.subTest(step=blocked_step), tempfile.TemporaryDirectory() as directory:
@@ -98,6 +139,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                     return [], {}
 
                 def render(_template, output, _devices):
+                    self.assertEqual(Path(output).stat().st_mode & 0o777, 0o600)
                     wait_at("config")
                     Path(output).write_text("{}", encoding="utf-8")
                     return None, "digest"
@@ -117,8 +159,8 @@ class ModalLivePlacementTests(unittest.TestCase):
                         "modal_live_placement_preparation_test", ROOT / "modal_live_placement.py")
                     module = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(module)
-                    module.BUDGET = 0.3
-                    module.FINAL_CHECKPOINT_RESERVE = 0.05
+                    module.BUDGET = 1.0
+                    module.FINAL_CHECKPOINT_RESERVE = 0.15
                     try:
                         result = module.validate("round-trip", "commit", "source")
                         self.assertTrue(entered.is_set())
@@ -151,6 +193,7 @@ class ModalLivePlacementTests(unittest.TestCase):
         ], {"test": True})
 
         def render_config(template, output, devices):
+            self.assertEqual(Path(output).stat().st_mode & 0o777, 0o600)
             config = json.loads(Path(template).read_text(encoding="utf-8"))
             host = next(iter(config["hosts"]))
             config["hosts"][host]["gpu_uuids"] = [row["uuid"] for row in devices]
@@ -216,6 +259,7 @@ class ModalLivePlacementTests(unittest.TestCase):
             for index in (0, 1)], {})
 
         def render_config(template, output, devices):
+            self.assertEqual(Path(output).stat().st_mode & 0o777, 0o600)
             config = json.loads(Path(template).read_text(encoding="utf-8"))
             config["hosts"]["local"]["gpu_uuids"] = [row["uuid"] for row in devices]
             for worker in config["workers"]:
@@ -367,7 +411,8 @@ class ModalLivePlacementTests(unittest.TestCase):
                         self.assertTrue(result["runner_requested_child_stop"])
                         self.assertIs(result["child_stop"]["stopped"], True)
                         self.assertEqual(counter, 3)
-                        self.assertNotIn("evidence_commit_error", result)
+                        self.assertEqual(result["evidence_commit"], "unknown")
+                        self.assertEqual(result["evidence_commit_error"], "TimeoutError")
 
     def test_local_finalization_requires_provider_stop_and_persistence(self):
         modal = types.ModuleType("modal")

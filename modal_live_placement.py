@@ -4,7 +4,7 @@ import asyncio
 import csv
 import json
 from concurrent.futures import Future
-from threading import Thread
+from threading import Lock, Thread
 import os
 import re
 import importlib.metadata
@@ -50,6 +50,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         "evidence_commit": "unknown", "cleanup": {"status": "unknown"},
     }
     child = None
+    checkpoint_lock = Lock()
 
     def save_atomic(path, payload):
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -73,22 +74,41 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             tmp.unlink(missing_ok=True)
 
     def checkpoint():
-        summary_path = run_dir / "summary-v1.json"
         remaining = deadline - time.monotonic()
         commit_async = getattr(static.result_volume.commit, "aio", None)
-        if remaining <= 0 or commit_async is None:
+        if remaining <= 0:
             summary["evidence_commit"] = "unknown"
-            save_atomic(summary_path, summary)
+            raise TimeoutError("remote_experiment_deadline_expired")
+        if commit_async is None or not checkpoint_lock.acquire(blocking=False):
+            summary["evidence_commit"] = "unknown"
             return False
         summary["evidence_commit"] = "commit_pending"
-        save_atomic(summary_path, summary)
+        snapshot = json.loads(json.dumps(summary, allow_nan=False))
+        written = Future()
+
+        def persist():
+            try:
+                save_atomic(run_dir / "summary-v1.json", snapshot)
+                asyncio.run(asyncio.wait_for(commit_async(), timeout=min(FINAL_CHECKPOINT_RESERVE, remaining)))
+            except BaseException as error:
+                checkpoint_lock.release()
+                written.set_exception(error)
+            else:
+                checkpoint_lock.release()
+                written.set_result(True)
+
+        Thread(target=persist, daemon=True).start()
         try:
-            asyncio.run(asyncio.wait_for(commit_async(), timeout=min(FINAL_CHECKPOINT_RESERVE, remaining)))
-        except Exception as error:
+            written.result(timeout=max(0, min(FINAL_CHECKPOINT_RESERVE, deadline - time.monotonic())))
+        except BaseException as error:
             summary["evidence_commit"] = "unknown"
             summary["evidence_commit_error"] = type(error).__name__
-            save_atomic(summary_path, summary)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("remote_experiment_deadline_expired") from None
             return False
+        if time.monotonic() >= deadline:
+            summary["evidence_commit"] = "unknown"
+            raise TimeoutError("remote_experiment_deadline_expired")
         summary["evidence_commit"] = "committed"
         return True
 
@@ -181,6 +201,8 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         from src.serving_config import load_config
         for layout in ("B", "D"):
             config_path = run_dir / f"{layout}.json"
+            fd = os.open(config_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
             _, digest = static.render_config(
                 static.PROJECT_ROOT / f"configs/serving-{layout.lower()}.json",
                 config_path, devices)
@@ -225,8 +247,9 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             "--config-b", str(run_dir / "B.json"), "--config-d", str(run_dir / "D.json"),
             "--scenario", scenario, "--budget", str(child_budget), "--output", str(child_output)]
         child_log_path = run_dir / "child.log"
-        with child_log_path.open("xb") as child_log:
-            os.chmod(child_log_path, 0o600)
+        fd = os.open(child_log_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        os.close(fd)
+        with child_log_path.open("wb") as child_log:
             child = subprocess.Popen(child_command, cwd=static.PROJECT_ROOT,
                                      start_new_session=True, close_fds=True,
                                      stdout=child_log, stderr=subprocess.STDOUT)

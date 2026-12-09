@@ -17,6 +17,8 @@ DRAIN_PENDING = Path(os.environ["FIXTURE_DRAIN_PENDING"])
 DRAIN_RELEASE = Path(os.environ["FIXTURE_DRAIN_RELEASE"])
 PROBE_PENDING = Path(os.environ["FIXTURE_PROBE_PENDING"])
 PROBE_RELEASE = Path(os.environ["FIXTURE_PROBE_RELEASE"])
+LARGE_PENDING = Path(os.environ["FIXTURE_LARGE_PENDING"])
+LARGE_RELEASE = Path(os.environ["FIXTURE_LARGE_RELEASE"])
 
 
 def event(record):
@@ -59,6 +61,15 @@ class Handler(BaseHTTPRequestHandler):
         if not authorized or body.get("model") != MODEL:
             self.send_json({"error": "unauthorized or wrong model"}, 401)
             return
+        if WORKER == "large-0" and LARGE_PENDING.exists():
+            deadline = time.monotonic() + 10
+            while not LARGE_RELEASE.exists() and time.monotonic() < deadline:
+                time.sleep(0.002)
+            if not LARGE_RELEASE.exists():
+                self.send_json({"error": "large drain barrier timed out"}, 504)
+                return
+            LARGE_PENDING.unlink(missing_ok=True)
+            LARGE_RELEASE.unlink(missing_ok=True)
         if WORKER == "small-0" and PROBE_PENDING.exists():
             deadline = time.monotonic() + 10
             while not PROBE_RELEASE.exists() and time.monotonic() < deadline:

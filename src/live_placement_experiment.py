@@ -563,21 +563,15 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         raise RuntimeError("B_activation_observation_invalid")
                     phase[0] = "B-attribution-probe"
                     probe = {"request_id": None, "replica_task": None,
-                             "drain_task": None, "large_drain_task": None}
+                             "drain_task": None, "large_request_id": None}
                     original_observer = manager.event_observer
-
-                    async def large_completion_during_drain():
-                        started = await evidence.wait_for(
-                            lambda: any(row.get("event") == "placement_drain_started"
-                                        and row.get("operation_id") == "remove-small-1"
-                                        for row in evidence.events), experiment_deadline)
-                        if started:
-                            phase[0] = "B-to-D-drain-large"
-                            return await completion("B-to-D-drain-large", "large")
-                        return None
 
                     def observe_probe(event):
                         original_observer(event)
+                        if (event.get("model") == MODEL_IDS["large"]
+                                and event.get("event") == "queued"
+                                and probe["drain_task"] is None):
+                            probe["large_request_id"] = event.get("request_id")
                         if event.get("model") != MODEL_IDS["small"]:
                             return
                         selected_worker = event.get("worker")
@@ -600,9 +594,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 "D", adapter, operation_id="remove-small-1",
                                 deadline=min(experiment_deadline, loop.time() + 210)),
                                 name="live-placement-drain")
-                            probe["large_drain_task"] = loop.create_task(
-                                large_completion_during_drain(),
-                                name="live-placement-drain-large-continuity")
 
                     manager.event_observer = observe_probe
                     first_pair = traffic_counter["pairs"]
@@ -634,8 +625,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     try:
                         if probe["replica_task"] is not None:
                             await probe["replica_task"]
-                        if probe["large_drain_task"] is not None:
-                            await probe["large_drain_task"]
                     finally:
                         continuity_allowed.set()
                     summary["observed_placements"].append(manager.active_placement)
@@ -651,7 +640,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         and row.get("request_id") == probe["request_id"]), None)
                     drain_terminal = remove_terminal
                     large_drain = next((row for row in evidence.requests
-                        if row.get("phase") == "B-to-D-drain-large"), None)
+                        if probe["large_request_id"] is not None
+                        and row.get("request_id") == probe["large_request_id"]), None)
                     small_drain = next((row for row in evidence.requests
                         if row.get("request_id") == probe["request_id"]), None)
                     if drain_start:
@@ -664,8 +654,12 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 <= small_drain.get("released_at_monotonic", 0)
                                 <= drain_terminal):
                             drain_models.add(MODEL_IDS["small"])
-                        if (large_drain and _request_finished_in_window(
-                                large_drain, drain_start["timestamp"], drain_terminal)):
+                        if (large_drain and large_drain.get("outcome") == "completed"
+                                and large_drain.get("admitted_at_monotonic", 0) < drain_start["timestamp"]
+                                and drain_start["timestamp"] <= large_drain.get("http_eof_at_monotonic", 0)
+                                <= drain_terminal
+                                and drain_start["timestamp"] <= large_drain.get("released_at_monotonic", 0)
+                                <= drain_terminal):
                             drain_models.add(MODEL_IDS["large"])
                         summary["operation_windows"].append({
                             "operation_id": "remove-small-1",
@@ -677,9 +671,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             "completed_models": sorted(drain_models),
                         })
                     summary["checks"]["B_to_D_large_continuity"] = bool(
-                        drain_start and large_drain and _request_finished_in_window(
-                            large_drain, drain_start["timestamp"], drain_terminal,
-                            model=MODEL_IDS["large"]))
+                        drain_start and large_drain and MODEL_IDS["large"] in drain_models)
                     summary["checks"]["drain_overlap_completed"] = bool(
                         admitted and drain_start and overlap_release
                         and admitted["timestamp"] < drain_start["timestamp"]

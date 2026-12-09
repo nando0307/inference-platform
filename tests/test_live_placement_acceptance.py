@@ -140,6 +140,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.drain_release = self.root / "drain-release"
         self.probe_pending = self.root / "probe-pending"
         self.probe_release = self.root / "probe-release"
+        self.large_pending = self.root / "large-pending"
+        self.large_release = self.root / "large-release"
         self.mode_file = self.root / "response-mode"
         self.mode_file.write_text("valid", encoding="utf-8")
         self.event_files = {}
@@ -194,6 +196,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 "FIXTURE_DRAIN_RELEASE": str(self.drain_release),
                 "FIXTURE_PROBE_PENDING": str(self.probe_pending),
                 "FIXTURE_PROBE_RELEASE": str(self.probe_release),
+                "FIXTURE_LARGE_PENDING": str(self.large_pending),
+                "FIXTURE_LARGE_RELEASE": str(self.large_release),
             })
             self.fixture_environments[worker_id] = env
             self.event_files[worker_id] = event_file
@@ -251,10 +255,25 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     return Response(body, status_code=200, headers=headers)
             return app
 
+        original_observe_event = Evidence.observe_event
+
+        def release_current_large(collector, row):
+            original_observe_event(collector, row)
+            if (scenario == "round-trip" and collector.phase() == "B-attribution-probe"
+                    and row.get("event") == "queued" and row.get("model") == HIGH_MODEL):
+                self.large_pending.write_text("1", encoding="ascii")
+            if row.get("event") == "placement_drain_started":
+                self.large_release.write_text("1", encoding="ascii")
+
         original_add_request = Evidence.add_request
 
         def observe_transition_request(collector, row):
             original_add_request(collector, row)
+            if (scenario == "round-trip" and row.get("model") == HIGH_MODEL
+                    and row.get("outcome") == "completed"
+                    and any(event.get("event") == "placement_drain_started"
+                            for event in collector.events)):
+                self.drain_release.write_text("1", encoding="ascii")
             if (commit_window_started["value"] is not None
                     and row.get("outcome") == "completed"
                     and row.get("admitted_at_monotonic", 0) >= commit_window_started["value"]):
@@ -287,6 +306,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch.object(MultiWorkerManager, "commit_placement", new=commit_after_tcp_continuity), \
              patch.object(MultiWorkerManager, "_verify_replica_identity", new=verify_with_fault), \
              patch.object(Evidence, "add_request", new=observe_transition_request), \
+             patch.object(Evidence, "observe_event", new=release_current_large), \
              patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
@@ -337,10 +357,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "admitted" and row.get("worker") == "small-1"
                     and collector.phase() == "B-attribution-probe"):
                 self.drain_pending.write_text("1", encoding="ascii")
-            if (row.get("event") == "released" and row.get("worker") == "large-0"
-                    and collector.phase() == "B-to-D-drain-large"
-                    and row.get("outcome") == "completed"):
-                self.drain_release.write_text("1", encoding="ascii")
 
         with patch.object(Evidence, "observe_event", new=record_barriers):
             summary = await self.run_experiment("round-trip")
@@ -362,6 +378,21 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         drain_window = next(row for row in summary["operation_windows"]
                             if row.get("operation_id") == "remove-small-1")
         self.assertEqual(set(drain_window["completed_models"]), {LOW_MODEL, HIGH_MODEL})
+        drain_started = drain_window["started_at_monotonic"]
+        drain_large = [row for row in summary["request_rows"]
+                       if row.get("request_id") in drain_window["request_ids"]
+                       and row.get("model") == HIGH_MODEL]
+        self.assertEqual(len(drain_large), 1)
+        self.assertLess(drain_large[0]["admitted_at_monotonic"], drain_started)
+        self.assertGreaterEqual(drain_large[0]["http_eof_at_monotonic"], drain_started)
+        active_large = set()
+        for row in summary["event_rows"]:
+            if row.get("model") == HIGH_MODEL and row.get("event") == "queued":
+                active_large.add(row["request_id"])
+            if row.get("model") == HIGH_MODEL and row.get("event") == "released":
+                active_large.discard(row["request_id"])
+            if drain_started <= row.get("timestamp", 0) <= drain_window["terminal_at_monotonic"]:
+                self.assertLessEqual(len(active_large), 1)
         self.assertTrue(summary["checks"]["removal_succeeded"])
         events = summary["event_rows"]
 
@@ -435,8 +466,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_release.write_text("1", encoding="ascii")
             if (row.get("event") == "admitted" and row.get("worker") == "small-1"):
                 self.drain_pending.write_text("1", encoding="ascii")
-            if row.get("event") == "placement_drain_started":
-                self.drain_release.write_text("1", encoding="ascii")
 
         with patch.object(PlacementExecutor, "execute_live", new=degrade_removal), \
              patch.object(Evidence, "observe_event", new=release_probe):
@@ -474,9 +503,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_release.write_text("1", encoding="ascii")
                 if row.get("event") == "admitted" and row.get("worker") == "small-1":
                     self.drain_pending.write_text("1", encoding="ascii")
-            if (row.get("event") == "placement_drain_started"
-                    and row.get("operation_id") == "remove-small-1"):
-                self.drain_release.write_text("1", encoding="ascii")
 
         with patch.object(MultiWorkerManager, "commit_placement", new=hold_activation), \
              patch.object(Evidence, "observe_event", new=observe):
@@ -545,7 +571,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len({row["request_id"] for row in probe_queues}), 2)
                 self.assertEqual(len(probe_queues), 2)
             finally:
-                self.drain_release.write_text("1", encoding="ascii")
                 if not draining.is_set():
                     run.cancel()
                     await asyncio.gather(run, return_exceptions=True)
