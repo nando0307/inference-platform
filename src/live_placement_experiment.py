@@ -116,6 +116,7 @@ class Evidence:
             "ready", "startup_failed", "cleanup_failed", "unready", "worker_failed",
             "queued", "admitted", "canceled", "released", "placement_drain_started",
             "placement_drain_completed", "placement_committed", "activation_failure_injected",
+            "continuity_offer_point",
         }:
             return
         if len(self.events) >= EVENT_LIMIT:
@@ -435,6 +436,9 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         except TimeoutError:
                             pass
                         if not stop_traffic.is_set():
+                            if not continuity_allowed.is_set():
+                                evidence.observe_event({"event": "continuity_offer_point",
+                                                        "timestamp": time.perf_counter()})
                             await continuity_allowed.wait()
 
                 traffic_task = asyncio.create_task(traffic_loop(), name="live-continuity-traffic")
@@ -766,8 +770,7 @@ def main():
     if not args.output:
         parser.error("--output is required for execution.")
     result = asyncio.run(experiment(configs, args.scenario, args.budget, args.output))
-    print(json.dumps({"run_id": result["run_id"], "scenario": args.scenario,
-                      "status": result["status"]}))
+    print(json.dumps({"scenario": args.scenario, "status": result["status"]}))
     if result["status"] != "pending":
         raise SystemExit(1)
 

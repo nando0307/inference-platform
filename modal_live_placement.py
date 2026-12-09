@@ -235,7 +235,8 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
                     raise RuntimeError("periodic_evidence_checkpoint_failed")
         summary["gateway_child"]["exit_code"] = child.returncode
         observe_cleanup()
-        if summary["cleanup"]["status"] == "complete":
+        if (child.returncode == 0 and summary.get("experiment", {}).get("status") == "pending"
+                and summary["cleanup"]["status"] == "complete"):
             summary["status"] = "pending"
         checkpoint()
     except BaseException as error:

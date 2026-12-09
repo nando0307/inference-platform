@@ -132,13 +132,15 @@ class ModalLivePlacementTests(unittest.TestCase):
         original_iterdir = Path.iterdir
         original_read_text = Path.read_text
         for defect in ("none", "gpu_process", "gpu_error", "proc_error", "survivor", "sigterm",
-                       "unrequested_sigterm", "unconfirmed_stop", "timeout"):
+                       "unrequested_sigterm", "unconfirmed_stop", "timeout",
+                       "child_nonzero", "child_incomplete"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
                 static.RUN_ROOT = Path(directory)
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
-                process = types.SimpleNamespace(pid=123, returncode=-15 if defect == "unrequested_sigterm" else 0)
+                process = types.SimpleNamespace(pid=123, returncode=(
+                    -15 if defect == "unrequested_sigterm" else 1 if defect == "child_nonzero" else 0))
                 if defect in ("sigterm", "unconfirmed_stop", "timeout"):
                     process.returncode = None
                 process.poll = lambda: process.returncode
@@ -151,7 +153,8 @@ class ModalLivePlacementTests(unittest.TestCase):
                     output = Path(command[command.index("--output") + 1])
                     output.mkdir(mode=0o700)
                     (output / "experiment.json").write_text(json.dumps({
-                        "status": "pending", "checks": {name: True for name in ROUND_TRIP_CHECKS},
+                        "status": "incomplete" if defect == "child_incomplete" else "pending",
+                        "checks": {name: True for name in ROUND_TRIP_CHECKS},
                         "worker_runtime_identity": {"small-0:0": {"pgid": 124}},
                         "cleanup": {"lifecycle_pins": 0, "lifecycle_lock_released": True,
                                     "quarantined_workers": [], "cleanup_failed_workers": []},
@@ -230,8 +233,14 @@ class ModalLivePlacementTests(unittest.TestCase):
                     self.assertEqual(result["evidence_commit"], "committed")
                 else:
                     self.assertEqual(result["status"], "incomplete", result)
-                    expected_cleanup = "complete" if defect == "sigterm" else "unknown"
+                    expected_cleanup = "complete" if defect in ("sigterm", "child_incomplete") else "unknown"
                     self.assertEqual(result["cleanup"]["status"], expected_cleanup, result)
+                    if defect == "child_nonzero":
+                        self.assertEqual(result["gateway_child"]["exit_code"], 1)
+                        self.assertEqual(result["experiment"]["status"], "pending")
+                    if defect == "child_incomplete":
+                        self.assertEqual(result["gateway_child"]["exit_code"], 0)
+                        self.assertEqual(result["experiment"]["status"], "incomplete")
                     if defect == "gpu_process":
                         self.assertEqual(len(result["cleanup_observation"]["gpu_compute_processes"]), 1)
                     if defect == "gpu_error":
@@ -347,7 +356,7 @@ class ModalLivePlacementTests(unittest.TestCase):
     def test_child_command_prints_receipt_not_raw_artifacts(self):
         from src import live_placement_experiment as child_module
 
-        raw = {"run_id": "fixture-run", "status": "pending",
+        raw = {"status": "pending",
                "request_rows": [{"request_id": "private-request"}],
                "event_rows": [{"event": "private-event"}],
                "snapshots": [{"worker": "private-worker"}]}
@@ -359,7 +368,7 @@ class ModalLivePlacementTests(unittest.TestCase):
              patch("sys.stdout", new_callable=io.StringIO) as output:
             child_module.main()
         self.assertEqual(json.loads(output.getvalue()), {
-            "run_id": "fixture-run", "scenario": "round-trip", "status": "pending"})
+            "scenario": "round-trip", "status": "pending"})
         self.assertNotIn("private-request", output.getvalue())
         self.assertNotIn("private-event", output.getvalue())
         self.assertNotIn("private-worker", output.getvalue())

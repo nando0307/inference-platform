@@ -96,18 +96,6 @@ class Handler(BaseHTTPRequestHandler):
             completion["choices"][0]["finish_reason"] = "tool_calls"
         elif mode == "oversized":
             completion["choices"][0]["message"]["content"] = "x" * (1024 * 1024 + 8)
-        if mode == "duplicate_key":
-            duplicate = ("{\"id\":\"chatcmpl-" + request_id + "\",\"object\":\"chat.completion\","
-                         "\"created\":1,\"model\":\"" + MODEL + "\",\"model\":\"" + MODEL + "\","
-                         "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"hello\"},"
-                         "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,"
-                         "\"completion_tokens\":1,\"total_tokens\":2},\"prompt_token_ids\":[1]}").encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(duplicate)))
-            self.end_headers()
-            self.wfile.write(duplicate)
-            return
         if mode == "truncated":
             raw = json.dumps(completion).encode()
             self.send_response(200)

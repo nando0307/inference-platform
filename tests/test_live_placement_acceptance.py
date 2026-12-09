@@ -207,7 +207,21 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     identity["gpu_uuid"] = self.configs["D"].hosts["local"].gpu_uuids[1]
 
         def create_with_cpu_engines(**kwargs):
-            return actual_create_app(worker_engine_factory=CpuEngine, **kwargs)
+            app = actual_create_app(worker_engine_factory=CpuEngine, **kwargs)
+            if mode == "duplicate_key":
+                from starlette.responses import Response
+
+                @app.middleware("http")
+                async def duplicate_public_key(request, call_next):
+                    response = await call_next(request)
+                    if request.url.path != "/v1/chat/completions" or response.status_code != 200:
+                        return response
+                    body = b"".join([chunk async for chunk in response.body_iterator])
+                    body = body.replace(b'"model":', b'"model":"duplicate","model":', 1)
+                    headers = {key: value for key, value in response.headers.items()
+                               if key.lower() != "content-length"}
+                    return Response(body, status_code=200, headers=headers)
+            return app
 
         def adapter_with_fixture_identity(instance, manager, configs, **kwargs):
             kwargs["runtime_evidence_verifier"] = lambda worker, generation: (
@@ -308,6 +322,13 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                              for row in events[draining + 1:]))
         self.assertTrue(any(row.get("request_id") == request_id and row.get("worker") == "small-1"
                             and row.get("outcome") == "completed" for row in summary["request_rows"]))
+        restored = [row for row in summary["request_rows"] if row.get("phase") == "restored-D"]
+        self.assertEqual({row["worker"] for row in restored}, {"small-0", "large-0"})
+        for row in restored:
+            self.assertEqual(row["outcome"], "completed")
+            queued_after_d = index("queued", request_id=row["request_id"], worker=row["worker"])
+            self.assertLess(d_commit, queued_after_d)
+            self.assertLess(queued_after_d, index("released", request_id=row["request_id"]))
         completed = [row for row in summary["request_rows"] if row.get("outcome") == "completed"]
         self.assertTrue(completed)
         self.assertTrue(all(row.get("event_join_count", 0) >= 3 for row in completed))
@@ -390,6 +411,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_probe_holds_continuity_until_draining_request_finishes(self):
         original = Evidence.observe_event
         draining = asyncio.Event()
+        offer_point = asyncio.Event()
         probe_queues = []
 
         def hold_drain(collector, row):
@@ -408,11 +430,15 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "placement_drain_started"
                     and row.get("operation_id") == "remove-small-1"):
                 draining.set()
+            if row.get("event") == "continuity_offer_point":
+                offer_point.set()
 
         with patch.object(Evidence, "observe_event", new=hold_drain):
             run = asyncio.create_task(self.run_experiment("round-trip", "held-probe"))
             try:
                 await asyncio.wait_for(draining.wait(), 20)
+                await asyncio.wait_for(offer_point.wait(), 5)
+                self.assertFalse(self.drain_release.exists())
                 self.assertEqual({row["worker"] for row in probe_queues}, {"small-0", "small-1"})
                 self.assertEqual(len({row["request_id"] for row in probe_queues}), 2)
                 self.assertEqual(len(probe_queues), 2)
@@ -458,6 +484,18 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         record = json.loads(journal.read_text(encoding="utf-8"))
         self.assertEqual((record["operation_id"], record["phase"]),
                          ("inject-add-small-1", "rolled_back"))
+        restored = [row for row in summary["request_rows"] if row.get("phase") == "restored-D"]
+        self.assertEqual({row["worker"] for row in restored}, {"small-0", "large-0"})
+        for row in restored:
+            self.assertEqual(row["outcome"], "completed")
+            admitted = next(i for i, event in enumerate(events)
+                            if event.get("event") == "admitted"
+                            and event.get("request_id") == row["request_id"]
+                            and event.get("worker") == row["worker"])
+            self.assertLess(injected, admitted)
+            self.assertTrue(any(event.get("event") == "released"
+                                and event.get("request_id") == row["request_id"]
+                                for event in events[admitted + 1:]))
         worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
                          for line in path.read_text(encoding="utf-8").splitlines()]
         self.assertFalse(any(row["kind"] == "completion" and row["worker"] == "small-1"
@@ -465,12 +503,21 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_malformed_gateway_completions_fail_acceptance_and_keep_diagnostics(self):
         for mode in ("wrong_model", "wrong_identity", "invalid_usage", "invalid_finish",
-                     "duplicate_key", "oversized", "truncated"):
+                     "oversized", "truncated"):
             with self.subTest(mode=mode):
                 summary = await self.run_experiment("round-trip", mode=mode)
                 self.assertEqual(summary["status"], "incomplete")
                 self.assertTrue(any(row["outcome"] != "completed" for row in summary["request_rows"]))
                 self.assertTrue(all("Say hello" not in json.dumps(row) for row in summary["request_rows"]))
+
+    async def test_duplicate_key_at_public_gateway_boundary_fails_acceptance(self):
+        summary = await self.run_experiment("round-trip", mode="duplicate_key")
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertTrue(any(row.get("error_code") == "invalid_completion"
+                            and row.get("http_status") == 200
+                            and row.get("request_id") for row in summary["request_rows"]))
+        self.assertTrue(any(path.exists() and path.read_text(encoding="utf-8")
+                            for path in self.event_files.values()))
 
     async def test_strict_shared_response_validator_rejects_duplicate_json_keys(self):
         raw = (b'{"id":"chatcmpl-0123456789abcdef0123456789abcdef",'
