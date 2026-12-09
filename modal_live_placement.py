@@ -3,6 +3,8 @@
 import asyncio
 import csv
 import json
+from concurrent.futures import Future
+from threading import Thread
 import os
 import re
 import importlib.metadata
@@ -81,7 +83,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         summary["evidence_commit"] = "commit_pending"
         save_atomic(summary_path, summary)
         try:
-            asyncio.run(asyncio.wait_for(commit_async(), timeout=remaining))
+            asyncio.run(asyncio.wait_for(commit_async(), timeout=min(FINAL_CHECKPOINT_RESERVE, remaining)))
         except Exception as error:
             summary["evidence_commit"] = "unknown"
             summary["evidence_commit_error"] = type(error).__name__
@@ -162,22 +164,20 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             "cleanup_failed_workers": child_cleanup.get("cleanup_failed_workers"),
         }
 
-    try:
-        if scenario not in {"round-trip", "compensation"}:
-            raise ValueError("Unknown live experiment scenario.")
-        summary["cache"] = static._prepare_cache()
+    def prepare():
+        prepared = {"cache": static._prepare_cache()}
         static._check_gateway_imports()
-        devices, environment = static._gpu_snapshot(timeout=min(10, max(1, deadline - time.monotonic())))
-        summary["environment"] = environment
-        summary["package_versions"] = {
+        devices, prepared["environment"] = static._gpu_snapshot(
+            timeout=min(10, max(0.1, deadline - time.monotonic() - 2 * FINAL_CHECKPOINT_RESERVE)))
+        prepared["package_versions"] = {
             name: importlib.metadata.version(name)
             for name in ("modal", "fastapi", "httpx", "pydantic", "uvicorn", "torch", "transformers", "vllm")
         }
-        summary["observed_t4s"] = [
+        prepared["observed_t4s"] = [
             {"cuda_ordinal": row["cuda_ordinal"], "gpu_uuid": row["uuid"], "name": row["name"]}
             for row in devices
         ]
-        summary["declared_models"] = {}
+        prepared["declared_models"] = {}
         from src.serving_config import load_config
         for layout in ("B", "D"):
             config_path = run_dir / f"{layout}.json"
@@ -185,13 +185,36 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
                 static.PROJECT_ROOT / f"configs/serving-{layout.lower()}.json",
                 config_path, devices)
             os.chmod(config_path, 0o600)
-            summary[f"config_{layout}_sha256"] = digest
+            prepared[f"config_{layout}_sha256"] = digest
             config = load_config(config_path)
-            summary["declared_models"][layout] = {
+            prepared["declared_models"][layout] = {
                 model.id: {"revision": model.revision} for model in config.models.values()
             }
+        return prepared
+
+    try:
+        if scenario not in {"round-trip", "compensation"}:
+            raise ValueError("Unknown live experiment scenario.")
         if not checkpoint():
             raise RuntimeError("initial_evidence_checkpoint_failed")
+        preparation = Future()
+
+        def run_preparation():
+            try:
+                preparation.set_result(prepare())
+            except BaseException as error:
+                preparation.set_exception(error)
+
+        if deadline - time.monotonic() <= 2 * FINAL_CHECKPOINT_RESERVE:
+            raise TimeoutError("remote_preparation_deadline_expired")
+        Thread(target=run_preparation, daemon=True).start()
+        try:
+            summary.update(preparation.result(
+                timeout=max(0, deadline - time.monotonic() - 2 * FINAL_CHECKPOINT_RESERVE)))
+        except TimeoutError:
+            raise TimeoutError("remote_preparation_deadline_expired") from None
+        if not checkpoint():
+            raise RuntimeError("prepared_evidence_checkpoint_failed")
         remaining = deadline - time.monotonic() - FINAL_CHECKPOINT_RESERVE
         child_budget = min(BUDGET - FINAL_CHECKPOINT_RESERVE, int(remaining))
         from src.live_placement_experiment import MINIMUM_BUDGET

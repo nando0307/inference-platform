@@ -1,16 +1,20 @@
 import importlib.util
+from importlib.metadata import version as installed_version
 import io
 from contextlib import contextmanager
 import json
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 from click.testing import CliRunner
+
+from src import live_placement_experiment
 
 ROUND_TRIP_CHECKS = {
     "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
@@ -30,6 +34,10 @@ COMPENSATION_CHECKS = {
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def fixture_package_version(name):
+    return "1.0.0" if name == "vllm" else installed_version(name)
 
 
 class ModalLivePlacementTests(unittest.TestCase):
@@ -56,6 +64,74 @@ class ModalLivePlacementTests(unittest.TestCase):
                 self.assertIs(packet["allocation_started"], False)
                 self.assertEqual(packet["preflight"]["scenario"], scenario)
             remote.assert_not_called()
+
+    def test_blocked_remote_preparation_checkpoints_without_starting_workers(self):
+        for blocked_step in ("cache", "imports", "gpu", "config"):
+            with self.subTest(step=blocked_step), tempfile.TemporaryDirectory() as directory:
+                entered = threading.Event()
+                release = threading.Event()
+                commits = []
+                modal = types.ModuleType("modal")
+                modal.App = lambda _name: types.SimpleNamespace(
+                    function=lambda **_kwargs: lambda function: function,
+                    local_entrypoint=lambda: lambda function: function)
+                static = types.ModuleType("modal_two_gpu_validation")
+                static.image = static.cache_volume = object()
+                static.RUN_ROOT = Path(directory)
+                static.PROJECT_ROOT = ROOT
+
+                def wait_at(step):
+                    if step == blocked_step:
+                        entered.set()
+                        release.wait(2)
+                        raise RuntimeError("fixture preparation released")
+
+                def cache():
+                    wait_at("cache")
+                    return {}
+
+                def imports():
+                    wait_at("imports")
+
+                def gpu(**_kwargs):
+                    wait_at("gpu")
+                    return [], {}
+
+                def render(_template, output, _devices):
+                    wait_at("config")
+                    Path(output).write_text("{}", encoding="utf-8")
+                    return None, "digest"
+
+                async def commit():
+                    commits.append(True)
+
+                static._prepare_cache = cache
+                static._check_gateway_imports = imports
+                static._gpu_snapshot = gpu
+                static.render_config = render
+                static.result_volume = types.SimpleNamespace(commit=types.SimpleNamespace(aio=commit))
+                with patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}), \
+                     patch("subprocess.Popen", side_effect=AssertionError("worker started")) as start, \
+                     patch("importlib.metadata.version", side_effect=fixture_package_version):
+                    spec = importlib.util.spec_from_file_location(
+                        "modal_live_placement_preparation_test", ROOT / "modal_live_placement.py")
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)
+                    module.BUDGET = 0.3
+                    module.FINAL_CHECKPOINT_RESERVE = 0.05
+                    try:
+                        result = module.validate("round-trip", "commit", "source")
+                        self.assertTrue(entered.is_set())
+                        self.assertEqual(result["status"], "incomplete")
+                        self.assertEqual(result["failure"]["code"], "timeout")
+                        self.assertGreaterEqual(len(commits), 2)
+                        persisted = json.loads((static.RUN_ROOT / result["run_id"] /
+                                                "summary-v1.json").read_text(encoding="utf-8"))
+                        self.assertEqual(persisted["status"], "incomplete")
+                        self.assertEqual(persisted["evidence_commit"], "commit_pending")
+                        start.assert_not_called()
+                    finally:
+                        release.set()
 
     def test_checkpoint_failure_stops_child(self):
         modal = types.ModuleType("modal")
@@ -90,7 +166,7 @@ class ModalLivePlacementTests(unittest.TestCase):
         async def commit():
             nonlocal checkpoints
             checkpoints += 1
-            if checkpoints == 2:
+            if checkpoints == 3:
                 raise OSError("evidence volume full")
 
         static.result_volume = types.SimpleNamespace(commit=types.SimpleNamespace(aio=commit))
@@ -100,7 +176,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                 "modal": modal, "modal_two_gpu_validation": static}), patch(
                 "src.vllm_engine.stop_process_group") as stop, patch("subprocess.Popen", return_value=process):
             static.RUN_ROOT = Path(directory)
-            with patch("importlib.metadata.version", return_value="test"):
+            with patch("importlib.metadata.version", side_effect=fixture_package_version):
                 spec = importlib.util.spec_from_file_location("modal_live_placement_test", ROOT / "modal_live_placement.py")
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
@@ -234,7 +310,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                     async def expire_after_child_checkpoint():
                         nonlocal counter
                         counter += 1
-                        if counter == 2:
+                        if counter == 3:
                             expired[0] = True
 
                     static.result_volume = types.SimpleNamespace(
@@ -245,7 +321,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                     async def fail_second_commit():
                         nonlocal counter
                         counter += 1
-                        if counter == 2:
+                        if counter == 3:
                             raise OSError("fixture commit failure")
 
                     static.result_volume = types.SimpleNamespace(
@@ -257,7 +333,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                      patch("src.vllm_engine.stop_process_group", side_effect=stop), \
                      patch.object(Path, "iterdir", new=proc_entries), \
                      patch.object(Path, "read_text", new=proc_text), \
-                     patch("importlib.metadata.version", return_value="fixture"):
+                     patch("importlib.metadata.version", side_effect=fixture_package_version):
                     result = module.validate("round-trip", "commit", "source")
                 if defect in ("none", "child_success_real"):
                     self.assertEqual(result["gateway_child"]["exit_code"], 0)
@@ -290,7 +366,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                         self.assertEqual(result["failure"]["code"], "timeout")
                         self.assertTrue(result["runner_requested_child_stop"])
                         self.assertIs(result["child_stop"]["stopped"], True)
-                        self.assertEqual(counter, 2)
+                        self.assertEqual(counter, 3)
                         self.assertNotIn("evidence_commit_error", result)
 
     def test_local_finalization_requires_provider_stop_and_persistence(self):
@@ -393,7 +469,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                 self.assertTrue(observed)
 
     def test_child_command_prints_receipt_not_raw_artifacts(self):
-        from src import live_placement_experiment as child_module
+        child_module = live_placement_experiment
 
         raw = {"status": "pending",
                "request_rows": [{"request_id": "private-request"}],
