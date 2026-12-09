@@ -58,13 +58,14 @@ python -m src.live_placement_experiment \
   --scenario round-trip --preflight
 ```
 
-The Modal wrapper also has an explicit local preflight for each scenario. It
-prints the immutable source bundle hash and resource/deadline packet, then
-returns without calling the remote function:
+The Modal wrapper also has an explicit credential-free local preflight for each
+scenario. Invoke it directly because `modal run` requires Modal credentials even
+for a local entrypoint. It prints the immutable source bundle hash and
+resource/deadline packet without contacting Modal:
 
 ```bash
-modal run modal_live_placement.py --scenario round-trip --preflight
-modal run modal_live_placement.py --scenario compensation --preflight
+python modal_live_placement.py --scenario round-trip --preflight
+python modal_live_placement.py --scenario compensation --preflight
 ```
 
 After reviewing current Modal rates, workspace budget, and the exact commit,

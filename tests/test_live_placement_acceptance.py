@@ -1,7 +1,6 @@
 """Real TCP acceptance tests for the live-placement experiment runner."""
 
 import asyncio
-import io
 import json
 import os
 import signal
@@ -17,7 +16,7 @@ from unittest.mock import patch
 import httpx
 
 from src.live_placement_adapter import catalog_config, LivePlacementAdapter
-from src.live_placement_experiment import Evidence, experiment, main, validate_public_completion
+from src.live_placement_experiment import Evidence, experiment, validate_public_completion
 from src.serving_config import load_config
 from src.worker_manager import MultiWorkerManager
 
@@ -39,6 +38,8 @@ def free_port():
 class CpuEngine:
     fixture_processes = {}
     fixture_revisions = {}
+    fixture_environments = {}
+    fixture_owned_processes = []
 
     def __init__(self, definition):
         self.definition = definition
@@ -47,15 +48,34 @@ class CpuEngine:
         self.alive = False
 
     def is_alive(self):
-        return self.alive
+        process = self.fixture_processes.get(self.definition.id)
+        return self.alive and process is not None and process.poll() is None
 
     async def start(self, model):
+        endpoint = self.definition.endpoint
+        process = subprocess.Popen(
+            [sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
+            cwd=ROOT, env=self.fixture_environments[self.definition.id],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True, close_fds=True)
+        self.fixture_processes[self.definition.id] = process
+        self.fixture_owned_processes.append(process)
+        async with asyncio.timeout(5), httpx.AsyncClient(trust_env=False, timeout=0.5) as client:
+            while True:
+                try:
+                    health = await client.get(endpoint + "/health")
+                    models = await client.get(endpoint + "/v1/models")
+                    if health.status_code == 200 and models.json()["data"][0]["id"] == model:
+                        break
+                except httpx.HTTPError:
+                    pass
+                await asyncio.sleep(0.02)
         self.model = model
         self.alive = True
 
     async def stop(self):
-        if self.definition.id == "small-1" and self.alive:
-            process = self.fixture_processes[self.definition.id]
+        process = self.fixture_processes.get(self.definition.id)
+        if process is not None:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
                 await asyncio.to_thread(process.wait, 3)
@@ -99,7 +119,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.mode_file.write_text("valid", encoding="utf-8")
         self.event_files = {}
         self.workers = []
-        self.configs = await self._start_controlled_workers()
+        self.configs = self._configure_controlled_workers()
 
     async def asyncTearDown(self):
         try:
@@ -119,7 +139,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.temporary.cleanup()
 
-    async def _start_controlled_workers(self):
+    def _configure_controlled_workers(self):
         configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json")
                    for key in ("B", "D")}
         endpoints = {}
@@ -150,14 +170,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 "FIXTURE_PROBE_PENDING": str(self.probe_pending),
                 "FIXTURE_PROBE_RELEASE": str(self.probe_release),
             })
-            process = subprocess.Popen([sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
-                cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
             self.fixture_environments[worker_id] = env
-            self.workers.append(process)
-            self.fixture_processes[worker_id] = process
             self.event_files[worker_id] = event_file
-            await self.assert_worker_ready(endpoint, worker.model)
         rewritten = {}
         for name, config in configs.items():
             workers = tuple(replace(worker, endpoint=endpoints[worker.id]) for worker in config.workers)
@@ -165,32 +179,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.fixture_tokens = fixture_tokens
         return rewritten
 
-    async def assert_worker_ready(self, endpoint, model):
-        async with httpx.AsyncClient(trust_env=False, timeout=0.5) as client:
-            for _ in range(100):
-                try:
-                    health = await client.get(endpoint + "/health")
-                    models = await client.get(endpoint + "/v1/models")
-                    if health.status_code == 200 and models.json()["data"][0]["id"] == model:
-                        return
-                except httpx.HTTPError:
-                    pass
-                await asyncio.sleep(0.02)
-        raise AssertionError(f"controlled worker did not start: {endpoint}")
-
     async def run_experiment(self, scenario, mode="valid", *, identity_fault=None):
-        if self.fixture_processes["small-1"].poll() is not None:
-            endpoint = next(worker.endpoint for worker in self.configs["B"].workers
-                            if worker.id == "small-1")
-            process = subprocess.Popen(
-                [sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
-                cwd=ROOT, env=self.fixture_environments["small-1"], stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, close_fds=True)
-            self.workers.append(process)
-            self.fixture_processes["small-1"] = process
-            await self.assert_worker_ready(endpoint, next(worker.model
-                for worker in self.configs["B"].workers if worker.id == "small-1"))
+        self.fixture_processes = {}
         self.mode_file.write_text(mode, encoding="utf-8")
         catalog, _ = catalog_config(self.configs, "D")
         order = [worker.id for worker in catalog.workers]
@@ -200,6 +190,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         real_adapter_init = LivePlacementAdapter.__init__
         real_verify = MultiWorkerManager._verify_replica_identity
         CpuEngine.fixture_processes = self.fixture_processes
+        CpuEngine.fixture_environments = self.fixture_environments
+        CpuEngine.fixture_owned_processes = self.workers
         CpuEngine.fixture_revisions = {
             model.id: model.revision for model in self.configs["D"].models.values()}
 
@@ -234,8 +226,18 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
             async with asyncio.timeout(120):
-                return await experiment(self.configs, scenario, 1568, output,
-                                        host="127.0.0.1", port=port)
+                result = await experiment(self.configs, scenario, 1568, output,
+                                          host="127.0.0.1", port=port)
+            if result["checks"].get("cleanup_complete") is True:
+                owned = {process.pid: process for process in self.workers}
+                for identity in result["worker_runtime_identity"].values():
+                    if isinstance(identity, dict):
+                        pgid = identity["pgid"]
+                        self.assertIn(pgid, owned)
+                        self.assertIsNotNone(owned[pgid].poll())
+                        with self.assertRaises(ProcessLookupError):
+                            os.killpg(pgid, 0)
+            return result
 
     def assert_added_worker_retired(self, summary):
         process = self.fixture_processes["small-1"]
@@ -431,16 +433,20 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 request_id="0123456789abcdef0123456789abcdef", model="m")
 
     async def test_child_cpu_preflight_never_starts_a_gateway(self):
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
+            str(ROOT / "tests/fixtures/preflight_guard"), str(ROOT),
+            os.environ.get("PYTHONPATH", ""))))
         for scenario in ("round-trip", "compensation"):
-            arguments = ["live-placement", "--config-b", str(ROOT / "configs/serving-b.json"),
-                         "--config-d", str(ROOT / "configs/serving-d.json"),
-                         "--scenario", scenario, "--preflight"]
-            output = io.StringIO()
-            with patch("sys.argv", arguments), patch("sys.stdout", output), \
-                 patch("src.live_placement_experiment.create_app",
-                       side_effect=AssertionError("preflight started gateway")):
-                main()
-            self.assertEqual(json.loads(output.getvalue())["scenario"], scenario)
+            command = [sys.executable, "-m", "src.live_placement_experiment",
+                       "--config-b", str(ROOT / "configs/serving-b.json"),
+                       "--config-d", str(ROOT / "configs/serving-d.json"),
+                       "--scenario", scenario, "--preflight"]
+            completed = subprocess.run(command, cwd=ROOT, env=environment,
+                                       capture_output=True, text=True, timeout=120)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            packet = json.loads(completed.stdout)
+            self.assertEqual(packet["scenario"], scenario)
+            self.assertEqual(packet["acceptance_id"], "live-db-t4-v2")
 
     async def test_evidence_failure_still_shuts_down_gateway_and_workers(self):
         original_shutdown = MultiWorkerManager.shutdown

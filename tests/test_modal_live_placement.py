@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -297,27 +298,17 @@ class ModalLivePlacementTests(unittest.TestCase):
                 self.assertTrue(observed)
 
     def test_both_preflight_scenarios_do_not_call_modal_remote(self):
-        modal = types.ModuleType("modal")
-        modal.App = lambda _name: types.SimpleNamespace(
-            function=lambda **_kwargs: lambda function: function,
-            local_entrypoint=lambda: lambda function: function)
-        static = types.ModuleType("modal_two_gpu_validation")
-        static.image = static.cache_volume = static.result_volume = object()
-        static.PROJECT_ROOT = ROOT
-        static.source_bundle_hash = lambda: "fixture-source-hash"
-        spec = importlib.util.spec_from_file_location(
-            "modal_live_placement_preflight_test", ROOT / "modal_live_placement.py")
-        with patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-            remote = Mock(side_effect=AssertionError("preflight attempted a Modal allocation"))
-            module.validate.remote = remote
-            for scenario in ("round-trip", "compensation"):
-                output = io.StringIO()
-                with patch("sys.stdout", output):
-                    module.main(scenario=scenario, preflight=True)
-                packet = json.loads(output.getvalue())
-                self.assertEqual(packet["scenario"], scenario)
-                self.assertEqual(packet["preflight"]["acceptance_id"], "live-db-t4-v2")
-                self.assertFalse(packet["allocation_started"])
-            remote.assert_not_called()
+        environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
+            str(ROOT / "tests/fixtures/preflight_guard"), str(ROOT),
+            os.environ.get("PYTHONPATH", ""))), NO_COLOR="1", TERM="dumb",
+            MODAL_TOKEN_ID="", MODAL_TOKEN_SECRET="")
+        for scenario in ("round-trip", "compensation"):
+            completed = subprocess.run([sys.executable, "modal_live_placement.py",
+                                        "--scenario", scenario, "--preflight"], cwd=ROOT,
+                                       env=environment, capture_output=True, text=True, timeout=120)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            packet, _ = json.JSONDecoder().raw_decode(
+                completed.stdout[completed.stdout.index("{"):])
+            self.assertEqual(packet["scenario"], scenario)
+            self.assertEqual(packet["preflight"]["acceptance_id"], "live-db-t4-v2")
+            self.assertFalse(packet["allocation_started"])

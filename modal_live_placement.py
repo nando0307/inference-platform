@@ -1,5 +1,6 @@
 """Explicitly approved, bounded two-T4 live placement experiment."""
 
+import argparse
 import asyncio
 import csv
 import json
@@ -297,7 +298,7 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
         from src.serving_config import load_config
 
         configs = {
-            layout: load_config(static.PROJECT_ROOT / f"configs/serving-{layout.lower()}.json")
+            layout: load_config(static.ROOT / f"configs/serving-{layout.lower()}.json")
             for layout in ("B", "D")
         }
         _, _, packet = validate_preflight(configs, scenario, BUDGET)
@@ -374,3 +375,12 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
     print(json.dumps(result, indent=2, sort_keys=True))
     if result["status"] != "completed":
         raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="CPU-only live-placement preflight")
+    parser.add_argument("--scenario", choices=("round-trip", "compensation"),
+                        default="round-trip")
+    parser.add_argument("--preflight", action="store_true", required=True)
+    arguments = parser.parse_args()
+    main(scenario=arguments.scenario, preflight=arguments.preflight)
