@@ -165,6 +165,8 @@ def _failure_code(error):
         return "request_timeout"
     if isinstance(error, httpx.HTTPStatusError):
         return "http_rejected"
+    if isinstance(error, httpx.TimeoutException):
+        return "request_timeout"
     if isinstance(error, httpx.HTTPError):
         return "transport_failed"
     if isinstance(error, (ValueError, TypeError, KeyError)):
@@ -316,6 +318,15 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         experiment_deadline,
                         asyncio.get_running_loop().time() + REQUEST_TIMEOUT_S,
                     )
+
+                    def record_cancelled():
+                        timed_out = asyncio.get_running_loop().time() >= request_deadline
+                        row.update(outcome="timeout" if timed_out else "cancelled",
+                                   error_code="request_timeout" if timed_out else "request_cancelled")
+                        row.setdefault("completed_at_monotonic", time.perf_counter())
+                        row["duration_ms"] = (row["completed_at_monotonic"] - sent_at) * 1000
+                        evidence.add_request(row)
+
                     try:
                         remaining = request_deadline - asyncio.get_running_loop().time()
                         if remaining <= 0:
@@ -351,7 +362,10 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                     "body_bytes": len(body)})
                     except BaseException as error:
                         if isinstance(error, asyncio.CancelledError):
+                            record_cancelled()
                             raise
+                        if isinstance(error, (TimeoutError, httpx.TimeoutException)):
+                            row["outcome"] = "timeout"
                         row["error_code"] = _failure_code(error)
                         if isinstance(error, httpx.HTTPStatusError):
                             row["http_status"] = error.response.status_code
@@ -359,11 +373,15 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     row["duration_ms"] = (row["completed_at_monotonic"] - sent_at) * 1000
                     request_id = row.get("request_id")
                     if request_id:
-                        terminal = await evidence.wait_for(
-                            lambda: any(item.get("event") in {"released", "canceled"}
-                                        for item in evidence.event_rows(request_id)),
-                            request_deadline,
-                        )
+                        try:
+                            terminal = await evidence.wait_for(
+                                lambda: any(item.get("event") in {"released", "canceled"}
+                                            for item in evidence.event_rows(request_id)),
+                                request_deadline,
+                            )
+                        except asyncio.CancelledError:
+                            record_cancelled()
+                            raise
                         request_events = evidence.event_rows(request_id)
                         terminal_event = next((item for item in reversed(request_events)
                                                if item.get("event") in {"released", "canceled"}), None)

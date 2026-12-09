@@ -527,6 +527,58 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             validate_public_completion(raw, status=200, content_type="application/json",
                 request_id="0123456789abcdef0123456789abcdef", model="m")
 
+    async def test_cancellation_during_stream_or_event_join_keeps_diagnostic_row(self):
+        original_stream = httpx.Response.aiter_bytes
+        original_wait = Evidence.wait_for
+
+        async def cancel_stream(response, *args, **kwargs):
+            if (response.request.url.path == "/v1/chat/completions"
+                    and response.request.url.port == self.gateway_port):
+                raise asyncio.CancelledError
+            async for chunk in original_stream(response, *args, **kwargs):
+                yield chunk
+
+        async def cancel_join(collector, predicate, deadline):
+            if collector.phase() == "warmups":
+                raise asyncio.CancelledError
+            return await original_wait(collector, predicate, deadline)
+
+        for boundary in ("stream", "join"):
+            with self.subTest(boundary=boundary), \
+                 patch.object(httpx.Response, "aiter_bytes",
+                              new=cancel_stream if boundary == "stream" else original_stream), \
+                 patch.object(Evidence, "wait_for",
+                              new=cancel_join if boundary == "join" else original_wait):
+                with self.assertRaises(asyncio.CancelledError):
+                    await self.run_experiment("round-trip", f"cancel-{boundary}")
+            summary = json.loads((self.root / f"run-round-trip-cancel-{boundary}" /
+                                  "experiment.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "incomplete")
+            cancelled = [row for row in summary["request_rows"] if row["outcome"] == "cancelled"]
+            self.assertEqual(len(cancelled), 1)
+            self.assertRegex(cancelled[0]["request_id"], r"^[0-9a-f]{32}$")
+            self.assertEqual(cancelled[0]["error_code"], "request_cancelled")
+            self.assertEqual(cancelled[0]["phase"], "warmup")
+
+    async def test_http_timeout_keeps_sanitized_diagnostic_row(self):
+        original_stream = httpx.Response.aiter_bytes
+
+        async def timeout_stream(response, *args, **kwargs):
+            if (response.request.url.path == "/v1/chat/completions"
+                    and response.request.url.port == self.gateway_port):
+                raise httpx.ReadTimeout("fixture exception body")
+            async for chunk in original_stream(response, *args, **kwargs):
+                yield chunk
+
+        with patch.object(httpx.Response, "aiter_bytes", new=timeout_stream):
+            summary = await self.run_experiment("round-trip", "http-timeout")
+        self.assertEqual(summary["status"], "incomplete")
+        timed_out = [row for row in summary["request_rows"] if row["outcome"] == "timeout"]
+        self.assertTrue(timed_out)
+        self.assertEqual(timed_out[0]["error_code"], "request_timeout")
+        self.assertRegex(timed_out[0]["request_id"], r"^[0-9a-f]{32}$")
+        self.assertNotIn("fixture exception body", json.dumps(summary))
+
     async def test_child_cpu_preflight_never_starts_a_gateway(self):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
             str(ROOT / "tests/fixtures/preflight_guard"), str(ROOT),
