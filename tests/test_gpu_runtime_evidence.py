@@ -38,7 +38,11 @@ class RuntimeEvidenceTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "posix" and Path("/proc/self/stat").exists(), "Linux /proc required")
     def test_process_rows_reports_current_process_ancestry(self):
         row = next(row for row in MultiWorkerManager._process_rows() if row["pid"] == os.getpid())
-        self.assertEqual(row, {"pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp()})
+        self.assertEqual(
+            {key: row[key] for key in ("pid", "ppid", "pgid")},
+            {"pid": os.getpid(), "ppid": os.getppid(), "pgid": os.getpgrp()},
+        )
+        self.assertGreater(row["start_ticks"], 0)
 
     def setUp(self):
         self.worker = SimpleNamespace(id='small-0', model=LOW_MODEL, gpu_uuid=GPU)

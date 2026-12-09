@@ -188,6 +188,7 @@ class MultiWorkerManager:
         self.shutdown_incomplete = False
         self.cleanup_pending = False
         self.events = deque(maxlen=2048)
+        self.event_observer = None
         interval = float(os.environ.get("VLLM_METRICS_INTERVAL_S", "5"))
         if not math.isfinite(interval) or not 1 <= interval <= 60:
             raise ValueError("VLLM_METRICS_INTERVAL_S must be between 1 and 60 seconds.")
@@ -201,8 +202,18 @@ class MultiWorkerManager:
         self.routing_decision = DurationWindow()
 
     def emit(self, event, worker=None, **fields):
-        self.events.append({"timestamp": perf_counter(), "event": event,
-                            "worker": worker.definition.id if worker else None, **fields})
+        row = {"timestamp": perf_counter(), "event": event,
+               "worker": worker.definition.id if worker else None, **fields}
+        if worker is not None:
+            row.setdefault("generation", worker.generation)
+            row.setdefault("model", worker.definition.model)
+        self.events.append(row)
+        if self.event_observer is not None:
+            try:
+                self.event_observer(row)
+            except Exception:
+                # Evidence collection must never alter inference or lifecycle behavior.
+                pass
         if worker is not None and event in {
             "ready", "startup_failed", "cleanup_failed", "unready", "worker_failed"
         }:
@@ -286,6 +297,10 @@ class MultiWorkerManager:
                     self._verify_replica_identity(worker, worker.generation, launch)
                 else:
                     await worker.engine.start(worker.definition.model)
+                    if (getattr(self, "require_runtime_identity", False)
+                            and callable(getattr(worker.engine, "runtime_evidence", None))):
+                        self._verify_replica_identity(
+                            worker, worker.generation, None, worker.engine.runtime_evidence)
 
         async def start_worker(worker):
             try:
@@ -411,9 +426,19 @@ class MultiWorkerManager:
             if process is None or process.pid <= 1:
                 raise RuntimeError("Replica process identity is unavailable.")
             from .gpu_runtime_evidence import verify_runtime_evidence
+            process_rows = self._process_rows()
             runtime_evidence = verify_runtime_evidence(
                 evidence_launch["directory"], worker.definition,
-                evidence_launch["nonce"], process.pid, self._process_rows())
+                evidence_launch["nonce"], process.pid, process_rows)
+            processes_by_pid = {row["pid"]: row for row in process_rows}
+            ancestry = []
+            cursor = runtime_evidence["pid"]
+            while cursor in processes_by_pid:
+                row = processes_by_pid[cursor]
+                ancestry.append(dict(row))
+                if cursor == runtime_evidence["pgid"]:
+                    break
+                cursor = row["ppid"]
         else:
             runtime_evidence = verifier(
                 worker.definition, generation)
@@ -421,6 +446,7 @@ class MultiWorkerManager:
                     runtime_evidence.get(key) != worker.definition.gpu_uuid
                     for key in ("gpu_uuid",)):
                 raise RuntimeError("Replica runtime GPU identity conflicts with placement.")
+            ancestry = runtime_evidence.get("process_ancestry", [])
         self.runtime_identity[(worker_id, generation)] = {
             "worker": worker_id, "generation": generation,
             "gpu_uuid": runtime_evidence["gpu_uuid"],
@@ -429,6 +455,11 @@ class MultiWorkerManager:
             "pid": runtime_evidence["pid"], "pgid": runtime_evidence["pgid"],
             "start_ticks": runtime_evidence["start_ticks"],
             "evidence_source": runtime_evidence["source"],
+            "worker_id": runtime_evidence.get("worker_id", worker_id),
+            "revision": runtime_evidence.get("revision", self._revision(worker.definition.model)),
+            "launch_nonce": runtime_evidence.get("nonce"),
+            "process_parent_pid": runtime_evidence.get("ppid"),
+            "process_ancestry": ancestry,
         }
 
     @staticmethod
@@ -445,12 +476,12 @@ class MultiWorkerManager:
             try:
                 fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
                 rows.append({"pid": int(entry.name), "ppid": int(fields[1]),
-                             "pgid": int(fields[2])})
+                             "pgid": int(fields[2]), "start_ticks": int(fields[19])})
             except (OSError, ValueError, IndexError):
                 continue
         return rows
 
-    async def drain_replica(self, worker_id, *, expected_generation, deadline):
+    async def drain_replica(self, worker_id, *, expected_generation, deadline, operation_id=None):
         """Stop new routing, wait for accepted work, then retire this generation."""
         if self.mode != "local" or self.closing:
             raise RuntimeError("Live replica removal requires an active local manager.")
@@ -462,6 +493,10 @@ class MultiWorkerManager:
                    for w in self.workers.values()) <= 1:
                 raise RuntimeError("Cannot drain the last ready replica of a model.")
             worker.state = "draining"
+            self.emit("placement_drain_started", worker, operation_id=operation_id,
+                      phase="draining", active=len(worker.active), queued=len(worker.queue),
+                      pins=sum(pin.worker_id == worker_id and pin.generation == expected_generation
+                               for pin in self.lifecycle.pins.values()))
             try:
                 async with asyncio.timeout_at(deadline):
                     while worker.inflight or any(
@@ -469,6 +504,8 @@ class MultiWorkerManager:
                             for pin in self.lifecycle.pins.values()):
                         await asyncio.sleep(0.01)
                     await self.lifecycle.drain(worker_id)
+                self.emit("placement_drain_completed", worker, operation_id=operation_id,
+                          phase="retired", retired_generation=expected_generation)
             except BaseException:
                 worker.last_error = "placement_drain_incomplete"
                 raise
@@ -504,6 +541,10 @@ class MultiWorkerManager:
             self.active_worker_ids = worker_ids
             self.active_placement = target
             self.placement_receipts[operation_id] = dict(receipt)
+            self.emit("placement_committed", operation_id=operation_id, phase="committed",
+                      source=expected_placement, target=target,
+                      workers=sorted(worker_ids),
+                      generations={key: self.workers[key].generation for key in sorted(worker_ids)})
             return dict(receipt)
 
     @staticmethod
@@ -664,7 +705,8 @@ class MultiWorkerManager:
         self.routing_credits[body.model] = next_credits
         self.routing_outcomes["reserved"] += 1
         self.routing_decision.record((perf_counter() - start) * 1000)
-        self.emit("queued", worker, request_id=request_id, policy=self.config.policy)
+        self.emit("queued", worker, request_id=request_id, policy=self.config.policy,
+                  phase="reserved")
         task = asyncio.create_task(self._prepare(lease), name=f"prepare-{worker.definition.id}")
         lease.prepare_task = task
         self.tasks.add(task)
@@ -707,7 +749,7 @@ class MultiWorkerManager:
                 raise RouterError(503, "not_ready", "The selected worker lost its admission slot.")
             lease.ready_at = perf_counter()
             lease.ready.set_result(lease)
-            self.emit("admitted", worker, request_id=lease.request_id)
+            self.emit("admitted", worker, request_id=lease.request_id, phase="admitted")
         except asyncio.CancelledError:
             self.cancel_waiting(lease)
             raise
@@ -808,7 +850,9 @@ class MultiWorkerManager:
         if lease.usage is not None:
             worker.tokens["prompt"] += lease.usage["prompt_tokens"]
             worker.tokens["completion"] += lease.usage["completion_tokens"]
-        self.emit("released", worker, request_id=lease.request_id, outcome=outcome)
+        self.emit("released", worker, request_id=lease.request_id, outcome=outcome,
+                  phase="settled", http_status=lease.http_status,
+                  error_code=lease.error_code, usage=lease.usage)
         uncertain = False
         if self.mode == "local":
             uncertain = not self.lifecycle.release(self.gateway_owner, worker.definition.id,
