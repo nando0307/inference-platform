@@ -168,7 +168,10 @@ class ModalLivePlacementTests(unittest.TestCase):
                         return "123 (python) S 1 123 123 0"
                     return original_read_text(path, *args, **kwargs)
 
-                def gpu_sample(*_args, **_kwargs):
+                def gpu_sample(*args, **kwargs):
+                    self.assertEqual(args[0], ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
+                                               "--format=csv,noheader,nounits"])
+                    self.assertTrue(kwargs["check"])
                     if defect == "gpu_error":
                         raise OSError("GPU observation unavailable")
                     return types.SimpleNamespace(
@@ -206,7 +209,8 @@ class ModalLivePlacementTests(unittest.TestCase):
                     self.assertEqual(result["cleanup"]["status"], "complete")
                     persisted = json.loads((static.RUN_ROOT / result["run_id"] /
                                             "summary-v1.json").read_text(encoding="utf-8"))
-                    self.assertEqual(persisted["evidence_commit"], "attempted")
+                    self.assertEqual(persisted["evidence_commit"], "commit_pending")
+                    self.assertEqual(persisted["status"], "pending")
                     self.assertEqual(result["evidence_commit"], "committed")
                 else:
                     self.assertEqual(result["status"], "incomplete", result)

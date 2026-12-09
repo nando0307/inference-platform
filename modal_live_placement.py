@@ -75,14 +75,14 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
 
     def checkpoint():
         summary_path = run_dir / "summary-v1.json"
-        summary["evidence_commit"] = "attempted"
-        save_atomic(summary_path, summary)
         remaining = deadline - time.monotonic()
         commit_async = getattr(static.result_volume.commit, "aio", None)
         if remaining <= 0 or commit_async is None:
             summary["evidence_commit"] = "unknown"
             save_atomic(summary_path, summary)
             return False
+        summary["evidence_commit"] = "commit_pending"
+        save_atomic(summary_path, summary)
         try:
             asyncio.run(asyncio.wait_for(commit_async(), timeout=remaining))
         except Exception as error:
@@ -113,7 +113,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
 
     def gpu_compute_processes(timeout):
         completed = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid,uuid", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=timeout, check=True)
         rows = []
         for pid, gpu_uuid in csv.reader(completed.stdout.splitlines()):

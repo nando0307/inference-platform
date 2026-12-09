@@ -119,8 +119,11 @@ Control calls execute inside the normal gateway process. Normal authenticated
 HTTP requests continue during changes. Raw operation and process records stay
 private; the finalized local summary is written under
 `two-gpu-validation-results/<run-id>/summary-v1.json`. Remote records remain
-pending until provider shutdown is confirmed locally. Downloaded evidence is
-excluded from subsequent image packaging and source hashes.
+pending until provider shutdown is confirmed locally. A remote checkpoint
+records `evidence_commit: commit_pending` before the volume commit; only the
+local finalized summary records `committed` after that commit returns. The
+remote checkpoint is not a receipt for its own persistence. Downloaded evidence
+is excluded from subsequent image packaging and source hashes.
 
 Placement intent and terminal evidence are atomically written beside the local
 worker lifecycle journals. A new adapter that finds this file blocks further

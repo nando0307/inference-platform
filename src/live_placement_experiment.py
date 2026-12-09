@@ -2,14 +2,12 @@
 
 import argparse
 import asyncio
-import hashlib
 import json
 import os
 import re
 import secrets
 import tempfile
 import time
-from dataclasses import asdict
 from pathlib import Path
 
 import httpx
@@ -57,16 +55,11 @@ def preflight(configs, scenario, budget):
         raise ValueError(f"Experiment budget must be between {required} and 1800 seconds.")
     if {model.id for model in catalog.models.values()} != set(MODEL_IDS.values()):
         raise ValueError("Serving configurations do not contain the two pinned acceptance models.")
-    config_hashes = {
-        name: hashlib.sha256(json.dumps(asdict(config), sort_keys=True,
-            separators=(",", ":")).encode()).hexdigest()
-        for name, config in configs.items()
-    }
     sequence = ["D", "B", "D"]
     return catalog, initial, {
         "mode": "live", "acceptance_id": "live-db-t4-v2", "scenario": scenario,
         "source": "D", "routing_policy": catalog.policy, "routing_policy_source": "D",
-        "config_semantic_sha256": config_hashes, "attempted_sequence": sequence,
+        "attempted_sequence": sequence,
         "budget_seconds": budget, "gpu_count": 2, "added_worker": "small-1",
         "memory_reserve": 0.1,
         "startup_capacity_policy": "experimental-declared-budget-on-idle-gpu",

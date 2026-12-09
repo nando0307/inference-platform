@@ -135,21 +135,14 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
                 await self.adapter.transition("B", operation_id="wrong-selector",
                     deadline=asyncio.get_running_loop().time() + 5)
 
-    async def test_experiment_packet_records_effective_policy_and_config(self):
+    async def test_experiment_packet_records_effective_policy(self):
         _, _, packet = preflight(self.configs, "round-trip", 1568)
         self.assertEqual(packet["routing_policy"], "least-inflight")
         self.assertEqual(packet["routing_policy_source"], "D")
-        self.assertEqual(set(packet["config_semantic_sha256"]), {"B", "D"})
-        self.assertEqual(packet["config_semantic_sha256"], {
-            "B": "b251c3a048e72c037ab6423d6b93df2b73df4ac3cc8d9856c1323bcbb1db4b95",
-            "D": "3e3958cacad514e2053bb098dec5a58b792e32c5b9ea32d3fb7738a427212b75",
-        })
         changed = dict(self.configs)
         changed["D"] = replace(changed["D"], policy="round-robin")
         _, _, revised = preflight(changed, "round-trip", 1568)
         self.assertEqual(revised["routing_policy"], "round-robin")
-        self.assertNotEqual(revised["config_semantic_sha256"]["D"], packet["config_semantic_sha256"]["D"])
-        self.assertEqual(revised["config_semantic_sha256"]["B"], packet["config_semantic_sha256"]["B"])
         _, _, compensation = preflight(self.configs, "compensation", 1568)
         self.assertEqual(compensation["attempted_sequence"], ["D", "B", "D"])
         self.assertNotIn("sequence", compensation)
