@@ -134,7 +134,7 @@ class ModalLivePlacementTests(unittest.TestCase):
         real_popen = subprocess.Popen
         for defect in ("none", "gpu_process", "gpu_error", "proc_error", "survivor", "sigterm",
                        "unrequested_sigterm", "unconfirmed_stop", "timeout",
-                       "child_nonzero", "child_nonzero_real", "child_incomplete"):
+                       "child_nonzero", "child_nonzero_real", "child_success_real", "child_incomplete"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
                 static.RUN_ROOT = Path(directory)
@@ -159,11 +159,12 @@ class ModalLivePlacementTests(unittest.TestCase):
                         "cleanup": {"lifecycle_pins": 0, "lifecycle_lock_released": True,
                                     "quarantined_workers": [], "cleanup_failed_workers": []},
                     })
-                    if defect == "child_nonzero_real":
+                    if defect in ("child_nonzero_real", "child_success_real"):
                         return real_popen([sys.executable, "-c",
                             "import sys; from pathlib import Path; p = Path(sys.argv[1]); "
                             "p.mkdir(mode=0o700); (p / 'experiment.json').write_text(sys.argv[2]); "
-                            "raise SystemExit(7)", str(output), payload],
+                            "raise SystemExit(int(sys.argv[3]))", str(output), payload,
+                            "0" if defect == "child_success_real" else "7"],
                             cwd=_kwargs["cwd"], start_new_session=True, close_fds=True,
                             stdout=_kwargs["stdout"], stderr=_kwargs["stderr"])
                     output.mkdir(mode=0o700)
@@ -232,7 +233,9 @@ class ModalLivePlacementTests(unittest.TestCase):
                      patch.object(Path, "read_text", new=proc_text), \
                      patch("importlib.metadata.version", return_value="fixture"):
                     result = module.validate("round-trip", "commit", "source")
-                if defect in ("none",):
+                if defect in ("none", "child_success_real"):
+                    self.assertEqual(result["gateway_child"]["exit_code"], 0)
+                    self.assertEqual(result["experiment"]["status"], "pending")
                     self.assertEqual(result["status"], "pending")
                     self.assertEqual(result["cleanup"]["status"], "complete")
                     persisted = json.loads((static.RUN_ROOT / result["run_id"] /
