@@ -26,7 +26,6 @@ FINAL_CHECKPOINT_RESERVE = 10
 FINAL_CLEANUP_RESERVE = 58
 LOCAL_PROVIDER_STOP = 58
 LOCAL_SUMMARY_RESERVE = 5
-MINIMUM_EXPERIMENT_BUDGET = 720 + 360 + 90 + 180 + 30 + 30 + FINAL_CLEANUP_RESERVE
 CHECKPOINT_INTERVAL = 5
 
 
@@ -197,14 +196,19 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             raise RuntimeError("initial_evidence_checkpoint_failed")
         remaining = deadline - time.monotonic() - FINAL_CHECKPOINT_RESERVE
         child_budget = min(BUDGET - FINAL_CHECKPOINT_RESERVE, int(remaining))
-        if child_budget < MINIMUM_EXPERIMENT_BUDGET:
+        from src.live_placement_experiment import MINIMUM_BUDGET
+        if child_budget < MINIMUM_BUDGET:
             raise TimeoutError("insufficient_child_budget_before_worker_start")
         child_output = run_dir / "local"
         child_command = [sys.executable, "-m", "src.live_placement_experiment",
             "--config-b", str(run_dir / "B.json"), "--config-d", str(run_dir / "D.json"),
             "--scenario", scenario, "--budget", str(child_budget), "--output", str(child_output)]
-        child = subprocess.Popen(child_command, cwd=static.PROJECT_ROOT,
-                                 start_new_session=True, close_fds=True)
+        child_log_path = run_dir / "child.log"
+        with child_log_path.open("xb") as child_log:
+            os.chmod(child_log_path, 0o600)
+            child = subprocess.Popen(child_command, cwd=static.PROJECT_ROOT,
+                                     start_new_session=True, close_fds=True,
+                                     stdout=child_log, stderr=subprocess.STDOUT)
         summary["gateway_child"] = {"pid": child.pid, "pgid": child.pid, "command": "live_placement_experiment"}
         if not checkpoint():
             raise RuntimeError("child_started_checkpoint_failed")
@@ -372,7 +376,12 @@ def main(scenario: str = "round-trip", approved_cost: str = "", preflight: bool 
         result["status"] = "incomplete"
         result["local_summary_write_error"] = type(error).__name__
         raise
-    print(json.dumps(result, indent=2, sort_keys=True))
+    print(json.dumps({"run_id": result["run_id"], "scenario": scenario,
+                      "status": result["status"],
+                      "evidence_commit": "committed" if result.get("evidence_commit") == "committed" else "unknown",
+                      "cleanup": "complete" if result.get("cleanup", {}).get("status") == "complete" else "unknown",
+                      "provider_termination": "confirmed" if result["provider_termination"].get("status") == "confirmed" else "unknown"},
+                     sort_keys=True))
     if result["status"] != "completed":
         raise SystemExit(1)
 

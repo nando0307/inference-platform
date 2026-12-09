@@ -8,7 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from src.live_placement_experiment import REQUIRED_CHECKS
 
@@ -146,6 +146,9 @@ class ModalLivePlacementTests(unittest.TestCase):
                 process.wait = Mock(return_value=process.returncode)
 
                 def start(command, **_kwargs):
+                    self.assertEqual(_kwargs["stderr"], subprocess.STDOUT)
+                    self.assertEqual(_kwargs["stdout"].name.endswith("child.log"), True)
+                    self.assertEqual(Path(_kwargs["stdout"].name).stat().st_mode & 0o777, 0o600)
                     output = Path(command[command.index("--output") + 1])
                     output.mkdir(mode=0o700)
                     (output / "experiment.json").write_text(json.dumps({
@@ -250,7 +253,8 @@ class ModalLivePlacementTests(unittest.TestCase):
             local_entrypoint=lambda: lambda function: function)
         static = types.ModuleType("modal_two_gpu_validation")
         static.image = static.cache_volume = static.result_volume = object()
-        static.ROOT = static.PROJECT_ROOT = ROOT
+        static.ROOT = ROOT
+        static.PROJECT_ROOT = ROOT / "container-only"
         static.app = object()
         static.RESULT_VOLUME = "cpu-fixture"
         static.source_bundle_hash = lambda: "fixture-hash"
@@ -264,18 +268,38 @@ class ModalLivePlacementTests(unittest.TestCase):
         with patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
+            module.validate.remote = Mock(side_effect=AssertionError("GPU allocation"))
+            for scenario in ("round-trip", "compensation"):
+                with patch("socket.socket.connect", side_effect=AssertionError("network")), \
+                     patch("socket.create_connection", side_effect=AssertionError("network")), \
+                     patch("sys.stdout", new_callable=io.StringIO) as output:
+                    module.main(scenario=scenario, preflight=True)
+                packet = json.loads(output.getvalue())
+                self.assertEqual(packet["scenario"], scenario)
+                self.assertEqual(packet["preflight"]["acceptance_id"], "live-db-t4-v2")
+                self.assertFalse(packet["allocation_started"])
+            module.validate.remote.assert_not_called()
             valid = {name: True for name in ROUND_TRIP_CHECKS}
             remote = {
                 "scenario": "round-trip", "run_id": "fixture-run", "status": "pending",
                 "checks": valid, "evidence_commit": "committed", "cleanup": {"status": "complete"},
                 "provider_termination": {"status": "unknown"},
+                "request_rows": [{"request_id": "private-request"}],
+                "event_rows": [{"event": "private-event"}],
+                "snapshots": [{"worker": "private-worker"}],
             }
             module.validate.remote = Mock(return_value=dict(remote))
             with patch("subprocess.check_output", return_value="fixture-commit"), \
                  patch("builtins.input", return_value="RUN-LIVE"), \
-                 patch("sys.stdout", io.StringIO()):
+                 patch("sys.stdout", new_callable=io.StringIO) as output:
                 module.main(approved_cost="fixture-only")
                 self.assertEqual(saved[-1]["status"], "completed")
+                receipt = json.loads(output.getvalue().splitlines()[-1])
+                self.assertEqual(receipt["status"], "completed")
+                self.assertEqual(receipt["evidence_commit"], "committed")
+                self.assertNotIn("private-request", output.getvalue())
+                self.assertNotIn("private-event", output.getvalue())
+                self.assertNotIn("private-worker", output.getvalue())
                 for defect in ("missing", "string", "provider_stop", "remote_failure", "malformed",
                                "missing_run_id", "invalid_run_id", "invalid_cleanup", "invalid_checks",
                                "invalid_provider"):
@@ -320,6 +344,26 @@ class ModalLivePlacementTests(unittest.TestCase):
                     module.main(approved_cost="fixture-only")
                 static._write_local_final_summary.assert_called_once()
                 self.assertTrue(observed)
+
+    def test_child_command_prints_receipt_not_raw_artifacts(self):
+        from src import live_placement_experiment as child_module
+
+        raw = {"run_id": "fixture-run", "status": "pending",
+               "request_rows": [{"request_id": "private-request"}],
+               "event_rows": [{"event": "private-event"}],
+               "snapshots": [{"worker": "private-worker"}]}
+        with tempfile.TemporaryDirectory() as directory, patch.object(sys, "argv", [
+                "live_placement_experiment", "--config-b", str(ROOT / "configs/serving-b.json"),
+                "--config-d", str(ROOT / "configs/serving-d.json"), "--scenario", "round-trip",
+                "--output", directory]), patch.object(child_module, "experiment",
+                new_callable=AsyncMock, return_value=raw), \
+             patch("sys.stdout", new_callable=io.StringIO) as output:
+            child_module.main()
+        self.assertEqual(json.loads(output.getvalue()), {
+            "run_id": "fixture-run", "scenario": "round-trip", "status": "pending"})
+        self.assertNotIn("private-request", output.getvalue())
+        self.assertNotIn("private-event", output.getvalue())
+        self.assertNotIn("private-worker", output.getvalue())
 
     def test_direct_python_local_preflight_without_network(self):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join((

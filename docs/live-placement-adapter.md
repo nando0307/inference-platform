@@ -123,7 +123,9 @@ a validated completion to `small-1`, the round-trip acceptance remains
 incomplete.
 
 Control calls execute inside the normal gateway process. Normal authenticated
-HTTP requests continue during changes. Raw operation and process records stay
+HTTP requests continue during changes. The child log is private under
+`<run-id>/child.log`; provider and CLI stdout show only a receipt, not raw
+request, event, or snapshot rows. Raw operation and process records stay
 private; the finalized local summary is written under
 `two-gpu-validation-results/<run-id>/summary-v1.json`. Remote records remain
 pending until provider shutdown is confirmed locally. A remote checkpoint

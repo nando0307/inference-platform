@@ -16,16 +16,15 @@ import uvicorn
 from .live_placement_adapter import catalog_config
 from .model_router import create_app
 from .serving_config import load_config
+from .vllm_engine import HIGH_MODEL, LOW_MODEL
 
 REQUEST_LIMIT = 4096
 EVENT_LIMIT = 16384
 RESPONSE_LIMIT = 1024 * 1024
 REQUEST_TIMEOUT_S = 180
 REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
-MODEL_IDS = {
-    "small": "Qwen/Qwen2.5-0.5B-Instruct",
-    "large": "Qwen/Qwen3-1.7B",
-}
+MODEL_IDS = {"small": LOW_MODEL, "large": HIGH_MODEL}
+MINIMUM_BUDGET = 720 + 360 + 90 + 180 + 30 + 30 + 58
 REQUIRED_CHECKS = {
     "round-trip": {
         "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
@@ -49,10 +48,8 @@ def preflight(configs, scenario, budget):
         raise ValueError("Unknown live experiment scenario.")
     if set(configs) != {"B", "D"}:
         raise ValueError("Live acceptance requires exactly the B and D layouts.")
-    # Initial engines, added engine, continuity requests, drain, stop, recovery and cleanup.
-    required = 720 + 360 + 90 + 180 + 30 + 30 + 58
-    if type(budget) is not int or budget < required or budget > 1800:
-        raise ValueError(f"Experiment budget must be between {required} and 1800 seconds.")
+    if type(budget) is not int or budget < MINIMUM_BUDGET or budget > 1800:
+        raise ValueError(f"Experiment budget must be between {MINIMUM_BUDGET} and 1800 seconds.")
     if {model.id for model in catalog.models.values()} != set(MODEL_IDS.values()):
         raise ValueError("Serving configurations do not contain the two pinned acceptance models.")
     sequence = ["D", "B", "D"]
@@ -769,7 +766,8 @@ def main():
     if not args.output:
         parser.error("--output is required for execution.")
     result = asyncio.run(experiment(configs, args.scenario, args.budget, args.output))
-    print(json.dumps(result, indent=2))
+    print(json.dumps({"run_id": result["run_id"], "scenario": args.scenario,
+                      "status": result["status"]}))
     if result["status"] != "pending":
         raise SystemExit(1)
 
