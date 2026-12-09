@@ -386,8 +386,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         terminal_event = next((item for item in reversed(request_events)
                                                if item.get("event") in {"released", "canceled"}), None)
                         if not terminal:
-                            row["outcome"] = "failed"
-                            row["error_code"] = "terminal_manager_event_missing"
+                            row["outcome"] = "timeout"
+                            row["error_code"] = "request_timeout"
                         elif (terminal_event.get("event") != "released"
                               or terminal_event.get("outcome") != "completed"):
                             row["outcome"] = "failed"
@@ -698,12 +698,16 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
             "code": _failure_code(error), "type": type(error).__name__, "phase": phase[0],
         }
     finally:
+        cleanup_cancelled = None
         stop_traffic.set()
         if manager is not None:
             manager.event_observer = None
         if traffic_task is not None:
             traffic_task.cancel()
-            await asyncio.gather(traffic_task, return_exceptions=True)
+            try:
+                await asyncio.gather(traffic_task, return_exceptions=True)
+            except asyncio.CancelledError as error:
+                cleanup_cancelled = error
         server.should_exit = True
         try:
             await asyncio.wait_for(serving, 58)
@@ -743,9 +747,15 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
         except BaseException as error:
             summary["cleanup"] = {"status": "unknown", "error_type": type(error).__name__}
             summary["checks"]["cleanup_complete"] = False
+            if isinstance(error, asyncio.CancelledError):
+                cleanup_cancelled = error
         if checkpoint_task is not None:
             checkpoint_task.cancel()
-            checkpoint_result = await asyncio.gather(checkpoint_task, return_exceptions=True)
+            try:
+                checkpoint_result = await asyncio.gather(checkpoint_task, return_exceptions=True)
+            except asyncio.CancelledError as error:
+                cleanup_cancelled = error
+                checkpoint_result = []
             if any(isinstance(result, Exception) for result in checkpoint_result):
                 summary["status"] = "incomplete"
                 summary["failure"] = {"code": "evidence_persistence_failed", "type": "OSError"}
@@ -763,11 +773,16 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                 "code": "scenario_acceptance_checks_failed", "type": "RuntimeError",
                 "phase": "cleanup",
             }
+        if cleanup_cancelled is not None:
+            summary["status"] = "incomplete"
+            summary["failure"] = {"code": "child_cancelled", "type": "CancelledError", "phase": "cleanup"}
         try:
             checkpoint()
         except BaseException:
             summary["status"] = "incomplete"
             summary["failure"] = {"code": "evidence_persistence_failed", "type": "OSError"}
+        if cleanup_cancelled is not None:
+            raise cleanup_cancelled
     return summary
 
 

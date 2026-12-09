@@ -560,6 +560,19 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cancelled[0]["error_code"], "request_cancelled")
             self.assertEqual(cancelled[0]["phase"], "warmup")
 
+    async def test_terminal_event_join_deadline_is_a_request_timeout(self):
+        async def expire_join(_collector, _predicate, _deadline):
+            return False
+
+        with patch.object(Evidence, "wait_for", new=expire_join):
+            summary = await self.run_experiment("round-trip", "terminal-timeout")
+        self.assertEqual(summary["status"], "incomplete")
+        timed_out = [row for row in summary["request_rows"] if row.get("outcome") == "timeout"]
+        self.assertTrue(timed_out)
+        self.assertEqual(timed_out[0]["error_code"], "request_timeout")
+        self.assertEqual(timed_out[0]["http_status"], 200)
+        self.assertRegex(timed_out[0]["request_id"], r"^[0-9a-f]{32}$")
+
     async def test_http_timeout_keeps_sanitized_diagnostic_row(self):
         original_stream = httpx.Response.aiter_bytes
 
@@ -578,6 +591,41 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(timed_out[0]["error_code"], "request_timeout")
         self.assertRegex(timed_out[0]["request_id"], r"^[0-9a-f]{32}$")
         self.assertNotIn("fixture exception body", json.dumps(summary))
+
+    async def test_cleanup_cancellation_checkpoints_and_propagates(self):
+        original_wait_for = asyncio.wait_for
+        original_gather = asyncio.gather
+
+        for boundary in ("gateway", "traffic", "checkpoint"):
+            with self.subTest(boundary=boundary):
+                async def interrupt_gateway(awaitable, timeout):
+                    result = await original_wait_for(awaitable, timeout)
+                    if (boundary == "gateway" and isinstance(awaitable, asyncio.Task)
+                            and awaitable.get_name() == "live-placement-gateway"):
+                        raise asyncio.CancelledError
+                    return result
+
+                async def interrupt_join(*tasks, **kwargs):
+                    result = await original_gather(*tasks, **kwargs)
+                    target = ("live-continuity-traffic" if boundary == "traffic"
+                              else "live-evidence-checkpoint")
+                    if boundary != "gateway" and any(isinstance(task, asyncio.Task)
+                            and task.get_name() == target for task in tasks):
+                        raise asyncio.CancelledError
+                    return result
+
+                with patch("src.placement_executor.PlacementExecutor.execute_live",
+                           side_effect=RuntimeError("fixture operation failure")), \
+                     patch("src.live_placement_experiment.asyncio.wait_for", new=interrupt_gateway), \
+                     patch("src.live_placement_experiment.asyncio.gather", new=interrupt_join):
+                    with self.assertRaises(asyncio.CancelledError):
+                        await self.run_experiment("round-trip", f"cleanup-{boundary}")
+                summary = json.loads((self.root / f"run-round-trip-cleanup-{boundary}" /
+                                      "experiment.json").read_text(encoding="utf-8"))
+                self.assertEqual(summary["status"], "incomplete")
+                self.assertEqual(summary["failure"]["code"], "child_cancelled")
+                self.assertEqual(summary["failure"]["phase"], "cleanup")
+                self.assertGreaterEqual(len(summary["request_rows"]), 6)
 
     async def test_child_cpu_preflight_never_starts_a_gateway(self):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
