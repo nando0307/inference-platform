@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ModalLivePlacementTests(unittest.TestCase):
-    def test_timeout_stops_child_even_when_checkpoint_fails(self):
+    def test_checkpoint_failure_stops_child(self):
         modal = types.ModuleType("modal")
         modal.App = lambda _name: types.SimpleNamespace(
             function=lambda **_kwargs: lambda function: function,
@@ -133,14 +133,14 @@ class ModalLivePlacementTests(unittest.TestCase):
         original_iterdir = Path.iterdir
         original_read_text = Path.read_text
         for defect in ("none", "gpu_process", "gpu_error", "proc_error", "survivor", "sigterm",
-                       "unrequested_sigterm", "unconfirmed_stop"):
+                       "unrequested_sigterm", "unconfirmed_stop", "timeout"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
                 static.RUN_ROOT = Path(directory)
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
                 process = types.SimpleNamespace(pid=123, returncode=-15 if defect == "unrequested_sigterm" else 0)
-                if defect in ("sigterm", "unconfirmed_stop"):
+                if defect in ("sigterm", "unconfirmed_stop", "timeout"):
                     process.returncode = None
                 process.poll = lambda: process.returncode
                 process.wait = Mock(return_value=process.returncode)
@@ -160,7 +160,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                     if str(path) == "/proc":
                         if defect == "proc_error":
                             raise OSError("proc unavailable")
-                        return [Path("/proc/123")] if defect == "survivor" else []
+                        return [Path("/proc/123")] if defect in ("survivor", "timeout") else []
                     return original_iterdir(path)
 
                 def proc_text(path, *args, **kwargs):
@@ -184,7 +184,21 @@ class ModalLivePlacementTests(unittest.TestCase):
                     child.returncode = -15
                     return {"stopped": True}
 
-                if defect in ("sigterm", "unconfirmed_stop"):
+                if defect == "timeout":
+                    expired = [False]
+                    module.time = types.SimpleNamespace(
+                        monotonic=lambda: 1669 if expired[0] else 100)
+                    counter = 0
+
+                    async def expire_after_child_checkpoint():
+                        nonlocal counter
+                        counter += 1
+                        if counter == 2:
+                            expired[0] = True
+
+                    static.result_volume = types.SimpleNamespace(
+                        commit=types.SimpleNamespace(aio=expire_after_child_checkpoint))
+                elif defect in ("sigterm", "unconfirmed_stop"):
                     counter = 0
 
                     async def fail_second_commit():
@@ -220,8 +234,14 @@ class ModalLivePlacementTests(unittest.TestCase):
                         self.assertEqual(len(result["cleanup_observation"]["gpu_compute_processes"]), 1)
                     if defect == "gpu_error":
                         self.assertEqual(result["cleanup_observation"]["gpu_process_observation_error"], "OSError")
-                    if defect == "survivor":
+                    if defect in ("survivor", "timeout"):
                         self.assertEqual(result["cleanup_observation"]["process_groups"][123], [123])
+                    if defect == "timeout":
+                        self.assertEqual(result["failure"]["code"], "timeout")
+                        self.assertTrue(result["runner_requested_child_stop"])
+                        self.assertIs(result["child_stop"]["stopped"], True)
+                        self.assertEqual(counter, 2)
+                        self.assertNotIn("evidence_commit_error", result)
 
     def test_local_finalization_requires_provider_stop_and_persistence(self):
         modal = types.ModuleType("modal")
@@ -301,7 +321,7 @@ class ModalLivePlacementTests(unittest.TestCase):
                 static._write_local_final_summary.assert_called_once()
                 self.assertTrue(observed)
 
-    def test_both_preflight_scenarios_do_not_call_modal_remote(self):
+    def test_direct_python_local_preflight_without_network(self):
         environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
             str(ROOT / "tests/fixtures/preflight_guard"), str(ROOT),
             os.environ.get("PYTHONPATH", ""))), NO_COLOR="1", TERM="dumb",

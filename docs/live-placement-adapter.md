@@ -58,10 +58,17 @@ python -m src.live_placement_experiment \
   --scenario round-trip --preflight
 ```
 
-The Modal wrapper also has an explicit credential-free local preflight for each
-scenario. Invoke it directly because `modal run` requires Modal credentials even
-for a local entrypoint. It prints the immutable source bundle hash and
-resource/deadline packet without contacting Modal:
+The required Modal CLI preflight commands are:
+
+```bash
+modal run modal_live_placement.py --scenario round-trip --preflight
+modal run modal_live_placement.py --scenario compensation --preflight
+```
+
+The Modal CLI authenticates before dispatching even a local entrypoint. These
+commands have not been verified without provider access; do not treat the
+separate credential-free local checks below as proof that the Modal CLI path
+works or proceed to a paid run without reviewing its preflight result:
 
 ```bash
 python modal_live_placement.py --scenario round-trip --preflight
