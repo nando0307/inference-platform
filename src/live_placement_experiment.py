@@ -29,17 +29,46 @@ REQUIRED_CHECKS = {
     "round-trip": {
         "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
         "B_membership", "added_replica_served", "drain_overlap_completed",
+        "D_to_B_continuity", "B_to_D_large_continuity",
         "no_admission_after_drain", "removal_succeeded", "added_generation_retired_once", "retained_identities",
         "restored_D", "all_requests_valid", "evidence_within_bounds", "cleanup_complete",
     },
     "compensation": {
         "initial_D", "warmups_valid", "failure_injected_after_readiness",
+        "compensation_continuity",
         "activation_not_committed", "executor_rolled_back", "journal_rolled_back",
         "fresh_D_after_compensation", "added_replica_never_served", "added_generation_retired_once",
         "retained_identities", "restored_D", "all_requests_valid", "evidence_within_bounds",
         "cleanup_complete",
     },
 }
+
+
+def _request_finished_in_window(row, start, end, *, model=None, worker=None):
+    if row.get("outcome") != "completed":
+        return False
+    if model is not None and row.get("model") != model:
+        return False
+    if worker is not None and row.get("worker") != worker:
+        return False
+    admitted = row.get("admitted_at_monotonic")
+    eof = row.get("http_eof_at_monotonic")
+    released = row.get("released_at_monotonic")
+    return all(type(value) in (int, float) and start <= value <= end
+               for value in (admitted, eof, released)) and admitted <= released <= eof
+
+
+def _operation_window(evidence, operation_id, started, terminal, *, before=None):
+    end = min(terminal, before) if before is not None else terminal
+    rows = [row for row in evidence.requests
+            if _request_finished_in_window(row, started, end)]
+    return {
+        "operation_id": operation_id,
+        "started_at_monotonic": started,
+        "terminal_at_monotonic": terminal,
+        "request_ids": [row["request_id"] for row in rows if row.get("request_id")],
+        "completed_models": sorted({row["model"] for row in rows}),
+    }
 
 
 def preflight(configs, scenario, budget):
@@ -180,6 +209,7 @@ def _failure_code(error):
             "activation_injection_precondition_failed": "activation_injection_precondition_failed",
             "scenario_acceptance_checks_failed": "scenario_acceptance_checks_failed",
             "manager_unavailable_for_cleanup_proof": "manager_unavailable_for_cleanup_proof",
+            "evidence_bounds_exceeded": "evidence_bounds_exceeded",
         }
         return known_failures.get(str(error), "request_failed")
     return "request_failed"
@@ -211,6 +241,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
     summary = {
         "schema_version": 1, "acceptance_id": "live-db-t4-v2", "status": "running",
         "packet": packet, "observed_placements": [], "checks": {}, "operations": [],
+        "operation_windows": [],
         "request_rows": [], "event_rows": [], "snapshots": [], "worker_runtime_identity": {},
         "evidence_bounds": {"request_limit": REQUEST_LIMIT, "event_limit": EVENT_LIMIT},
     }
@@ -308,6 +339,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     sent_at = time.perf_counter()
                     row = {
                         "phase": label, "model": model_id, "scheduled_at_monotonic": sent_at,
+                        "request_started_at_monotonic": sent_at,
                         "outcome": "failed", "error_code": "request_failed",
                     }
                     payload = {"model": model_id,
@@ -353,6 +385,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                     bytes(body), status=response.status_code,
                                     content_type=content_type, request_id=row.get("request_id"),
                                     model=model_id)
+                                row["http_eof_at_monotonic"] = time.perf_counter()
                                 row.update({"outcome": "completed", "error_code": None,
                                     "completion_id": completion_json["id"], "finish_reason":
                                     completion_json["choices"][0]["finish_reason"],
@@ -372,30 +405,44 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     row["duration_ms"] = (row["completed_at_monotonic"] - sent_at) * 1000
                     request_id = row.get("request_id")
                     if request_id:
-                        try:
-                            terminal = await evidence.wait_for(
-                                lambda: any(item.get("event") in {"released", "canceled"}
-                                            for item in evidence.event_rows(request_id)),
-                                request_deadline,
-                            )
-                        except asyncio.CancelledError:
-                            record_cancelled()
-                            raise
                         request_events = evidence.event_rows(request_id)
+                        terminal = any(item.get("event") in {"released", "canceled"}
+                                       for item in request_events)
+                        if row["outcome"] == "completed" and not evidence.event_overflow:
+                            try:
+                                terminal = await evidence.wait_for(
+                                    lambda: any(item.get("event") in {"released", "canceled"}
+                                                for item in evidence.event_rows(request_id)),
+                                    request_deadline,
+                                )
+                            except asyncio.CancelledError:
+                                record_cancelled()
+                                raise
+                            request_events = evidence.event_rows(request_id)
                         terminal_event = next((item for item in reversed(request_events)
                                                if item.get("event") in {"released", "canceled"}), None)
-                        if not terminal:
+                        if (row["outcome"] == "completed" and not evidence.event_overflow
+                                and not terminal):
                             row["outcome"] = "timeout"
                             row["error_code"] = "request_timeout"
-                        elif (terminal_event.get("event") != "released"
-                              or terminal_event.get("outcome") != "completed"):
+                        elif (row["outcome"] == "completed" and terminal_event is not None
+                              and (terminal_event.get("event") != "released"
+                                   or terminal_event.get("outcome") != "completed")):
                             row["outcome"] = "failed"
                             row["error_code"] = terminal_event.get("error_code") or "manager_completion_failed"
                         reservation = next((item for item in request_events
                                             if item.get("event") == "queued"), None)
+                        admitted_event = next((item for item in request_events
+                                               if item.get("event") == "admitted"), None)
+                        released_event = next((item for item in reversed(request_events)
+                                               if item.get("event") == "released"), None)
                         if reservation is not None:
                             row["worker"] = reservation.get("worker")
                             row["generation"] = reservation.get("generation")
+                        if admitted_event is not None:
+                            row["admitted_at_monotonic"] = admitted_event.get("timestamp")
+                        if released_event is not None:
+                            row["released_at_monotonic"] = released_event.get("timestamp")
                         row["event_join_count"] = len(request_events)
                     evidence.add_request(row)
                     return row
@@ -413,6 +460,10 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         raise RuntimeError("warmup_completion_invalid")
 
                 await warmups()
+                if evidence.event_overflow or evidence.request_overflow:
+                    summary["checks"]["evidence_within_bounds"] = False
+                    checkpoint()
+                    raise RuntimeError("evidence_bounds_exceeded")
                 initial_snapshot = await inspect_snapshot("initial-D")
                 initial_gpu_zero = catalog.hosts["local"].gpu_uuids[0]
                 summary["checks"]["initial_D"] = (
@@ -464,10 +515,23 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                 if scenario == "round-trip":
                     phase[0] = "D-to-B"
                     op_start = len(evidence.events)
+                    add_started = time.perf_counter()
                     add_result = await executor.execute_live(
                         "B", adapter, operation_id="add-small-1",
                         deadline=min(experiment_deadline, loop.time() + 390))
+                    add_terminal = time.perf_counter()
                     record_operation(add_result)
+                    add_commit = next((row for row in evidence.events[op_start:]
+                                       if row.get("event") == "placement_committed"
+                                       and row.get("operation_id") == "add-small-1"), None)
+                    add_window = _operation_window(
+                        evidence, "add-small-1", add_started, add_terminal)
+                    add_window["committed_at_monotonic"] = (
+                        add_commit.get("timestamp") if add_commit else None)
+                    summary["operation_windows"].append(add_window)
+                    summary["checks"]["D_to_B_continuity"] = (
+                        {MODEL_IDS["small"], MODEL_IDS["large"]}
+                        <= set(add_window["completed_models"]))
                     if add_result.get("status") != "succeeded":
                         raise RuntimeError("addition_failed")
                     ready_events = [row for row in evidence.events[op_start:]
@@ -494,11 +558,23 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         and manager.readiness()["ready"]
                     )
                     if not all(summary["checks"][key] for key in
-                               ("added_replica_ready", "no_precommit_admission", "B_membership")):
+                               ("added_replica_ready", "no_precommit_admission", "B_membership",
+                                "D_to_B_continuity")):
                         raise RuntimeError("B_activation_observation_invalid")
                     phase[0] = "B-attribution-probe"
-                    probe = {"request_id": None, "replica_task": None, "drain_task": None}
+                    probe = {"request_id": None, "replica_task": None,
+                             "drain_task": None, "large_drain_task": None}
                     original_observer = manager.event_observer
+
+                    async def large_completion_during_drain():
+                        started = await evidence.wait_for(
+                            lambda: any(row.get("event") == "placement_drain_started"
+                                        and row.get("operation_id") == "remove-small-1"
+                                        for row in evidence.events), experiment_deadline)
+                        if started:
+                            phase[0] = "B-to-D-drain-large"
+                            return await completion("B-to-D-drain-large", "large")
+                        return None
 
                     def observe_probe(event):
                         original_observer(event)
@@ -524,6 +600,9 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 "D", adapter, operation_id="remove-small-1",
                                 deadline=min(experiment_deadline, loop.time() + 210)),
                                 name="live-placement-drain")
+                            probe["large_drain_task"] = loop.create_task(
+                                large_completion_during_drain(),
+                                name="live-placement-drain-large-continuity")
 
                     manager.event_observer = observe_probe
                     first_pair = traffic_counter["pairs"]
@@ -549,11 +628,14 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             deadline=min(experiment_deadline, loop.time() + 210))
                     else:
                         remove_result = await probe["drain_task"]
+                    remove_terminal = time.perf_counter()
                     record_operation(remove_result)
                     summary["checks"]["removal_succeeded"] = remove_result.get("status") == "succeeded"
                     try:
                         if probe["replica_task"] is not None:
                             await probe["replica_task"]
+                        if probe["large_drain_task"] is not None:
+                            await probe["large_drain_task"]
                     finally:
                         continuity_allowed.set()
                     summary["observed_placements"].append(manager.active_placement)
@@ -567,12 +649,51 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     overlap_release = next((row for row in evidence.events
                         if row.get("event") == "released"
                         and row.get("request_id") == probe["request_id"]), None)
+                    drain_terminal = remove_terminal
+                    large_drain = next((row for row in evidence.requests
+                        if row.get("phase") == "B-to-D-drain-large"), None)
+                    small_drain = next((row for row in evidence.requests
+                        if row.get("request_id") == probe["request_id"]), None)
+                    if drain_start:
+                        drain_models = set()
+                        if (small_drain and small_drain.get("outcome") == "completed"
+                                and drain_start["timestamp"]
+                                <= small_drain.get("http_eof_at_monotonic", 0)
+                                <= drain_terminal
+                                and drain_start["timestamp"]
+                                <= small_drain.get("released_at_monotonic", 0)
+                                <= drain_terminal):
+                            drain_models.add(MODEL_IDS["small"])
+                        if (large_drain and _request_finished_in_window(
+                                large_drain, drain_start["timestamp"], drain_terminal)):
+                            drain_models.add(MODEL_IDS["large"])
+                        summary["operation_windows"].append({
+                            "operation_id": "remove-small-1",
+                            "started_at_monotonic": drain_start["timestamp"],
+                            "terminal_at_monotonic": drain_terminal,
+                            "request_ids": [request_id for request_id in
+                                (probe["request_id"], large_drain.get("request_id") if large_drain else None)
+                                if request_id],
+                            "completed_models": sorted(drain_models),
+                        })
+                    summary["checks"]["B_to_D_large_continuity"] = bool(
+                        drain_start and large_drain and _request_finished_in_window(
+                            large_drain, drain_start["timestamp"], drain_terminal,
+                            model=MODEL_IDS["large"]))
                     summary["checks"]["drain_overlap_completed"] = bool(
                         admitted and drain_start and overlap_release
                         and admitted["timestamp"] < drain_start["timestamp"]
                         and drain_start.get("pins", 0) > 0
                         and overlap_release.get("timestamp", 0) > drain_start["timestamp"]
-                        and overlap_release.get("outcome") == "completed")
+                        and overlap_release.get("timestamp", 0) < drain_terminal
+                        and overlap_release.get("outcome") == "completed"
+                        and any(row.get("request_id") == probe["request_id"]
+                                and row.get("worker") == "small-1"
+                                and row.get("outcome") == "completed"
+                                and type(row.get("http_eof_at_monotonic")) in (int, float)
+                                and drain_start["timestamp"] <= row["http_eof_at_monotonic"]
+                                <= drain_terminal
+                                for row in evidence.requests))
                     summary["checks"]["no_admission_after_drain"] = bool(drain_start) and not any(
                         row.get("event") == "admitted"
                         and row.get("worker") == "small-1"
@@ -595,6 +716,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                 else:
                     phase[0] = "D-to-B-compensation"
                     injected = {"value": False, "operation_id": "inject-add-small-1"}
+                    compensation_started = time.perf_counter()
                     original_commit = manager.commit_placement
 
                     class ActivationFailureInjected(RuntimeError):
@@ -609,6 +731,17 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         generation = manager.workers["small-1"].generation
                         summary["worker_runtime_identity"][f"small-1:{generation}"] = (
                             manager.runtime_identity[("small-1", generation)])
+                        continuity_deadline = min(
+                            experiment_deadline, asyncio.get_running_loop().time() + REQUEST_TIMEOUT_S)
+
+                        def retained_pair_completed():
+                            window = _operation_window(
+                                evidence, injected["operation_id"], compensation_started,
+                                time.perf_counter())
+                            return {MODEL_IDS["small"], MODEL_IDS["large"]} <= set(
+                                window["completed_models"])
+
+                        await evidence.wait_for(retained_pair_completed, continuity_deadline)
                         injected["value"] = True
                         evidence.observe_event({
                             "timestamp": time.perf_counter(), "event": "activation_failure_injected",
@@ -625,7 +758,20 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             deadline=min(experiment_deadline, loop.time() + 390))
                     finally:
                         manager.commit_placement = original_commit
+                    compensation_terminal = time.perf_counter()
                     record_operation(compensation)
+                    injection_event = next((row for row in evidence.events
+                        if row.get("event") == "activation_failure_injected"
+                        and row.get("operation_id") == injected["operation_id"]), None)
+                    compensation_window = _operation_window(
+                        evidence, injected["operation_id"], compensation_started,
+                        compensation_terminal,
+                        before=injection_event.get("timestamp") if injection_event
+                        else compensation_terminal)
+                    summary["operation_windows"].append(compensation_window)
+                    summary["checks"]["compensation_continuity"] = (
+                        {MODEL_IDS["small"], MODEL_IDS["large"]}
+                        <= set(compensation_window["completed_models"]))
                     journal = json.loads(adapter._journal.read_text(encoding="utf-8"))
                     added_generation = int(journal["generation"])
                     lifecycle_after = manager.lifecycle.snapshot()["workers"]["small-1"]

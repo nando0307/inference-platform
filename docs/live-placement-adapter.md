@@ -118,6 +118,17 @@ drain, and release events by request ID. If the bounded probe does not attribute
 a validated completion to `small-1`, the round-trip acceptance remains
 incomplete.
 
+The runner also records bounded request windows around each placement operation.
+For D-to-B and compensation, each model must complete a validated request while
+the operation is in progress; compensation requires those completions before the
+typed post-readiness, pre-commit activation failure is injected. For B-to-D,
+the acceptance requires a large-model completion while the small replica is
+draining, in addition to the accepted small-model request finishing and releasing
+its pin after drain starts. The `operation_windows` records include operation
+timestamps, request IDs, and completed models so reviewers can inspect the
+request-level evidence. A transition that reaches the expected final placement
+without these request windows is incomplete.
+
 Control calls execute inside the normal gateway process. Normal authenticated
 HTTP requests continue during changes. The child log is private under
 `<run-id>/child.log`; provider and CLI stdout show only a receipt, not raw

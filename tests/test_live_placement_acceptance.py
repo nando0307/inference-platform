@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -16,9 +17,15 @@ from unittest.mock import patch
 import httpx
 
 from src.live_placement_adapter import catalog_config, LivePlacementAdapter
-from src.live_placement_experiment import Evidence, experiment, validate_public_completion
+from src.live_placement_experiment import (
+    Evidence,
+    _request_finished_in_window,
+    experiment,
+    validate_public_completion,
+)
 from src.serving_config import load_config
 from src.worker_manager import MultiWorkerManager
+from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -107,6 +114,19 @@ class CpuEngine:
 
 
 class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
+    def test_operation_window_requires_admission_release_and_eof_inside_bounds(self):
+        row = {
+            "outcome": "completed", "model": LOW_MODEL, "worker": "small-0",
+            "admitted_at_monotonic": 11.0, "released_at_monotonic": 12.0,
+            "http_eof_at_monotonic": 13.0,
+        }
+        self.assertTrue(_request_finished_in_window(row, 10.0, 13.0, model=LOW_MODEL))
+        self.assertFalse(_request_finished_in_window(row, 12.0, 13.0))
+        self.assertFalse(_request_finished_in_window(row, 10.0, 12.5))
+        self.assertFalse(_request_finished_in_window(row, 10.0, 13.0, model=HIGH_MODEL))
+        invalid = dict(row, outcome="timeout")
+        self.assertFalse(_request_finished_in_window(invalid, 10.0, 13.0))
+
     async def asyncSetUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="live-placement-acceptance-")
         self.root = Path(self.temporary.name)
@@ -182,6 +202,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def run_experiment(self, scenario, mode="valid", *, identity_fault=None):
         self.fixture_processes = {}
         self.mode_file.write_text(mode, encoding="utf-8")
+        transition_models = set()
+        transition_pair_ready = asyncio.Event()
+        commit_window_started = {"value": None}
         catalog, _ = catalog_config(self.configs, "D")
         order = [worker.id for worker in catalog.workers]
         credentials = [self.fixture_tokens[worker_id] for worker_id in order]
@@ -223,6 +246,27 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     return Response(body, status_code=200, headers=headers)
             return app
 
+        original_add_request = Evidence.add_request
+
+        def observe_transition_request(collector, row):
+            original_add_request(collector, row)
+            if (commit_window_started["value"] is not None
+                    and row.get("outcome") == "completed"
+                    and row.get("admitted_at_monotonic", 0) >= commit_window_started["value"]):
+                transition_models.add(row.get("model"))
+                if transition_models >= {LOW_MODEL, HIGH_MODEL}:
+                    transition_pair_ready.set()
+
+        original_commit = MultiWorkerManager.commit_placement
+
+        async def commit_after_tcp_continuity(manager, target, worker_ids, **commit_kwargs):
+            if commit_kwargs.get("operation_id") == "add-small-1" and mode == "valid":
+                commit_window_started["value"] = time.perf_counter()
+                transition_models.clear()
+                transition_pair_ready.clear()
+                await asyncio.wait_for(transition_pair_ready.wait(), 15)
+            return await original_commit(manager, target, worker_ids, **commit_kwargs)
+
         def adapter_with_fixture_identity(instance, manager, configs, **kwargs):
             kwargs["runtime_evidence_verifier"] = lambda worker, generation: (
                 CpuEngine(worker).runtime_evidence(worker, generation))
@@ -235,7 +279,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch("src.live_placement_adapter.LivePlacementAdapter.__init__", new=adapter_with_fixture_identity), \
              patch("src.live_placement_adapter.sys.platform", "linux"), \
              patch.object(MultiWorkerManager, "_nvml_sample", lambda _manager, _uuid: dict(GPU_ROWS)), \
+             patch.object(MultiWorkerManager, "commit_placement", new=commit_after_tcp_continuity), \
              patch.object(MultiWorkerManager, "_verify_replica_identity", new=verify_with_fault), \
+             patch.object(Evidence, "add_request", new=observe_transition_request), \
              patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
@@ -286,7 +332,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "admitted" and row.get("worker") == "small-1"
                     and collector.phase() == "B-attribution-probe"):
                 self.drain_pending.write_text("1", encoding="ascii")
-            if row.get("event") == "placement_drain_started" and row.get("operation_id") == "remove-small-1":
+            if (row.get("event") == "released" and row.get("worker") == "large-0"
+                    and collector.phase() == "B-to-D-drain-large"
+                    and row.get("outcome") == "completed"):
                 self.drain_release.write_text("1", encoding="ascii")
 
         with patch.object(Evidence, "observe_event", new=record_barriers):
@@ -294,11 +342,22 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["status"], "pending", json.dumps({
             "failure": summary.get("failure"), "checks": summary.get("checks"),
             "operations": summary.get("operations"),
+            "operation_windows": summary.get("operation_windows"),
+            "request_rows": [{key: row.get(key) for key in (
+                "phase", "model", "worker", "outcome", "admitted_at_monotonic",
+                "http_eof_at_monotonic", "released_at_monotonic")}
+                for row in summary.get("request_rows", [])[-8:]],
         }, sort_keys=True))
         self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
         self.assertTrue(summary["checks"]["drain_overlap_completed"])
+        self.assertTrue(summary["checks"]["D_to_B_continuity"])
+        self.assertTrue(summary["checks"]["B_to_D_large_continuity"])
         self.assertTrue(summary["checks"]["added_replica_served"])
         self.assert_added_worker_retired(summary)
+        drain_window = next(row for row in summary["operation_windows"]
+                            if row.get("operation_id") == "remove-small-1")
+        self.assertEqual(set(drain_window["completed_models"]), {LOW_MODEL, HIGH_MODEL})
+        self.assertTrue(summary["checks"]["removal_succeeded"])
         events = summary["event_rows"]
 
         def index(name, **fields):
@@ -322,6 +381,16 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                              for row in events[draining + 1:]))
         self.assertTrue(any(row.get("request_id") == request_id and row.get("worker") == "small-1"
                             and row.get("outcome") == "completed" for row in summary["request_rows"]))
+        add_window = next(row for row in summary["operation_windows"]
+                          if row.get("operation_id") == "add-small-1")
+        self.assertEqual(set(add_window["completed_models"]), {LOW_MODEL, HIGH_MODEL})
+        for request_id in add_window["request_ids"]:
+            request = next(row for row in summary["request_rows"]
+                           if row.get("request_id") == request_id)
+            self.assertGreaterEqual(request["admitted_at_monotonic"],
+                                    add_window["started_at_monotonic"])
+            self.assertLessEqual(request["http_eof_at_monotonic"],
+                                 add_window["terminal_at_monotonic"])
         restored = [row for row in summary["request_rows"] if row.get("phase") == "restored-D"]
         self.assertEqual({row["worker"] for row in restored}, {"small-0", "large-0"})
         for row in restored:
@@ -508,6 +577,16 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(row.get("event") == "placement_committed"
                              and row.get("operation_id") == "inject-add-small-1" for row in events))
         self.assertEqual(summary["operations"][0]["operation_id"], "inject-add-small-1")
+        self.assertTrue(summary["checks"]["compensation_continuity"])
+        window = next(row for row in summary["operation_windows"]
+                      if row.get("operation_id") == "inject-add-small-1")
+        self.assertEqual(set(window["completed_models"]), {LOW_MODEL, HIGH_MODEL})
+        injection = next(row for row in events
+                         if row.get("event") == "activation_failure_injected")
+        for request_id in window["request_ids"]:
+            request = next(row for row in summary["request_rows"]
+                           if row.get("request_id") == request_id)
+            self.assertLess(request["http_eof_at_monotonic"], injection["timestamp"])
         journal = next((self.root / "state-compensation-valid").rglob("placement-*.json"))
         record = json.loads(journal.read_text(encoding="utf-8"))
         self.assertEqual((record["operation_id"], record["phase"]),
