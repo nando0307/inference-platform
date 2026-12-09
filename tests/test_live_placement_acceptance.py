@@ -54,6 +54,17 @@ class CpuEngine:
         self.alive = True
 
     async def stop(self):
+        if self.definition.id == "small-1" and self.alive:
+            process = self.fixture_processes[self.definition.id]
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                await asyncio.to_thread(process.wait, 3)
+            try:
+                os.killpg(process.pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise RuntimeError("CPU worker process group survived retirement")
         self.model = None
         self.alive = False
 
@@ -91,18 +102,22 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.configs = await self._start_controlled_workers()
 
     async def asyncTearDown(self):
-        for process in self.workers:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=3)
-        self.temporary.cleanup()
+        try:
+            for process in self.workers:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=3)
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(process.pid, 0)
+        finally:
+            self.temporary.cleanup()
 
     async def _start_controlled_workers(self):
         configs = {key: load_config(ROOT / f"configs/serving-{key.lower()}.json")
@@ -114,6 +129,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         fixture_tokens = {worker_id: f"fixture-service-token-{worker_id}"
                           for worker_id in endpoints}
         self.fixture_processes = {}
+        self.fixture_environments = {}
         for worker_id, endpoint in endpoints.items():
             config = next(config for config in configs.values()
                           if any(row.id == worker_id for row in config.workers))
@@ -137,6 +153,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             process = subprocess.Popen([sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
                 cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+            self.fixture_environments[worker_id] = env
             self.workers.append(process)
             self.fixture_processes[worker_id] = process
             self.event_files[worker_id] = event_file
@@ -162,6 +179,18 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         raise AssertionError(f"controlled worker did not start: {endpoint}")
 
     async def run_experiment(self, scenario, mode="valid", *, identity_fault=None):
+        if self.fixture_processes["small-1"].poll() is not None:
+            endpoint = next(worker.endpoint for worker in self.configs["B"].workers
+                            if worker.id == "small-1")
+            process = subprocess.Popen(
+                [sys.executable, str(FIXTURE), str(int(endpoint.rsplit(":", 1)[1]))],
+                cwd=ROOT, env=self.fixture_environments["small-1"], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, close_fds=True)
+            self.workers.append(process)
+            self.fixture_processes["small-1"] = process
+            await self.assert_worker_ready(endpoint, next(worker.model
+                for worker in self.configs["B"].workers if worker.id == "small-1"))
         self.mode_file.write_text(mode, encoding="utf-8")
         catalog, _ = catalog_config(self.configs, "D")
         order = [worker.id for worker in catalog.workers]
@@ -194,6 +223,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             real_adapter_init(instance, manager, configs, **kwargs)
 
         port = free_port()
+        self.gateway_port = port
         output = self.root / f"run-{scenario}-{mode}"
         with patch("src.live_placement_experiment.create_app", side_effect=create_with_cpu_engines), \
              patch("src.live_placement_adapter.LivePlacementAdapter.__init__", new=adapter_with_fixture_identity), \
@@ -203,8 +233,28 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
-            return await experiment(self.configs, scenario, 1568, output,
-                                    host="127.0.0.1", port=port)
+            async with asyncio.timeout(120):
+                return await experiment(self.configs, scenario, 1568, output,
+                                        host="127.0.0.1", port=port)
+
+    def assert_added_worker_retired(self, summary):
+        process = self.fixture_processes["small-1"]
+        ready = next(row for row in summary["event_rows"]
+                     if row.get("event") == "ready" and row.get("worker") == "small-1")
+        generation = ready["generation"]
+        identity = summary["worker_runtime_identity"][f"small-1:{generation}"]
+        self.assertEqual(identity["pid"], process.pid)
+        self.assertEqual(identity["pgid"], process.pid)
+        retirement = next(row for row in summary["snapshots"]
+                          if row.get("operation_id") in ("remove-small-1", "inject-add-small-1"))
+        worker = retirement["lifecycle"]["workers"]["small-1"]
+        self.assertEqual(worker["generation"], generation + 1)
+        self.assertEqual(worker["retired_generations"].count(generation), 1)
+        self.assertEqual(worker["state"], "stopped")
+        self.assertEqual(worker["pins"], 0)
+        self.assertIsNotNone(process.poll())
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(process.pid, 0)
 
     async def test_real_tcp_round_trip_has_request_attributed_drain_barrier(self):
         original = Evidence.observe_event
@@ -232,6 +282,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
         self.assertTrue(summary["checks"]["drain_overlap_completed"])
         self.assertTrue(summary["checks"]["added_replica_served"])
+        self.assert_added_worker_retired(summary)
         completed = [row for row in summary["request_rows"] if row.get("outcome") == "completed"]
         self.assertTrue(completed)
         self.assertTrue(all(row.get("event_join_count", 0) >= 3 for row in completed))
@@ -242,6 +293,74 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(row["authorized"] for row in completions))
         self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
         self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
+
+    async def test_ready_replica_is_not_routable_until_b_commits(self):
+        original_commit = MultiWorkerManager.commit_placement
+        original_observe = Evidence.observe_event
+        activation_ready = asyncio.Event()
+        allow_commit = asyncio.Event()
+        observations = []
+
+        async def hold_activation(manager, target, worker_ids, **kwargs):
+            if target == "B":
+                worker = manager.workers["small-1"]
+                self.assertEqual(worker.state, "ready")
+                self.assertTrue(worker.engine.is_alive())
+                self.assertIn(("small-1", worker.generation), manager.runtime_identity)
+                self.assertEqual(manager.active_worker_ids, {"small-0", "large-0"})
+                activation_ready.set()
+                await asyncio.wait_for(allow_commit.wait(), 20)
+            return await original_commit(manager, target, worker_ids, **kwargs)
+
+        def observe(collector, row):
+            original_observe(collector, row)
+            observations.append(row)
+            if collector.phase() == "B-attribution-probe":
+                if row.get("event") == "queued" and row.get("worker") == "small-0":
+                    self.probe_pending.write_text("1", encoding="ascii")
+                if row.get("event") == "queued" and row.get("worker") == "small-1":
+                    self.probe_release.write_text("1", encoding="ascii")
+                if row.get("event") == "admitted" and row.get("worker") == "small-1":
+                    self.drain_pending.write_text("1", encoding="ascii")
+            if (row.get("event") == "placement_drain_started"
+                    and row.get("operation_id") == "remove-small-1"):
+                self.drain_release.write_text("1", encoding="ascii")
+
+        with patch.object(MultiWorkerManager, "commit_placement", new=hold_activation), \
+             patch.object(Evidence, "observe_event", new=observe):
+            run = asyncio.create_task(self.run_experiment("round-trip", "activation-barrier"))
+            try:
+                await asyncio.wait_for(activation_ready.wait(), 20)
+                async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
+                                             timeout=5, headers={
+                    "authorization": "Bearer fixture-public-api-token",
+                }) as client:
+                    response = await client.post(f"http://127.0.0.1:{self.gateway_port}/v1/chat/completions",
+                        json={"model": "Qwen/Qwen2.5-0.5B-Instruct",
+                              "messages": [{"role": "user", "content": "Say hello"}],
+                              "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False})
+                request_id = response.headers["x-request-id"]
+                validate_public_completion(response.content, status=response.status_code,
+                    content_type=response.headers["content-type"], request_id=request_id,
+                    model="Qwen/Qwen2.5-0.5B-Instruct")
+                selected = [row for row in observations if row.get("request_id") == request_id
+                            and row.get("event") in {"queued", "admitted"}]
+                self.assertEqual({row["event"] for row in selected}, {"queued", "admitted"})
+                self.assertEqual({row["worker"] for row in selected}, {"small-0"})
+                self.assertFalse(any(row.get("event") == "placement_committed"
+                                     and row.get("target") == "B" for row in observations))
+            except BaseException:
+                run.cancel()
+                await asyncio.gather(run, return_exceptions=True)
+                raise
+            finally:
+                allow_commit.set()
+            summary = await asyncio.wait_for(run, 120)
+        self.assertEqual(summary["status"], "pending", summary.get("failure"))
+        self.assertTrue(summary["checks"]["added_replica_served"])
+        self.assert_added_worker_retired(summary)
+        self.assertTrue(any(row.get("worker") == "small-1" and row.get("outcome") == "completed"
+                            for row in summary["request_rows"]))
 
     async def test_probe_holds_continuity_until_draining_request_finishes(self):
         original = Evidence.observe_event
@@ -273,7 +392,10 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(probe_queues), 2)
             finally:
                 self.drain_release.write_text("1", encoding="ascii")
-            summary = await run
+                if not draining.is_set():
+                    run.cancel()
+                    await asyncio.gather(run, return_exceptions=True)
+            summary = await asyncio.wait_for(run, 120)
         self.assertEqual(summary["status"], "pending", summary.get("failure"))
         self.assertEqual(len(probe_queues), 2)
 
@@ -285,6 +407,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         }, sort_keys=True))
         self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
         self.assertEqual(summary["operations"][0]["status"], "rolled_back")
+        self.assert_added_worker_retired(summary)
         worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
                          for line in path.read_text(encoding="utf-8").splitlines()]
         self.assertFalse(any(row["kind"] == "completion" and row["worker"] == "small-1"
