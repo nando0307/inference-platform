@@ -131,9 +131,10 @@ class ModalLivePlacementTests(unittest.TestCase):
             "modal_live_placement_cleanup_test", ROOT / "modal_live_placement.py")
         original_iterdir = Path.iterdir
         original_read_text = Path.read_text
+        real_popen = subprocess.Popen
         for defect in ("none", "gpu_process", "gpu_error", "proc_error", "survivor", "sigterm",
                        "unrequested_sigterm", "unconfirmed_stop", "timeout",
-                       "child_nonzero", "child_incomplete"):
+                       "child_nonzero", "child_nonzero_real", "child_incomplete"):
             with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory, \
                  patch.dict(sys.modules, {"modal": modal, "modal_two_gpu_validation": static}):
                 static.RUN_ROOT = Path(directory)
@@ -151,14 +152,22 @@ class ModalLivePlacementTests(unittest.TestCase):
                     self.assertEqual(_kwargs["stdout"].name.endswith("child.log"), True)
                     self.assertEqual(Path(_kwargs["stdout"].name).stat().st_mode & 0o777, 0o600)
                     output = Path(command[command.index("--output") + 1])
-                    output.mkdir(mode=0o700)
-                    (output / "experiment.json").write_text(json.dumps({
+                    payload = json.dumps({
                         "status": "incomplete" if defect == "child_incomplete" else "pending",
                         "checks": {name: True for name in ROUND_TRIP_CHECKS},
                         "worker_runtime_identity": {"small-0:0": {"pgid": 124}},
                         "cleanup": {"lifecycle_pins": 0, "lifecycle_lock_released": True,
                                     "quarantined_workers": [], "cleanup_failed_workers": []},
-                    }), encoding="utf-8")
+                    })
+                    if defect == "child_nonzero_real":
+                        return real_popen([sys.executable, "-c",
+                            "import sys; from pathlib import Path; p = Path(sys.argv[1]); "
+                            "p.mkdir(mode=0o700); (p / 'experiment.json').write_text(sys.argv[2]); "
+                            "raise SystemExit(7)", str(output), payload],
+                            cwd=_kwargs["cwd"], start_new_session=True, close_fds=True,
+                            stdout=_kwargs["stdout"], stderr=_kwargs["stderr"])
+                    output.mkdir(mode=0o700)
+                    (output / "experiment.json").write_text(payload, encoding="utf-8")
                     return process
 
                 def proc_entries(path):
@@ -235,8 +244,9 @@ class ModalLivePlacementTests(unittest.TestCase):
                     self.assertEqual(result["status"], "incomplete", result)
                     expected_cleanup = "complete" if defect in ("sigterm", "child_incomplete") else "unknown"
                     self.assertEqual(result["cleanup"]["status"], expected_cleanup, result)
-                    if defect == "child_nonzero":
-                        self.assertEqual(result["gateway_child"]["exit_code"], 1)
+                    if defect in ("child_nonzero", "child_nonzero_real"):
+                        self.assertEqual(result["gateway_child"]["exit_code"],
+                                         7 if defect == "child_nonzero_real" else 1)
                         self.assertEqual(result["experiment"]["status"], "pending")
                     if defect == "child_incomplete":
                         self.assertEqual(result["gateway_child"]["exit_code"], 0)
