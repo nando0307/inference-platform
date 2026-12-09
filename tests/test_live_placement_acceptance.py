@@ -285,6 +285,29 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(summary["checks"]["drain_overlap_completed"])
         self.assertTrue(summary["checks"]["added_replica_served"])
         self.assert_added_worker_retired(summary)
+        events = summary["event_rows"]
+
+        def index(name, **fields):
+            return next(i for i, row in enumerate(events) if row.get("event") == name
+                        and all(row.get(key) == value for key, value in fields.items()))
+
+        ready = index("ready", worker="small-1")
+        b_commit = index("placement_committed", operation_id="add-small-1")
+        queued = index("queued", worker="small-1", experiment_phase="B-attribution-probe")
+        request_id = events[queued]["request_id"]
+        admitted = index("admitted", worker="small-1", request_id=request_id)
+        draining = index("placement_drain_started", operation_id="remove-small-1")
+        released = index("released", worker="small-1", request_id=request_id)
+        retired = index("placement_drain_completed", operation_id="remove-small-1")
+        d_commit = index("placement_committed", operation_id="remove-small-1")
+        self.assertEqual([ready, b_commit, queued, admitted, draining, released, retired, d_commit],
+                         sorted([ready, b_commit, queued, admitted, draining, released, retired, d_commit]))
+        self.assertGreater(events[draining]["pins"], 0)
+        self.assertEqual(events[released]["outcome"], "completed")
+        self.assertFalse(any(row.get("event") == "admitted" and row.get("worker") == "small-1"
+                             for row in events[draining + 1:]))
+        self.assertTrue(any(row.get("request_id") == request_id and row.get("worker") == "small-1"
+                            and row.get("outcome") == "completed" for row in summary["request_rows"]))
         completed = [row for row in summary["request_rows"] if row.get("outcome") == "completed"]
         self.assertTrue(completed)
         self.assertTrue(all(row.get("event_join_count", 0) >= 3 for row in completed))
@@ -390,8 +413,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             run = asyncio.create_task(self.run_experiment("round-trip", "held-probe"))
             try:
                 await asyncio.wait_for(draining.wait(), 20)
-                await asyncio.sleep(1.2)
-                self.assertLessEqual(len(probe_queues), 2)
+                self.assertEqual({row["worker"] for row in probe_queues}, {"small-0", "small-1"})
+                self.assertEqual(len({row["request_id"] for row in probe_queues}), 2)
+                self.assertEqual(len(probe_queues), 2)
             finally:
                 self.drain_release.write_text("1", encoding="ascii")
                 if not draining.is_set():
@@ -400,6 +424,13 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             summary = await asyncio.wait_for(run, 120)
         self.assertEqual(summary["status"], "pending", summary.get("failure"))
         self.assertEqual(len(probe_queues), 2)
+        drain = next(i for i, row in enumerate(summary["event_rows"])
+                     if row.get("event") == "placement_drain_started"
+                     and row.get("operation_id") == "remove-small-1")
+        replica_id = next(row["request_id"] for row in probe_queues
+                          if row["worker"] == "small-1")
+        self.assertTrue(any(row.get("event") == "released" and row.get("request_id") == replica_id
+                            for row in summary["event_rows"][drain + 1:]))
 
     async def test_real_tcp_compensation_is_typed_and_never_serves_added_worker(self):
         summary = await self.run_experiment("compensation")
@@ -410,6 +441,23 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(value is True for value in summary["checks"].values()), summary["checks"])
         self.assertEqual(summary["operations"][0]["status"], "rolled_back")
         self.assert_added_worker_retired(summary)
+        events = summary["event_rows"]
+        ready = next(i for i, row in enumerate(events)
+                     if row.get("event") == "ready" and row.get("worker") == "small-1")
+        injected = next(i for i, row in enumerate(events)
+                        if row.get("event") == "activation_failure_injected"
+                        and row.get("operation_id") == "inject-add-small-1")
+        self.assertLess(ready, injected)
+        self.assertEqual(events[injected]["worker"], "small-1")
+        self.assertEqual(events[injected]["generation"], events[ready]["generation"])
+        self.assertEqual(events[injected]["phase"], "post_readiness_precommit")
+        self.assertFalse(any(row.get("event") == "placement_committed"
+                             and row.get("operation_id") == "inject-add-small-1" for row in events))
+        self.assertEqual(summary["operations"][0]["operation_id"], "inject-add-small-1")
+        journal = next((self.root / "state-compensation-valid").rglob("placement-*.json"))
+        record = json.loads(journal.read_text(encoding="utf-8"))
+        self.assertEqual((record["operation_id"], record["phase"]),
+                         ("inject-add-small-1", "rolled_back"))
         worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
                          for line in path.read_text(encoding="utf-8").splitlines()]
         self.assertFalse(any(row["kind"] == "completion" and row["worker"] == "small-1"

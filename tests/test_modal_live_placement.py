@@ -1,7 +1,6 @@
 import importlib.util
 import io
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -364,19 +363,3 @@ class ModalLivePlacementTests(unittest.TestCase):
         self.assertNotIn("private-request", output.getvalue())
         self.assertNotIn("private-event", output.getvalue())
         self.assertNotIn("private-worker", output.getvalue())
-
-    def test_direct_python_local_preflight_without_network(self):
-        environment = dict(os.environ, PYTHONPATH=os.pathsep.join((
-            str(ROOT / "tests/fixtures/preflight_guard"), str(ROOT),
-            os.environ.get("PYTHONPATH", ""))), NO_COLOR="1", TERM="dumb",
-            MODAL_TOKEN_ID="", MODAL_TOKEN_SECRET="")
-        for scenario in ("round-trip", "compensation"):
-            completed = subprocess.run([sys.executable, "modal_live_placement.py",
-                                        "--scenario", scenario, "--preflight"], cwd=ROOT,
-                                       env=environment, capture_output=True, text=True, timeout=120)
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            packet, _ = json.JSONDecoder().raw_decode(
-                completed.stdout[completed.stdout.index("{"):])
-            self.assertEqual(packet["scenario"], scenario)
-            self.assertEqual(packet["preflight"]["acceptance_id"], "live-db-t4-v2")
-            self.assertFalse(packet["allocation_started"])

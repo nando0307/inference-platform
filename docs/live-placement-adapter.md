@@ -66,14 +66,8 @@ modal run modal_live_placement.py --scenario compensation --preflight
 ```
 
 The Modal CLI authenticates before dispatching even a local entrypoint. These
-commands have not been verified without provider access; do not treat the
-separate credential-free local checks below as proof that the Modal CLI path
-works or proceed to a paid run without reviewing its preflight result:
-
-```bash
-python modal_live_placement.py --scenario round-trip --preflight
-python modal_live_placement.py --scenario compensation --preflight
-```
+commands require provider access and must be verified before a paid run; review
+each preflight result before approving an allocation.
 
 After reviewing current Modal rates, workspace budget, and the exact commit,
 create a clean detached worktree at the verified implementation PR merge commit.
