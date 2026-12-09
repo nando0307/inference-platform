@@ -65,11 +65,11 @@ modal run modal_live_placement.py --scenario round-trip --preflight
 modal run modal_live_placement.py --scenario compensation --preflight
 ```
 
-The Modal CLI authenticates before dispatching even a local entrypoint. These
-commands require provider access and remain pending until an operator runs them
-on the repaired pushed source with an authenticated profile and records their
-actual output. Review both results before approving any GPU allocation; the
-CPU local-entrypoint fixture does not verify Modal CLI dispatch.
+The CPU CLI test exercises both commands through Modal's argument parser and
+local-entrypoint dispatch with the App run context isolated from the provider;
+it forbids network access and remote function calls. Operators must still run
+both commands with an authenticated profile and review their actual output
+before approving any GPU allocation.
 
 After reviewing current Modal rates, workspace budget, and the exact commit,
 create a clean detached worktree at the verified implementation PR merge commit.

@@ -1,5 +1,6 @@
 import importlib.util
 import io
+from contextlib import contextmanager
 import json
 import subprocess
 import sys
@@ -8,6 +9,8 @@ import types
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
+
+from click.testing import CliRunner
 
 ROUND_TRIP_CHECKS = {
     "initial_D", "warmups_valid", "added_replica_ready", "no_precommit_admission",
@@ -30,6 +33,30 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ModalLivePlacementTests(unittest.TestCase):
+    def test_modal_cli_preflight_dispatch_without_allocation(self):
+        from modal.cli.entry_point import entrypoint_cli
+
+        @contextmanager
+        def local_run(*_args, **_kwargs):
+            yield
+
+        with patch("modal.cli.run.run_app", side_effect=local_run), \
+             patch("modal.functions.Function.remote", side_effect=AssertionError("GPU allocation")) as remote, \
+             patch("socket.socket.connect", side_effect=AssertionError("network access")), \
+             patch("socket.create_connection", side_effect=AssertionError("network access")):
+            for scenario in ("round-trip", "compensation"):
+                result = CliRunner().invoke(entrypoint_cli, [
+                    "run", str(ROOT / "modal_live_placement.py"),
+                    "--scenario", scenario, "--preflight",
+                ])
+                self.assertIsNone(result.exception, result.output)
+                packet = json.loads(result.output)
+                self.assertEqual(packet["scenario"], scenario)
+                self.assertEqual(packet["acceptance_id"], "live-db-t4-v2")
+                self.assertIs(packet["allocation_started"], False)
+                self.assertEqual(packet["preflight"]["scenario"], scenario)
+            remote.assert_not_called()
+
     def test_checkpoint_failure_stops_child(self):
         modal = types.ModuleType("modal")
         modal.App = lambda _name: types.SimpleNamespace(

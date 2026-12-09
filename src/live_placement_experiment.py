@@ -55,7 +55,7 @@ def _request_finished_in_window(row, start, end, *, model=None, worker=None):
     eof = row.get("http_eof_at_monotonic")
     released = row.get("released_at_monotonic")
     return all(type(value) in (int, float) and start <= value <= end
-               for value in (admitted, eof, released)) and admitted <= released <= eof
+               for value in (admitted, eof, released)) and admitted <= released and admitted <= eof
 
 
 def _operation_window(evidence, operation_id, started, terminal, *, before=None):

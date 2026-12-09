@@ -121,6 +121,11 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             "http_eof_at_monotonic": 13.0,
         }
         self.assertTrue(_request_finished_in_window(row, 10.0, 13.0, model=LOW_MODEL))
+        self.assertTrue(_request_finished_in_window(
+            dict(row, released_at_monotonic=13.0, http_eof_at_monotonic=12.0),
+            10.0, 13.0, model=LOW_MODEL))
+        self.assertFalse(_request_finished_in_window(
+            dict(row, released_at_monotonic=10.5), 10.0, 13.0, model=LOW_MODEL))
         self.assertFalse(_request_finished_in_window(row, 12.0, 13.0))
         self.assertFalse(_request_finished_in_window(row, 10.0, 12.5))
         self.assertFalse(_request_finished_in_window(row, 10.0, 13.0, model=HIGH_MODEL))
