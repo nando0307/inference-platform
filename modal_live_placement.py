@@ -191,7 +191,7 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
             timeout=min(10, max(0.1, deadline - time.monotonic() - 2 * FINAL_CHECKPOINT_RESERVE)))
         prepared["package_versions"] = {
             name: importlib.metadata.version(name)
-            for name in ("modal", "fastapi", "httpx", "pydantic", "uvicorn", "torch", "transformers", "vllm")
+            for name in ("fastapi", "httpx", "pydantic", "uvicorn", "torch", "transformers", "vllm")
         }
         prepared["observed_t4s"] = [
             {"cuda_ordinal": row["cuda_ordinal"], "gpu_uuid": row["uuid"], "name": row["name"]}

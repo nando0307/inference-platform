@@ -1,5 +1,5 @@
 import importlib.util
-from importlib.metadata import version as installed_version
+from importlib.metadata import PackageNotFoundError, version as installed_version
 import io
 from contextlib import contextmanager
 import json
@@ -37,6 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def fixture_package_version(name):
+    if name == "modal":
+        raise PackageNotFoundError(name)
     return "1.0.0" if name == "vllm" else installed_version(name)
 
 
