@@ -283,7 +283,9 @@ impl<'a> StreamValidator<'a> {
                 }
                 public_choice["token_ids"] = ids.clone();
                 if self.request.min_tokens > 0 {
-                    self.output_ids = self.output_ids.checked_add(ids.as_array().unwrap().len() as u64)
+                    self.output_ids = self
+                        .output_ids
+                        .checked_add(ids.as_array().unwrap().len() as u64)
                         .filter(|n| *n <= self.request.max_tokens as u64)
                         .ok_or("invalid token IDs")?;
                 }
@@ -304,7 +306,9 @@ impl<'a> StreamValidator<'a> {
             let completion = usage
                 .get("completion_tokens")
                 .and_then(Value::as_u64)
-                .filter(|v| (self.request.min_tokens as u64..=self.request.max_tokens as u64).contains(v))
+                .filter(|v| {
+                    (self.request.min_tokens as u64..=self.request.max_tokens as u64).contains(v)
+                })
                 .ok_or("invalid usage")?;
             let total = usage
                 .get("total_tokens")
@@ -546,7 +550,10 @@ mod tests {
         .unwrap();
         assert_eq!(stop.terminal().unwrap().1["completion_tokens"], 0);
 
-        let required = ChatRequest { min_tokens: 1, ..request.clone() };
+        let required = ChatRequest {
+            min_tokens: 1,
+            ..request.clone()
+        };
         let mut short = StreamValidator::new(&required, &prepared, "abc");
         assert!(short.accept(event(json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","prompt_token_ids":[11],"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}))).is_err());
         let mut forged = StreamValidator::new(&required, &prepared, "abc");

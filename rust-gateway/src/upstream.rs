@@ -547,9 +547,15 @@ fn verify_completion(
     if prompt != prep.prompt_tokens
         || total != prompt + completion
         || (request.min_tokens > 0
-            && value.pointer("/choices/0/token_ids").and_then(Value::as_array)
-                .is_none_or(|ids| ids.len() as u64 != completion
-                    || ids.iter().any(|id| id.as_u64().is_none_or(|id| id > u32::MAX as u64))))
+            && value
+                .pointer("/choices/0/token_ids")
+                .and_then(Value::as_array)
+                .is_none_or(|ids| {
+                    ids.len() as u64 != completion
+                        || ids
+                            .iter()
+                            .any(|id| id.as_u64().is_none_or(|id| id > u32::MAX as u64))
+                }))
         || (value
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
@@ -582,7 +588,9 @@ mod tests {
     fn completion_respects_minimum() {
         let request = crate::api::parse_request(br#"{"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":2,"min_tokens":2}"#).unwrap().0;
         let prepared = Prepared {
-            prompt_tokens: 1, prompt_ids: vec![1], eos_ids: vec![2],
+            prompt_tokens: 1,
+            prompt_ids: vec![1],
+            eos_ids: vec![2],
             endpoint: "http://127.0.0.1:1".into(),
         };
         let mut response = json!({"id":"chatcmpl-abc","object":"chat.completion","model":"m",

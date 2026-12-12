@@ -161,8 +161,9 @@ non-loopback IPs, credentials, paths, queries and fragments are rejected. Rust
 builds the worker POST `/v1/chat/completions` from the validated original
 chat request and the existing gateway's fixed generation parameters: `n=1`,
 `seed=0`, `top_k=-1`, `min_p=0`, presence/frequency penalties zero,
-`repetition_penalty=1`, `ignore_eos=false`, `min_tokens=0`,
-`stop_token_ids=eos_token_ids`, `skip_special_tokens=true`,
+`repetition_penalty=1`, `ignore_eos=false`, and the validated caller
+`min_tokens` (default 0), `stop_token_ids=eos_token_ids`,
+`skip_special_tokens=true`,
 `return_token_ids=true`, and `chat_template_kwargs={"enable_thinking":false}`.
 Streaming adds `stream_options={"include_usage":true}`. No caller override of
 these fixed fields is permitted. The implementation must preserve current

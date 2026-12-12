@@ -460,7 +460,13 @@ mod tests {
     fn numeric_and_unicode_bounds_are_enforced() {
         assert!(parse_request(&body(",\"max_tokens\":0")).is_err());
         assert!(parse_request(&body(",\"max_tokens\":8,\"min_tokens\":9")).is_err());
-        assert_eq!(parse_request(&body(",\"max_tokens\":64,\"min_tokens\":64")).unwrap().0.min_tokens, 64);
+        assert_eq!(
+            parse_request(&body(",\"max_tokens\":64,\"min_tokens\":64"))
+                .unwrap()
+                .0
+                .min_tokens,
+            64
+        );
         assert!(parse_request(&body(",\"temperature\":0,\"top_p\":0.9")).is_err());
         assert!(parse_request(
             &format!(
