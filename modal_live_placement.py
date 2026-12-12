@@ -189,10 +189,12 @@ def validate(scenario: str, repository_sha: str, source_hash: str):
         static._check_gateway_imports()
         devices, prepared["environment"] = static._gpu_snapshot(
             timeout=min(10, max(0.1, deadline - time.monotonic() - 2 * FINAL_CHECKPOINT_RESERVE)))
-        prepared["package_versions"] = {
-            name: importlib.metadata.version(name)
-            for name in ("modal", "fastapi", "httpx", "pydantic", "uvicorn", "torch", "transformers", "vllm")
-        }
+        prepared["package_versions"] = {}
+        for name in ("fastapi", "httpx", "pydantic", "uvicorn", "torch", "transformers", "vllm"):
+            try:
+                prepared["package_versions"][name] = importlib.metadata.version(name)
+            except importlib.metadata.PackageNotFoundError:
+                prepared["package_versions"][name] = None
         prepared["observed_t4s"] = [
             {"cuda_ordinal": row["cuda_ordinal"], "gpu_uuid": row["uuid"], "name": row["name"]}
             for row in devices

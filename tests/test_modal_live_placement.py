@@ -1,5 +1,5 @@
 import importlib.util
-from importlib.metadata import version as installed_version
+from importlib.metadata import PackageNotFoundError, version as installed_version
 import io
 from contextlib import contextmanager
 import json
@@ -37,6 +37,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def fixture_package_version(name):
+    if name == "modal":
+        raise PackageNotFoundError(name)
     return "1.0.0" if name == "vllm" else installed_version(name)
 
 
@@ -95,6 +97,15 @@ class ModalLivePlacementTests(unittest.TestCase):
             spec.loader.exec_module(module)
             module.BUDGET = 0.3
             module.FINAL_CHECKPOINT_RESERVE = 0.05
+            workers = []
+            real_thread = threading.Thread
+
+            def track_thread(*args, **kwargs):
+                worker = real_thread(*args, **kwargs)
+                workers.append(worker)
+                return worker
+
+            module.Thread = track_thread
             try:
                 result = module.validate("round-trip", "commit", "source")
                 self.assertTrue(entered.is_set())
@@ -105,6 +116,8 @@ class ModalLivePlacementTests(unittest.TestCase):
                 start.assert_not_called()
             finally:
                 release.set()
+                for worker in workers:
+                    worker.join()
 
     def test_blocked_remote_preparation_checkpoints_without_starting_workers(self):
         for blocked_step in ("cache", "imports", "gpu", "config"):
