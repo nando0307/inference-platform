@@ -141,8 +141,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.drain_release = self.root / "drain-release"
         self.probe_pending = self.root / "probe-pending"
         self.probe_release = self.root / "probe-release"
-        self.large_pending = self.root / "large-pending"
-        self.large_release = self.root / "large-release"
         self.mode_file = self.root / "response-mode"
         self.mode_file.write_text("valid", encoding="utf-8")
         self.event_files = {}
@@ -197,8 +195,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 "FIXTURE_DRAIN_RELEASE": str(self.drain_release),
                 "FIXTURE_PROBE_PENDING": str(self.probe_pending),
                 "FIXTURE_PROBE_RELEASE": str(self.probe_release),
-                "FIXTURE_LARGE_PENDING": str(self.large_pending),
-                "FIXTURE_LARGE_RELEASE": str(self.large_release),
             })
             self.fixture_environments[worker_id] = env
             self.event_files[worker_id] = event_file
@@ -256,16 +252,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     return Response(body, status_code=200, headers=headers)
             return app
 
-        original_observe_event = Evidence.observe_event
-
-        def release_current_large(collector, row):
-            original_observe_event(collector, row)
-            if (scenario == "round-trip" and collector.phase() == "B-attribution-probe"
-                    and row.get("event") == "queued" and row.get("model") == HIGH_MODEL):
-                self.large_pending.write_text("1", encoding="ascii")
-            if row.get("event") == "placement_drain_started":
-                self.large_release.write_text("1", encoding="ascii")
-
         original_add_request = Evidence.add_request
 
         def observe_transition_request(collector, row):
@@ -307,7 +293,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
              patch.object(MultiWorkerManager, "commit_placement", new=commit_after_tcp_continuity), \
              patch.object(MultiWorkerManager, "_verify_replica_identity", new=verify_with_fault), \
              patch.object(Evidence, "add_request", new=observe_transition_request), \
-             patch.object(Evidence, "observe_event", new=release_current_large), \
              patch("src.live_placement_experiment.secrets.token_urlsafe", side_effect=lambda _size: next(tokens)), \
              patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / f"state-{scenario}-{mode}"),
                                       "ROUTING_BACKEND": "python"}):
@@ -393,6 +378,17 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                              and row.get("request_id") == drain_large[0]["request_id"])
         self.assertEqual(drain_payload["max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertEqual(drain_payload["min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        self.assertEqual(drain_large[0]["requested_min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        self.assertEqual(drain_large[0]["requested_max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        barrier_reached = next(row for row in summary["event_rows"]
+                               if row.get("event") == "continuity_barrier_reached"
+                               and row.get("request_id") == drain_large[0]["request_id"])
+        barrier_released = next(row for row in summary["event_rows"]
+                                if row.get("event") == "continuity_barrier_released"
+                                and row.get("request_id") == drain_large[0]["request_id"])
+        self.assertLess(barrier_reached["timestamp"], drain_started)
+        self.assertLessEqual(drain_started, barrier_released["timestamp"])
+        self.assertLess(barrier_released["timestamp"], drain_large[0]["released_at_monotonic"])
         active_large = set()
         for row in summary["event_rows"]:
             if row.get("model") == HIGH_MODEL and row.get("event") == "queued":
