@@ -582,20 +582,21 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                              "drain_task": None, "large_request_id": None}
                     large_ready = asyncio.Event()
                     small_ready = asyncio.Event()
-                    probe_release = asyncio.Event()
+                    large_release = asyncio.Event()
+                    small_release = asyncio.Event()
 
                     async def hold_probe(lease):
                         if lease.request_id == probe["large_request_id"]:
-                            ready = large_ready
+                            ready, release = large_ready, large_release
                         elif (lease.request_id == probe["request_id"]
                               and lease.worker.definition.id == "small-1"):
-                            ready = small_ready
+                            ready, release = small_ready, small_release
                         else:
                             return
                         manager.emit("continuity_barrier_reached", request_id=lease.request_id,
                                      model=lease.request.model)
                         ready.set()
-                        await probe_release.wait()
+                        await release.wait()
                         manager.emit("continuity_barrier_released", request_id=lease.request_id,
                                      model=lease.request.model)
 
@@ -603,15 +604,29 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     original_observer = manager.event_observer
 
                     async def drain_after_large():
+                        removal = None
                         try:
                             async with asyncio.timeout_at(experiment_deadline):
                                 await large_ready.wait()
                                 await small_ready.wait()
-                            return await executor.execute_live(
+                            removal = loop.create_task(executor.execute_live(
                                 "D", adapter, operation_id="remove-small-1",
-                                deadline=min(experiment_deadline, loop.time() + 210))
+                                deadline=min(experiment_deadline, loop.time() + 210)))
+                            removal.add_done_callback(lambda _task: evidence.changed.set())
+                            settled = await evidence.wait_for(
+                                lambda: removal.done() or any(
+                                    row.get("request_id") == probe["large_request_id"]
+                                    for row in evidence.requests), experiment_deadline)
+                            if not settled:
+                                raise TimeoutError("large request did not settle during drain")
+                            small_release.set()
+                            return await removal
                         finally:
-                            probe_release.set()
+                            large_release.set()
+                            small_release.set()
+                            if removal is not None and not removal.done():
+                                removal.cancel()
+                                await asyncio.gather(removal, return_exceptions=True)
 
                     def observe_probe(event):
                         original_observer(event)
@@ -621,7 +636,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                             probe["large_request_id"] = event.get("request_id")
                         if (event.get("event") == "placement_drain_started"
                                 and event.get("operation_id") == "remove-small-1"):
-                            probe_release.set()
+                            large_release.set()
                         if event.get("model") != MODEL_IDS["small"]:
                             return
                         selected_worker = event.get("worker")
@@ -660,7 +675,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 break
                     finally:
                         if probe["drain_task"] is None:
-                            probe_release.set()
+                            large_release.set()
+                            small_release.set()
                             manager.event_observer = original_observer
                     try:
                         if probe["drain_task"] is None:
@@ -671,7 +687,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         else:
                             remove_result = await probe["drain_task"]
                     finally:
-                        probe_release.set()
+                        large_release.set()
+                        small_release.set()
                         manager.event_observer = original_observer
                         manager.completion_barrier = None
                     remove_terminal = time.perf_counter()
@@ -739,10 +756,13 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         and row.get("request_id") == probe["large_request_id"]), None)
                     summary["checks"]["B_to_D_large_continuity"] = bool(
                         drain_start and large_drain and MODEL_IDS["large"] in drain_models
-                        and large_barrier and large_unblocked
+                        and large_barrier and large_unblocked and small_unblocked
                         and large_barrier["timestamp"] < drain_start["timestamp"]
                         <= large_unblocked["timestamp"]
-                        < large_drain.get("released_at_monotonic", 0))
+                        < large_drain.get("released_at_monotonic", 0)
+                        < small_unblocked["timestamp"]
+                        and large_drain.get("http_eof_at_monotonic", 0)
+                        < small_unblocked["timestamp"])
                     summary["checks"]["drain_overlap_completed"] = bool(
                         admitted and drain_start and overlap_release
                         and small_barrier and small_unblocked

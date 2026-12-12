@@ -322,6 +322,13 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_real_tcp_round_trip_has_request_attributed_drain_barrier(self):
         original = Evidence.observe_event
+        responses = []
+
+        def capture_completion(*args, **kwargs):
+            completion, usage = validate_public_completion(*args, **kwargs)
+            if kwargs.get("min_tokens"):
+                responses.append(completion)
+            return completion, usage
 
         def record_barriers(collector, row):
             original(collector, row)
@@ -332,7 +339,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     and collector.phase() == "B-attribution-probe"):
                 self.probe_release.write_text("1", encoding="ascii")
 
-        with patch.object(Evidence, "observe_event", new=record_barriers):
+        with patch.object(Evidence, "observe_event", new=record_barriers), \
+             patch("src.live_placement_experiment.validate_public_completion",
+                   new=capture_completion):
             summary = await self.run_experiment("round-trip")
         self.assertEqual(summary["status"], "pending", json.dumps({
             "failure": summary.get("failure"), "checks": summary.get("checks"),
@@ -367,6 +376,11 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(drain_payload["max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertEqual(drain_payload["min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertGreaterEqual(drain_large[0]["usage"]["completion_tokens"], 64)
+        self.assertEqual(len(responses), 1)
+        choice = responses[0]["choices"][0]
+        self.assertEqual(len(choice["token_ids"]), 64)
+        self.assertEqual(len(choice["message"]["content"].split()), 64)
+        self.assertEqual(responses[0]["usage"]["completion_tokens"], len(choice["token_ids"]))
         self.assertEqual(drain_large[0]["requested_min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertEqual(drain_large[0]["requested_max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         small_request = next(row for row in summary["request_rows"]
@@ -382,6 +396,12 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(small_barrier["timestamp"], drain_started)
         self.assertLessEqual(drain_started, small_unblocked["timestamp"])
         self.assertLess(small_unblocked["timestamp"], small_request["released_at_monotonic"])
+        self.assertLess(drain_large[0]["released_at_monotonic"], small_unblocked["timestamp"])
+        self.assertLess(drain_large[0]["http_eof_at_monotonic"], small_unblocked["timestamp"])
+        self.assertLess(drain_large[0]["released_at_monotonic"],
+                        drain_window["terminal_at_monotonic"])
+        self.assertLess(drain_large[0]["http_eof_at_monotonic"],
+                        drain_window["terminal_at_monotonic"])
         barrier_reached = next(row for row in summary["event_rows"]
                                if row.get("event") == "continuity_barrier_reached"
                                and row.get("request_id") == drain_large[0]["request_id"])

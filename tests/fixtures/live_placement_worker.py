@@ -30,12 +30,14 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         return
 
-    def send_json(self, payload, status=200, content_type="application/json"):
+    def send_json(self, payload, status=200, content_type="application/json", delay=0):
         body = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if delay:
+            time.sleep(delay)
         self.wfile.write(body)
 
     def do_GET(self):
@@ -68,19 +70,18 @@ class Handler(BaseHTTPRequestHandler):
             PROBE_PENDING.unlink(missing_ok=True)
             PROBE_RELEASE.unlink(missing_ok=True)
         mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.exists() else "valid"
-        generated = body.get("min_tokens", 0) or 1
+        generated = 1 if mode == "short_completion" else (body.get("min_tokens", 0) or 1)
+        output_ids = [13] * generated
         completion = {
             "id": "chatcmpl-" + request_id, "object": "chat.completion", "created": 1,
             "model": MODEL,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": generated,
-                      "total_tokens": 1 + generated},
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                         "content": " ".join(["hello"] * len(output_ids))},
+                         "finish_reason": "stop", "token_ids": output_ids}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": len(output_ids),
+                      "total_tokens": 1 + len(output_ids)},
             "prompt_token_ids": [1],
         }
-        if mode == "short_completion" and body.get("min_tokens", 0):
-            completion["usage"]["completion_tokens"] = 1
-            completion["usage"]["total_tokens"] = 2
         if mode == "wrong_model":
             completion["model"] = "wrong-model"
         elif mode == "wrong_identity":
@@ -101,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             return
-        self.send_json(completion)
+        self.send_json(completion, delay=0.15 if body.get("min_tokens", 0) else 0)
 
 
 if __name__ == "__main__":
