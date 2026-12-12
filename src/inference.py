@@ -129,6 +129,7 @@ def generate(
     messages: list[dict[str, str]],
     *,
     max_new_tokens: int,
+    min_new_tokens: int = 0,
     temperature: float,
     top_p: float,
     streamer: TextIteratorStreamer | None = None,
@@ -171,6 +172,7 @@ def generate(
     sampling = temperature > 0
     generation_config = GenerationConfig(
         max_new_tokens=max_new_tokens,
+        min_new_tokens=min_new_tokens,
         use_cache=True,
         num_beams=1,
         num_return_sequences=1,

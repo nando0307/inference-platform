@@ -456,13 +456,15 @@ async def _connected(request, future):
     return future.result()
 
 
-def _usage(value, lease, finish):
+def _usage(value, lease, finish, output_ids=None):
     fields = ("prompt_tokens", "completion_tokens", "total_tokens")
     if not isinstance(value, dict) or any(type(value.get(key)) is not int for key in fields):
         raise ValueError("Invalid usage.")
     prompt, output, total = (value[key] for key in fields)
-    if (prompt != lease.prepared["prompt_tokens"] or not 0 <= output <= lease.request.max_tokens
-            or total != prompt + output or (finish == "length" and output != lease.request.max_tokens)):
+    if (prompt != lease.prepared["prompt_tokens"]
+            or not lease.request.min_tokens <= output <= lease.request.max_tokens
+            or total != prompt + output or (finish == "length" and output != lease.request.max_tokens)
+            or (lease.request.min_tokens and output_ids != output)):
         raise ValueError("Invalid usage.")
     return {key: value[key] for key in fields}
 
@@ -537,6 +539,7 @@ async def _stream(request, lease):
     usage = None
     done = False
     first = True
+    output_ids = 0
     trace = getattr(request.state, "request_trace", None)
     try:
         worker = getattr(lease, "worker", None)
@@ -560,13 +563,14 @@ async def _stream(request, lease):
                     if finish is not None:
                         raise ValueError("Data after finish.")
                     payload["choices"] = [_choice(choices[0], True)]
+                    output_ids += len(payload["choices"][0].get("token_ids", ()))
                     finish = payload["choices"][0]["finish_reason"]
                 elif finish is None or payload.get("usage") is None:
                     raise ValueError("Invalid terminal chunk.")
                 if payload.get("usage") is not None:
                     if finish is None or usage is not None:
                         raise ValueError("Invalid usage ordering.")
-                    usage = _usage(payload["usage"], lease, finish)
+                    usage = _usage(payload["usage"], lease, finish, output_ids)
                     lease.usage = usage
                     payload["usage"] = usage
                     if trace is not None:
@@ -613,7 +617,7 @@ async def _complete(request, lease):
     payload = {
         **body.model_dump(), "n": 1, "seed": 0, "top_k": -1, "min_p": 0,
         "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1,
-        "ignore_eos": False, "min_tokens": 0, "stop_token_ids": lease.prepared["eos_token_ids"],
+        "ignore_eos": False, "min_tokens": body.min_tokens, "stop_token_ids": lease.prepared["eos_token_ids"],
         "skip_special_tokens": True, "return_token_ids": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -639,6 +643,9 @@ async def _complete(request, lease):
     lease.upstream = await client.send(upstream, stream=True)
     if lease.upstream.status_code != 200:
         raise ValueError("Upstream rejected completion.")
+    barrier = getattr(request.app.state.manager, "completion_barrier", None)
+    if barrier is not None:
+        await barrier(lease, request)
     if body.stream:
         if lease.upstream.headers.get("content-type", "").split(";", 1)[0].strip() != "text/event-stream":
             raise ValueError("Invalid upstream content type.")
@@ -657,7 +664,8 @@ async def _complete(request, lease):
     choice = _choice(choices[0], False)
     if choice["finish_reason"] is None or not isinstance(choice["message"].get("content"), str):
         raise ValueError("Incomplete completion.")
-    usage = _usage(payload.get("usage"), lease, choice["finish_reason"])
+    usage = _usage(payload.get("usage"), lease, choice["finish_reason"],
+                   len(choice["token_ids"]) if "token_ids" in choice else None)
     lease.usage = usage
     trace = getattr(request.state, "request_trace", None)
     if trace is not None:

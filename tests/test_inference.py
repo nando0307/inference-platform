@@ -76,11 +76,13 @@ class ContextBudgetTests(unittest.TestCase):
         # Five content tokens, eight turn markers, BOS, and assistant prefix.
         self.prompt_tokens = 15
 
-    def run_generation(self, messages=None, max_new_tokens=4, on_prepared=None, cancellation=None):
+    def run_generation(self, messages=None, max_new_tokens=4, on_prepared=None, cancellation=None,
+                       min_new_tokens=0):
         return generate(
             self.runtime,
             self.messages if messages is None else messages,
             max_new_tokens=max_new_tokens,
+            min_new_tokens=min_new_tokens,
             temperature=0,
             top_p=1,
             on_prepared=on_prepared,
@@ -119,6 +121,25 @@ class ContextBudgetTests(unittest.TestCase):
                 self.assertEqual(result.finish_reason, "stop")
                 self.assertEqual(result.text, "reply")
                 self.assertEqual(result.prompt_tokens, self.prompt_tokens)
+
+    def test_minimum_generation_suppresses_early_eos(self):
+        eos_id = self.runtime.tokenizer.eos_token_id
+        visible_id = self.runtime.tokenizer.convert_tokens_to_ids("reply")
+        self.runtime.model.generation_config.eos_token_id = eos_id
+        self.runtime.eos_token_ids = {eos_id}
+
+        def prefer_eos(model, args, output):
+            output.logits.fill_(float("-inf"))
+            output.logits[..., visible_id] = 0
+            output.logits[..., eos_id] = 10
+
+        hook = self.runtime.model.register_forward_hook(prefer_eos)
+        try:
+            result = self.run_generation(max_new_tokens=4, min_new_tokens=3)
+        finally:
+            hook.remove()
+        self.assertEqual(result.generated_ids, [visible_id, visible_id, visible_id, eos_id])
+        self.assertEqual(result.finish_reason, "stop")
 
     def test_one_token_over_rejects_before_preparation_and_generation(self):
         prepared = Mock()

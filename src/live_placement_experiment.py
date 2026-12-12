@@ -22,6 +22,8 @@ REQUEST_LIMIT = 4096
 EVENT_LIMIT = 16384
 RESPONSE_LIMIT = 1024 * 1024
 REQUEST_TIMEOUT_S = 180
+DEFAULT_MAX_TOKENS = 8
+DRAIN_CONTINUITY_MAX_TOKENS = 64
 REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 MODEL_IDS = {"small": LOW_MODEL, "large": HIGH_MODEL}
 MINIMUM_BUDGET = 720 + 360 + 90 + 180 + 30 + 30 + 58
@@ -145,6 +147,7 @@ class Evidence:
             "ready", "startup_failed", "cleanup_failed", "unready", "worker_failed",
             "queued", "admitted", "canceled", "released", "placement_drain_started",
             "placement_drain_completed", "placement_committed", "activation_failure_injected",
+            "continuity_barrier_reached", "continuity_barrier_released",
         }:
             return
         if len(self.events) >= EVENT_LIMIT:
@@ -215,7 +218,8 @@ def _failure_code(error):
     return "request_failed"
 
 
-def validate_public_completion(body, *, status, content_type, request_id, model):
+def validate_public_completion(body, *, status, content_type, request_id, model,
+                               max_tokens=DEFAULT_MAX_TOKENS, min_tokens=0):
     """Apply the same strict JSON and identity contract to every measured response."""
     if status != 200:
         raise ValueError("http_status_not_success")
@@ -226,12 +230,19 @@ def validate_public_completion(body, *, status, content_type, request_id, model)
     from benchmarks.workload_generator.executor import _strict_json, _validate_json_completion
 
     completion_json = _strict_json(body)
-    record = {"model": model, "max_tokens": 8}
+    record = {"model": model, "max_tokens": max_tokens}
 
     class PublicResponse:
         headers = {"x-request-id": request_id}
 
     usage = _validate_json_completion(completion_json, record, PublicResponse())
+    if usage["completion_tokens"] < min_tokens:
+        raise ValueError("completion_below_minimum")
+    if min_tokens:
+        ids = completion_json["choices"][0].get("token_ids")
+        if (not isinstance(ids, list) or any(type(token) is not int or token < 0 for token in ids)
+                or len(ids) != usage["completion_tokens"]):
+            raise ValueError("completion_token_identity_mismatch")
     return completion_json, usage
 
 
@@ -334,17 +345,24 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     checkpoint()
                     return rows
 
-                async def completion(label, model_name):
+                continuity_marker = secrets.token_hex(16)
+
+                async def completion(label, model_name, *, max_tokens=DEFAULT_MAX_TOKENS,
+                                     min_tokens=0):
                     model_id = MODEL_IDS[model_name]
                     sent_at = time.perf_counter()
                     row = {
                         "phase": label, "model": model_id, "scheduled_at_monotonic": sent_at,
                         "request_started_at_monotonic": sent_at,
+                        "requested_max_tokens": max_tokens,
+                        "requested_min_tokens": min_tokens,
                         "outcome": "failed", "error_code": "request_failed",
                     }
                     payload = {"model": model_id,
                                "messages": [{"role": "user", "content": "Say hello"}],
-                               "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False}
+                               "max_tokens": max_tokens, "min_tokens": min_tokens,
+                               "temperature": 0, "top_p": 1,
+                               "stream": False}
                     request_deadline = min(
                         experiment_deadline,
                         asyncio.get_running_loop().time() + REQUEST_TIMEOUT_S,
@@ -365,6 +383,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         async with asyncio.timeout(remaining):
                             async with client.stream(
                                 "POST", "/v1/chat/completions", json=payload,
+                                headers={"x-live-placement-probe": continuity_marker}
+                                if label == "B-attribution-probe" and model_name == "large" else None,
                                 timeout=min(REQUEST_TIMEOUT_S, remaining),
                             ) as response:
                                 row["http_status"] = response.status_code
@@ -384,7 +404,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 completion_json, usage = validate_public_completion(
                                     bytes(body), status=response.status_code,
                                     content_type=content_type, request_id=row.get("request_id"),
-                                    model=model_id)
+                                    model=model_id, max_tokens=max_tokens, min_tokens=min_tokens)
                                 row["http_eof_at_monotonic"] = time.perf_counter()
                                 row.update({"outcome": "completed", "error_code": None,
                                     "completion_id": completion_json["id"], "finish_reason":
@@ -490,8 +510,13 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
 
                 async def send_pair():
                     label = phase[0]
+                    large_max_tokens = (DRAIN_CONTINUITY_MAX_TOKENS
+                                        if label == "B-attribution-probe"
+                                        else DEFAULT_MAX_TOKENS)
                     rows = await asyncio.gather(
-                        completion(label, "small"), completion(label, "large"))
+                        completion(label, "small"),
+                        completion(label, "large", max_tokens=large_max_tokens,
+                                   min_tokens=large_max_tokens if label == "B-attribution-probe" else 0))
                     traffic_counter["pairs"] += 1
                     evidence.changed.set()
                     return rows
@@ -564,14 +589,63 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     phase[0] = "B-attribution-probe"
                     probe = {"request_id": None, "replica_task": None,
                              "drain_task": None, "large_request_id": None}
+                    large_ready = asyncio.Event()
+                    small_ready = asyncio.Event()
+                    large_release = asyncio.Event()
+                    small_release = asyncio.Event()
+
+                    async def hold_probe(lease, request):
+                        if (request.headers.get("x-live-placement-probe") == continuity_marker
+                                and lease.request.model == MODEL_IDS["large"]
+                                and probe["large_request_id"] is None):
+                            probe["large_request_id"] = lease.request_id
+                        if lease.request_id == probe["large_request_id"]:
+                            ready, release = large_ready, large_release
+                        elif (lease.request_id == probe["request_id"]
+                              and lease.worker.definition.id == "small-1"):
+                            ready, release = small_ready, small_release
+                        else:
+                            return
+                        manager.emit("continuity_barrier_reached", request_id=lease.request_id,
+                                     model=lease.request.model)
+                        ready.set()
+                        await release.wait()
+                        manager.emit("continuity_barrier_released", request_id=lease.request_id,
+                                     model=lease.request.model)
+
+                    manager.completion_barrier = hold_probe
                     original_observer = manager.event_observer
+
+                    async def drain_after_large():
+                        removal = None
+                        try:
+                            async with asyncio.timeout_at(experiment_deadline):
+                                await large_ready.wait()
+                                await small_ready.wait()
+                            removal = loop.create_task(executor.execute_live(
+                                "D", adapter, operation_id="remove-small-1",
+                                deadline=min(experiment_deadline, loop.time() + 210)))
+                            removal.add_done_callback(lambda _task: evidence.changed.set())
+                            settled = await evidence.wait_for(
+                                lambda: removal.done() or any(
+                                    row.get("request_id") == probe["large_request_id"]
+                                    for row in evidence.requests), experiment_deadline)
+                            if not settled:
+                                raise TimeoutError("large request did not settle during drain")
+                            small_release.set()
+                            return await removal
+                        finally:
+                            large_release.set()
+                            small_release.set()
+                            if removal is not None and not removal.done():
+                                removal.cancel()
+                                await asyncio.gather(removal, return_exceptions=True)
 
                     def observe_probe(event):
                         original_observer(event)
-                        if (event.get("model") == MODEL_IDS["large"]
-                                and event.get("event") == "queued"
-                                and probe["drain_task"] is None):
-                            probe["large_request_id"] = event.get("request_id")
+                        if (event.get("event") == "placement_drain_started"
+                                and event.get("operation_id") == "remove-small-1"):
+                            large_release.set()
                         if event.get("model") != MODEL_IDS["small"]:
                             return
                         selected_worker = event.get("worker")
@@ -590,10 +664,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                               and event.get("request_id") == probe["request_id"]
                               and probe["drain_task"] is None):
                             phase[0] = "B-to-D-drain-overlap"
-                            probe["drain_task"] = loop.create_task(executor.execute_live(
-                                "D", adapter, operation_id="remove-small-1",
-                                deadline=min(experiment_deadline, loop.time() + 210)),
-                                name="live-placement-drain")
+                            probe["drain_task"] = loop.create_task(
+                                drain_after_large(), name="live-placement-drain")
 
                     manager.event_observer = observe_probe
                     first_pair = traffic_counter["pairs"]
@@ -611,14 +683,23 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                     and probe["replica_task"].done()):
                                 break
                     finally:
+                        if probe["drain_task"] is None:
+                            large_release.set()
+                            small_release.set()
+                            manager.event_observer = original_observer
+                    try:
+                        if probe["drain_task"] is None:
+                            # Preserve cleanup and return to D, but fail the required overlap check.
+                            remove_result = await executor.execute_live(
+                                "D", adapter, operation_id="remove-small-1",
+                                deadline=min(experiment_deadline, loop.time() + 210))
+                        else:
+                            remove_result = await probe["drain_task"]
+                    finally:
+                        large_release.set()
+                        small_release.set()
                         manager.event_observer = original_observer
-                    if probe["drain_task"] is None:
-                        # Preserve cleanup and return to D, but fail the required overlap check.
-                        remove_result = await executor.execute_live(
-                            "D", adapter, operation_id="remove-small-1",
-                            deadline=min(experiment_deadline, loop.time() + 210))
-                    else:
-                        remove_result = await probe["drain_task"]
+                        manager.completion_barrier = None
                     remove_terminal = time.perf_counter()
                     record_operation(remove_result)
                     summary["checks"]["removal_succeeded"] = remove_result.get("status") == "succeeded"
@@ -670,11 +751,36 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 if request_id],
                             "completed_models": sorted(drain_models),
                         })
+                    large_barrier = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_reached"
+                        and row.get("request_id") == probe["large_request_id"]), None)
+                    small_barrier = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_reached"
+                        and row.get("request_id") == probe["request_id"]), None)
+                    small_unblocked = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_released"
+                        and row.get("request_id") == probe["request_id"]), None)
+                    large_unblocked = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_released"
+                        and row.get("request_id") == probe["large_request_id"]), None)
                     summary["checks"]["B_to_D_large_continuity"] = bool(
-                        drain_start and large_drain and MODEL_IDS["large"] in drain_models)
+                        drain_start and large_drain and MODEL_IDS["large"] in drain_models
+                        and large_drain.get("phase") == "B-attribution-probe"
+                        and large_drain.get("requested_min_tokens") == DRAIN_CONTINUITY_MAX_TOKENS
+                        and large_drain.get("requested_max_tokens") == DRAIN_CONTINUITY_MAX_TOKENS
+                        and large_barrier and large_unblocked and small_unblocked
+                        and large_barrier["timestamp"] < drain_start["timestamp"]
+                        <= large_unblocked["timestamp"]
+                        < large_drain.get("released_at_monotonic", 0)
+                        < small_unblocked["timestamp"]
+                        and large_drain.get("http_eof_at_monotonic", 0)
+                        < small_unblocked["timestamp"])
                     summary["checks"]["drain_overlap_completed"] = bool(
                         admitted and drain_start and overlap_release
-                        and admitted["timestamp"] < drain_start["timestamp"]
+                        and small_barrier and small_unblocked
+                        and admitted["timestamp"] < small_barrier["timestamp"]
+                        < drain_start["timestamp"] <= small_unblocked["timestamp"]
+                        < overlap_release["timestamp"]
                         and drain_start.get("pins", 0) > 0
                         and overlap_release.get("timestamp", 0) > drain_start["timestamp"]
                         and overlap_release.get("timestamp", 0) < drain_terminal

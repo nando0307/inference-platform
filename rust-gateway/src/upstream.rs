@@ -458,7 +458,7 @@ fn worker_payload(request: &ChatRequest, prepared: &Prepared, stream: bool) -> V
         "frequency_penalty": 0,
         "repetition_penalty": 1,
         "ignore_eos": false,
-        "min_tokens": 0,
+        "min_tokens": request.min_tokens,
         "stop_token_ids": prepared.eos_ids,
         "skip_special_tokens": true,
         "return_token_ids": true,
@@ -538,7 +538,7 @@ fn verify_completion(
     let completion = usage
         .get("completion_tokens")
         .and_then(Value::as_u64)
-        .filter(|n| *n <= request.max_tokens as u64)
+        .filter(|n| (request.min_tokens as u64..=request.max_tokens as u64).contains(n))
         .ok_or("upstream usage invalid")?;
     let total = usage
         .get("total_tokens")
@@ -546,6 +546,16 @@ fn verify_completion(
         .ok_or("upstream usage invalid")?;
     if prompt != prep.prompt_tokens
         || total != prompt + completion
+        || (request.min_tokens > 0
+            && value
+                .pointer("/choices/0/token_ids")
+                .and_then(Value::as_array)
+                .is_none_or(|ids| {
+                    ids.len() as u64 != completion
+                        || ids
+                            .iter()
+                            .any(|id| id.as_u64().is_none_or(|id| id > u32::MAX as u64))
+                }))
         || (value
             .pointer("/choices/0/finish_reason")
             .and_then(Value::as_str)
@@ -568,4 +578,29 @@ fn verify_completion(
         return Err("upstream prompt token IDs differ from preparation".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_respects_minimum() {
+        let request = crate::api::parse_request(br#"{"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":2,"min_tokens":2}"#).unwrap().0;
+        let prepared = Prepared {
+            prompt_tokens: 1,
+            prompt_ids: vec![1],
+            eos_ids: vec![2],
+            endpoint: "http://127.0.0.1:1".into(),
+        };
+        let mut response = json!({"id":"chatcmpl-abc","object":"chat.completion","model":"m",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop","token_ids":[13]}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"prompt_token_ids":[1]});
+        assert!(verify_completion(&response, &request, "abc", &prepared).is_err());
+        response["usage"]["completion_tokens"] = json!(2);
+        response["usage"]["total_tokens"] = json!(3);
+        assert!(verify_completion(&response, &request, "abc", &prepared).is_err());
+        response["choices"][0]["token_ids"] = json!([13, 13]);
+        assert!(verify_completion(&response, &request, "abc", &prepared).is_ok());
+    }
 }

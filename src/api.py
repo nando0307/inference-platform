@@ -440,6 +440,7 @@ class ChatCompletionRequest(BaseModel):
     model: str
     messages: list[ChatMessage] = Field(min_length=1)
     max_tokens: int = Field(default=100, ge=1, le=512)
+    min_tokens: int = Field(default=0, ge=0, le=512)
     temperature: float = Field(default=0, ge=0, le=2)
     top_p: float = Field(default=1, gt=0, le=1)
     stream: bool = False
@@ -453,6 +454,8 @@ class ChatCompletionRequest(BaseModel):
 
     @model_validator(mode="after")
     def require_supported_settings(self) -> Self:
+        if self.min_tokens > self.max_tokens:
+            raise PydanticCustomError("invalid_min_tokens", "min_tokens cannot exceed max_tokens.")
         if self.temperature == 0 and self.top_p != 1:
             raise PydanticCustomError(
                 "invalid_parameter_combination",
@@ -567,12 +570,15 @@ def _run_inference(runtime: Runtime, job: _InferenceJob, loop) -> GenerationResu
         result = generate(
             runtime, [message.model_dump() for message in job.request.messages],
             max_new_tokens=job.request.max_tokens,
+            min_new_tokens=job.request.min_tokens or None,
             temperature=job.request.temperature, top_p=job.request.top_p,
             streamer=job.streamer,
             on_prepared=on_prepared if job.prepared is not None else None,
             cancellation=job.cancellation,
         )
         job.cancellation.raise_if_cancelled()
+        if len(result.generated_ids) < job.request.min_tokens:
+            raise ValueError("Generation did not meet min_tokens.")
         return result
     finally:
         job.finished_at = perf_counter()

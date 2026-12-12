@@ -13,12 +13,8 @@ MODEL = os.environ["FIXTURE_MODEL"]
 TOKEN_FILE = Path(os.environ["FIXTURE_TOKEN_FILE"])
 EVENT_FILE = Path(os.environ["FIXTURE_EVENT_FILE"])
 MODE_FILE = Path(os.environ["FIXTURE_MODE_FILE"])
-DRAIN_PENDING = Path(os.environ["FIXTURE_DRAIN_PENDING"])
-DRAIN_RELEASE = Path(os.environ["FIXTURE_DRAIN_RELEASE"])
 PROBE_PENDING = Path(os.environ["FIXTURE_PROBE_PENDING"])
 PROBE_RELEASE = Path(os.environ["FIXTURE_PROBE_RELEASE"])
-LARGE_PENDING = Path(os.environ["FIXTURE_LARGE_PENDING"])
-LARGE_RELEASE = Path(os.environ["FIXTURE_LARGE_RELEASE"])
 
 
 def event(record):
@@ -57,19 +53,11 @@ class Handler(BaseHTTPRequestHandler):
         token = TOKEN_FILE.read_text(encoding="utf-8")
         authorized = self.headers.get("Authorization") == f"Bearer {token}"
         event({"kind": "completion", "worker": WORKER, "request_id": request_id,
-               "model": body.get("model"), "authorized": authorized})
+               "model": body.get("model"), "max_tokens": body.get("max_tokens"),
+               "min_tokens": body.get("min_tokens"), "authorized": authorized})
         if not authorized or body.get("model") != MODEL:
             self.send_json({"error": "unauthorized or wrong model"}, 401)
             return
-        if WORKER == "large-0" and LARGE_PENDING.exists():
-            deadline = time.monotonic() + 10
-            while not LARGE_RELEASE.exists() and time.monotonic() < deadline:
-                time.sleep(0.002)
-            if not LARGE_RELEASE.exists():
-                self.send_json({"error": "large drain barrier timed out"}, 504)
-                return
-            LARGE_PENDING.unlink(missing_ok=True)
-            LARGE_RELEASE.unlink(missing_ok=True)
         if WORKER == "small-0" and PROBE_PENDING.exists():
             deadline = time.monotonic() + 10
             while not PROBE_RELEASE.exists() and time.monotonic() < deadline:
@@ -79,24 +67,22 @@ class Handler(BaseHTTPRequestHandler):
                 return
             PROBE_PENDING.unlink(missing_ok=True)
             PROBE_RELEASE.unlink(missing_ok=True)
-        if WORKER == "small-1" and DRAIN_PENDING.exists():
-            deadline = time.monotonic() + 10
-            while not DRAIN_RELEASE.exists() and time.monotonic() < deadline:
-                time.sleep(0.002)
-            if not DRAIN_RELEASE.exists():
-                self.send_json({"error": "drain barrier timed out"}, 504)
-                return
-            DRAIN_PENDING.unlink(missing_ok=True)
-            DRAIN_RELEASE.unlink(missing_ok=True)
         mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.exists() else "valid"
+        generated = 1 if mode in {"short_completion", "forged_count"} else (body.get("min_tokens", 0) or 1)
+        output_ids = [13] * generated
         completion = {
             "id": "chatcmpl-" + request_id, "object": "chat.completion", "created": 1,
             "model": MODEL,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
-                         "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "choices": [{"index": 0, "message": {"role": "assistant",
+                         "content": " ".join(["hello"] * len(output_ids))},
+                         "finish_reason": "stop", "token_ids": output_ids}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": len(output_ids),
+                      "total_tokens": 1 + len(output_ids)},
             "prompt_token_ids": [1],
         }
+        if mode == "forged_count" and body.get("min_tokens", 0):
+            completion["usage"]["completion_tokens"] = body["min_tokens"]
+            completion["usage"]["total_tokens"] = 1 + body["min_tokens"]
         if mode == "wrong_model":
             completion["model"] = "wrong-model"
         elif mode == "wrong_identity":

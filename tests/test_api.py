@@ -125,6 +125,15 @@ class RequestValidationTests(unittest.TestCase):
                     self.assert_rejected(request_data(**{field: value}))
         self.assert_rejected(request_data(max_tokens=1.0), "int_type")
 
+    def test_min_tokens_range_and_maximum(self):
+        self.assertEqual(ChatCompletionRequest.model_validate(request_data()).min_tokens, 0)
+        self.assertEqual(ChatCompletionRequest.model_validate(
+            request_data(max_tokens=64, min_tokens=64)).min_tokens, 64)
+        for body in (request_data(min_tokens=-1), request_data(min_tokens=513),
+                     request_data(max_tokens=8, min_tokens=9)):
+            with self.subTest(body=body):
+                self.assert_rejected(body)
+
     def test_numeric_ranges(self):
         for field, values in (
             ("max_tokens", (0, -1, 513)),
@@ -426,6 +435,17 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(app.state.active_job)
             self.assertEqual(app.state.producer_futures, set())
             self.assertEqual((await self.client.get("/ready")).status_code, 200)
+
+    async def test_public_minimum_reaches_generation(self):
+        request = ChatCompletionRequest.model_validate(
+            request_data(max_tokens=64, min_tokens=64))
+        with patch("src.api.generate", return_value=self.result) as generation:
+            with self.assertRaises(ValueError):
+                await submit_inference(app, request).result
+        self.assertEqual(generation.call_args.kwargs["min_new_tokens"], 64)
+        self.assertEqual(generation.call_args.kwargs["max_new_tokens"], 64)
+        with patch("src.api.generate", return_value=GenerationResult("answer", 3, [7] * 64, "length")):
+            self.assertEqual(len((await submit_inference(app, request).result).generated_ids), 64)
 
     async def test_context_and_generation_failures_release_slot_for_recovery(self):
         for failure in (ContextLimitError("Oversized request"), RuntimeError("Failed")):

@@ -112,10 +112,13 @@ bounded exception after B commits: it submits a second small-model request
 while the first accepted request still owns capacity. Under the configured
 `least-inflight` policy, this lets the second request select `small-1`. The
 runner starts B-to-D from that request's admission event, then requires the
-request to finish and release its pin after drain begins. CPU tests use fixture
-barriers to prove this ordering; the live run records the actual admission,
-drain, and release events by request ID. If the bounded probe does not attribute
-a validated completion to `small-1`, the round-trip acceptance remains
+request to finish and release its pin after drain begins. For this drain, the
+runner tags its designated large-model attribution probe and requires its
+validated 64-token completion to remain pinned through drain; a gateway
+completion barrier holds the selected `small-1` request until that large request
+settles. CPU tests exercise these gateway barriers over real TCP. The live run
+records barrier, admission, drain, and release events by request ID. If either
+probe is not attributed and completed as required, round-trip acceptance remains
 incomplete.
 
 The runner also records bounded request windows around each placement operation.
