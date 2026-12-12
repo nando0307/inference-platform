@@ -13,8 +13,6 @@ MODEL = os.environ["FIXTURE_MODEL"]
 TOKEN_FILE = Path(os.environ["FIXTURE_TOKEN_FILE"])
 EVENT_FILE = Path(os.environ["FIXTURE_EVENT_FILE"])
 MODE_FILE = Path(os.environ["FIXTURE_MODE_FILE"])
-DRAIN_PENDING = Path(os.environ["FIXTURE_DRAIN_PENDING"])
-DRAIN_RELEASE = Path(os.environ["FIXTURE_DRAIN_RELEASE"])
 PROBE_PENDING = Path(os.environ["FIXTURE_PROBE_PENDING"])
 PROBE_RELEASE = Path(os.environ["FIXTURE_PROBE_RELEASE"])
 
@@ -69,24 +67,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             PROBE_PENDING.unlink(missing_ok=True)
             PROBE_RELEASE.unlink(missing_ok=True)
-        if WORKER == "small-1" and DRAIN_PENDING.exists():
-            deadline = time.monotonic() + 10
-            while not DRAIN_RELEASE.exists() and time.monotonic() < deadline:
-                time.sleep(0.002)
-            if not DRAIN_RELEASE.exists():
-                self.send_json({"error": "drain barrier timed out"}, 504)
-                return
-            DRAIN_PENDING.unlink(missing_ok=True)
-            DRAIN_RELEASE.unlink(missing_ok=True)
         mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.exists() else "valid"
+        generated = body.get("min_tokens", 0) or 1
         completion = {
             "id": "chatcmpl-" + request_id, "object": "chat.completion", "created": 1,
             "model": MODEL,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
                          "finish_reason": "stop"}],
-            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            "usage": {"prompt_tokens": 1, "completion_tokens": generated,
+                      "total_tokens": 1 + generated},
             "prompt_token_ids": [1],
         }
+        if mode == "short_completion" and body.get("min_tokens", 0):
+            completion["usage"]["completion_tokens"] = 1
+            completion["usage"]["total_tokens"] = 2
         if mode == "wrong_model":
             completion["model"] = "wrong-model"
         elif mode == "wrong_identity":

@@ -461,7 +461,8 @@ def _usage(value, lease, finish):
     if not isinstance(value, dict) or any(type(value.get(key)) is not int for key in fields):
         raise ValueError("Invalid usage.")
     prompt, output, total = (value[key] for key in fields)
-    if (prompt != lease.prepared["prompt_tokens"] or not 0 <= output <= lease.request.max_tokens
+    if (prompt != lease.prepared["prompt_tokens"]
+            or not lease.request.min_tokens <= output <= lease.request.max_tokens
             or total != prompt + output or (finish == "length" and output != lease.request.max_tokens)):
         raise ValueError("Invalid usage.")
     return {key: value[key] for key in fields}

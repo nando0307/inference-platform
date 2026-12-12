@@ -577,6 +577,8 @@ def _run_inference(runtime: Runtime, job: _InferenceJob, loop) -> GenerationResu
             cancellation=job.cancellation,
         )
         job.cancellation.raise_if_cancelled()
+        if len(result.generated_ids) < job.request.min_tokens:
+            raise ValueError("Generation did not meet min_tokens.")
         return result
     finally:
         job.finished_at = perf_counter()

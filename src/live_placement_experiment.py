@@ -219,7 +219,7 @@ def _failure_code(error):
 
 
 def validate_public_completion(body, *, status, content_type, request_id, model,
-                               max_tokens=DEFAULT_MAX_TOKENS):
+                               max_tokens=DEFAULT_MAX_TOKENS, min_tokens=0):
     """Apply the same strict JSON and identity contract to every measured response."""
     if status != 200:
         raise ValueError("http_status_not_success")
@@ -236,6 +236,8 @@ def validate_public_completion(body, *, status, content_type, request_id, model,
         headers = {"x-request-id": request_id}
 
     usage = _validate_json_completion(completion_json, record, PublicResponse())
+    if usage["completion_tokens"] < min_tokens:
+        raise ValueError("completion_below_minimum")
     return completion_json, usage
 
 
@@ -393,7 +395,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 completion_json, usage = validate_public_completion(
                                     bytes(body), status=response.status_code,
                                     content_type=content_type, request_id=row.get("request_id"),
-                                    model=model_id, max_tokens=max_tokens)
+                                    model=model_id, max_tokens=max_tokens, min_tokens=min_tokens)
                                 row["http_eof_at_monotonic"] = time.perf_counter()
                                 row.update({"outcome": "completed", "error_code": None,
                                     "completion_id": completion_json["id"], "finish_reason":
@@ -579,41 +581,47 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     probe = {"request_id": None, "replica_task": None,
                              "drain_task": None, "large_request_id": None}
                     large_ready = asyncio.Event()
-                    large_release = asyncio.Event()
+                    small_ready = asyncio.Event()
+                    probe_release = asyncio.Event()
 
-                    async def hold_large(lease):
-                        if (lease.request.model != MODEL_IDS["large"]
-                                or lease.request.min_tokens != DRAIN_CONTINUITY_MAX_TOKENS):
+                    async def hold_probe(lease):
+                        if lease.request_id == probe["large_request_id"]:
+                            ready = large_ready
+                        elif (lease.request_id == probe["request_id"]
+                              and lease.worker.definition.id == "small-1"):
+                            ready = small_ready
+                        else:
                             return
                         manager.emit("continuity_barrier_reached", request_id=lease.request_id,
                                      model=lease.request.model)
-                        large_ready.set()
-                        await large_release.wait()
+                        ready.set()
+                        await probe_release.wait()
                         manager.emit("continuity_barrier_released", request_id=lease.request_id,
                                      model=lease.request.model)
 
-                    manager.completion_barrier = hold_large
+                    manager.completion_barrier = hold_probe
                     original_observer = manager.event_observer
 
                     async def drain_after_large():
                         try:
                             async with asyncio.timeout_at(experiment_deadline):
                                 await large_ready.wait()
+                                await small_ready.wait()
                             return await executor.execute_live(
                                 "D", adapter, operation_id="remove-small-1",
                                 deadline=min(experiment_deadline, loop.time() + 210))
                         finally:
-                            large_release.set()
+                            probe_release.set()
 
                     def observe_probe(event):
                         original_observer(event)
                         if (event.get("model") == MODEL_IDS["large"]
                                 and event.get("event") == "queued"
-                                and probe["drain_task"] is None):
+                                and probe["large_request_id"] is None):
                             probe["large_request_id"] = event.get("request_id")
                         if (event.get("event") == "placement_drain_started"
                                 and event.get("operation_id") == "remove-small-1"):
-                            large_release.set()
+                            probe_release.set()
                         if event.get("model") != MODEL_IDS["small"]:
                             return
                         selected_worker = event.get("worker")
@@ -652,7 +660,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 break
                     finally:
                         if probe["drain_task"] is None:
-                            large_release.set()
+                            probe_release.set()
                             manager.event_observer = original_observer
                     try:
                         if probe["drain_task"] is None:
@@ -663,7 +671,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         else:
                             remove_result = await probe["drain_task"]
                     finally:
-                        large_release.set()
+                        probe_release.set()
                         manager.event_observer = original_observer
                         manager.completion_barrier = None
                     remove_terminal = time.perf_counter()
@@ -720,6 +728,12 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     large_barrier = next((row for row in evidence.events
                         if row.get("event") == "continuity_barrier_reached"
                         and row.get("request_id") == probe["large_request_id"]), None)
+                    small_barrier = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_reached"
+                        and row.get("request_id") == probe["request_id"]), None)
+                    small_unblocked = next((row for row in evidence.events
+                        if row.get("event") == "continuity_barrier_released"
+                        and row.get("request_id") == probe["request_id"]), None)
                     large_unblocked = next((row for row in evidence.events
                         if row.get("event") == "continuity_barrier_released"
                         and row.get("request_id") == probe["large_request_id"]), None)
@@ -731,7 +745,10 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         < large_drain.get("released_at_monotonic", 0))
                     summary["checks"]["drain_overlap_completed"] = bool(
                         admitted and drain_start and overlap_release
-                        and admitted["timestamp"] < drain_start["timestamp"]
+                        and small_barrier and small_unblocked
+                        and admitted["timestamp"] < small_barrier["timestamp"]
+                        < drain_start["timestamp"] <= small_unblocked["timestamp"]
+                        < overlap_release["timestamp"]
                         and drain_start.get("pins", 0) > 0
                         and overlap_release.get("timestamp", 0) > drain_start["timestamp"]
                         and overlap_release.get("timestamp", 0) < drain_terminal

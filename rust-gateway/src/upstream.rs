@@ -538,7 +538,7 @@ fn verify_completion(
     let completion = usage
         .get("completion_tokens")
         .and_then(Value::as_u64)
-        .filter(|n| *n <= request.max_tokens as u64)
+        .filter(|n| (request.min_tokens as u64..=request.max_tokens as u64).contains(n))
         .ok_or("upstream usage invalid")?;
     let total = usage
         .get("total_tokens")
@@ -568,4 +568,25 @@ fn verify_completion(
         return Err("upstream prompt token IDs differ from preparation".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_respects_minimum() {
+        let request = crate::api::parse_request(br#"{"model":"m","messages":[{"role":"user","content":"hello"}],"max_tokens":2,"min_tokens":2}"#).unwrap().0;
+        let prepared = Prepared {
+            prompt_tokens: 1, prompt_ids: vec![1], eos_ids: vec![2],
+            endpoint: "http://127.0.0.1:1".into(),
+        };
+        let mut response = json!({"id":"chatcmpl-abc","object":"chat.completion","model":"m",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"prompt_token_ids":[1]});
+        assert!(verify_completion(&response, &request, "abc", &prepared).is_err());
+        response["usage"]["completion_tokens"] = json!(2);
+        response["usage"]["total_tokens"] = json!(3);
+        assert!(verify_completion(&response, &request, "abc", &prepared).is_ok());
+    }
 }

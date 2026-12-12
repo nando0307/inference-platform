@@ -137,8 +137,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix="live-placement-acceptance-")
         self.root = Path(self.temporary.name)
         os.chmod(self.root, 0o700)
-        self.drain_pending = self.root / "drain-pending"
-        self.drain_release = self.root / "drain-release"
         self.probe_pending = self.root / "probe-pending"
         self.probe_release = self.root / "probe-release"
         self.mode_file = self.root / "response-mode"
@@ -191,8 +189,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 "FIXTURE_WORKER_ID": worker_id, "FIXTURE_MODEL": worker.model,
                 "FIXTURE_TOKEN_FILE": str(token_file), "FIXTURE_EVENT_FILE": str(event_file),
                 "FIXTURE_MODE_FILE": str(self.mode_file if worker_id == "large-0" else mode_file),
-                "FIXTURE_DRAIN_PENDING": str(self.drain_pending),
-                "FIXTURE_DRAIN_RELEASE": str(self.drain_release),
                 "FIXTURE_PROBE_PENDING": str(self.probe_pending),
                 "FIXTURE_PROBE_RELEASE": str(self.probe_release),
             })
@@ -256,11 +252,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
 
         def observe_transition_request(collector, row):
             original_add_request(collector, row)
-            if (scenario == "round-trip" and row.get("model") == HIGH_MODEL
-                    and row.get("outcome") == "completed"
-                    and any(event.get("event") == "placement_drain_started"
-                            for event in collector.events)):
-                self.drain_release.write_text("1", encoding="ascii")
             if (commit_window_started["value"] is not None
                     and row.get("outcome") == "completed"
                     and row.get("admitted_at_monotonic", 0) >= commit_window_started["value"]):
@@ -340,9 +331,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             if (row.get("event") == "queued" and row.get("worker") == "small-1"
                     and collector.phase() == "B-attribution-probe"):
                 self.probe_release.write_text("1", encoding="ascii")
-            if (row.get("event") == "admitted" and row.get("worker") == "small-1"
-                    and collector.phase() == "B-attribution-probe"):
-                self.drain_pending.write_text("1", encoding="ascii")
 
         with patch.object(Evidence, "observe_event", new=record_barriers):
             summary = await self.run_experiment("round-trip")
@@ -378,8 +366,22 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                              and row.get("request_id") == drain_large[0]["request_id"])
         self.assertEqual(drain_payload["max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertEqual(drain_payload["min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        self.assertGreaterEqual(drain_large[0]["usage"]["completion_tokens"], 64)
         self.assertEqual(drain_large[0]["requested_min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertEqual(drain_large[0]["requested_max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        small_request = next(row for row in summary["request_rows"]
+                             if row.get("worker") == "small-1"
+                             and row.get("request_id") in drain_window["request_ids"])
+        small_barrier = next(row for row in summary["event_rows"]
+                             if row.get("event") == "continuity_barrier_reached"
+                             and row.get("request_id") == small_request["request_id"])
+        small_unblocked = next(row for row in summary["event_rows"]
+                               if row.get("event") == "continuity_barrier_released"
+                               and row.get("request_id") == small_request["request_id"])
+        self.assertLess(small_request["admitted_at_monotonic"], small_barrier["timestamp"])
+        self.assertLess(small_barrier["timestamp"], drain_started)
+        self.assertLessEqual(drain_started, small_unblocked["timestamp"])
+        self.assertLess(small_unblocked["timestamp"], small_request["released_at_monotonic"])
         barrier_reached = next(row for row in summary["event_rows"]
                                if row.get("event") == "continuity_barrier_reached"
                                and row.get("request_id") == drain_large[0]["request_id"])
@@ -449,6 +451,25 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
         self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
 
+    async def test_short_worker_completion_fails_minimum(self):
+        original = Evidence.observe_event
+
+        def release_probe(collector, row):
+            original(collector, row)
+            if collector.phase() == "B-attribution-probe" and row.get("event") == "queued":
+                if row.get("worker") == "small-0":
+                    self.probe_pending.write_text("1", encoding="ascii")
+                elif row.get("worker") == "small-1":
+                    self.probe_release.write_text("1", encoding="ascii")
+
+        with patch.object(Evidence, "observe_event", new=release_probe):
+            summary = await self.run_experiment("round-trip", "short_completion")
+        self.assertEqual(summary["status"], "incomplete")
+        self.assertTrue(any(row.get("model") == HIGH_MODEL
+                            and row.get("requested_min_tokens") == 64
+                            and row.get("http_status") == 502
+                            for row in summary["request_rows"]))
+
     async def test_degraded_removal_cannot_accept_restored_membership(self):
         from src.placement_executor import PlacementExecutor
 
@@ -468,8 +489,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_pending.write_text("1", encoding="ascii")
                 elif row.get("worker") == "small-1":
                     self.probe_release.write_text("1", encoding="ascii")
-            if (row.get("event") == "admitted" and row.get("worker") == "small-1"):
-                self.drain_pending.write_text("1", encoding="ascii")
 
         with patch.object(PlacementExecutor, "execute_live", new=degrade_removal), \
              patch.object(Evidence, "observe_event", new=release_probe):
@@ -505,8 +524,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_pending.write_text("1", encoding="ascii")
                 if row.get("event") == "queued" and row.get("worker") == "small-1":
                     self.probe_release.write_text("1", encoding="ascii")
-                if row.get("event") == "admitted" and row.get("worker") == "small-1":
-                    self.drain_pending.write_text("1", encoding="ascii")
 
         with patch.object(MultiWorkerManager, "commit_placement", new=hold_activation), \
              patch.object(Evidence, "observe_event", new=observe):
@@ -559,9 +576,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     self.probe_pending.write_text("1", encoding="ascii")
                 elif row.get("worker") == "small-1":
                     self.probe_release.write_text("1", encoding="ascii")
-            if (row.get("event") == "admitted" and row.get("worker") == "small-1"
-                    and collector.phase() == "B-attribution-probe"):
-                self.drain_pending.write_text("1", encoding="ascii")
             if (row.get("event") == "placement_drain_started"
                     and row.get("operation_id") == "remove-small-1"):
                 draining.set()
@@ -570,7 +584,6 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             run = asyncio.create_task(self.run_experiment("round-trip", "held-probe"))
             try:
                 await asyncio.wait_for(draining.wait(), 20)
-                self.assertFalse(self.drain_release.exists())
                 self.assertEqual({row["worker"] for row in probe_queues}, {"small-0", "small-1"})
                 self.assertEqual(len({row["request_id"] for row in probe_queues}), 2)
                 self.assertEqual(len(probe_queues), 2)
@@ -667,6 +680,17 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "duplicate_json_key"):
             validate_public_completion(raw, status=200, content_type="application/json",
                 request_id="0123456789abcdef0123456789abcdef", model="m")
+
+    async def test_public_validator_rejects_short_completion(self):
+        request_id = "0123456789abcdef0123456789abcdef"
+        response = {"id": "chatcmpl-" + request_id, "object": "chat.completion", "created": 1,
+                    "model": HIGH_MODEL, "choices": [{"index": 0,
+                    "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+        with self.assertRaisesRegex(ValueError, "completion_below_minimum"):
+            validate_public_completion(json.dumps(response).encode(), status=200,
+                content_type="application/json", request_id=request_id, model=HIGH_MODEL,
+                max_tokens=64, min_tokens=64)
 
     async def test_cancellation_during_stream_or_event_join_keeps_diagnostic_row(self):
         original_stream = httpx.Response.aiter_bytes

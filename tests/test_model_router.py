@@ -276,6 +276,7 @@ class LocalUpstream:
         self.truncated = False
         self.reject = False
         self.invalid_usage = False
+        self.short_completion = False
 
     async def start(self):
         self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
@@ -312,7 +313,8 @@ class LocalUpstream:
                 usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
             if not body["stream"]:
                 payload = {**base, **prompt, "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
-                                                         "finish_reason": "length", "token_ids": [13]}], "usage": usage}
+                                                         "finish_reason": "stop" if self.short_completion else "length",
+                                                         "token_ids": [13]}], "usage": usage}
                 raw = json.dumps(payload).encode()
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
                              + str(len(raw)).encode() + b"\r\n\r\n" + raw)
@@ -329,7 +331,8 @@ class LocalUpstream:
                 self.disconnected.set()
                 return
             if not self.truncated:
-                writer.write(router._sse({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}]}).encode())
+                writer.write(router._sse({**base, "choices": [{"index": 0, "delta": {},
+                    "finish_reason": "stop" if self.short_completion else "length"}]}).encode())
                 writer.write(router._sse({**base, "choices": [], "usage": usage}).encode())
                 writer.write(b"data: [DONE]\n\n")
                 await writer.drain()
@@ -466,6 +469,29 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.state.manager.snapshot()["active"], 0)
         self.assertTrue((await self.client.get("/ready")).json()["ready"])
         self.assertEqual(len(self.tracer.observations), 2)
+
+    async def test_short_completion_rejected_for_json_and_stream(self):
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                upstream = LocalUpstream()
+                upstream.short_completion = True
+                engine = FakeEngine()
+                engine.base_url = await upstream.start()
+                app = router.create_app(engine)
+                context = app.router.lifespan_context(app)
+                await context.__aenter__()
+                engine.manager = app.state.manager
+                try:
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                                 base_url="http://router") as client:
+                        response = await client.post("/v1/chat/completions",
+                            json=data(max_tokens=2, min_tokens=2, stream=stream))
+                        self.assertEqual(response.status_code, 200 if stream else 502)
+                        self.assertIn("upstream_failed", response.text)
+                        self.assertEqual(upstream.requests[-1]["min_tokens"], 2)
+                finally:
+                    await context.__aexit__(None, None, None)
+                    await upstream.close()
 
     async def test_stream_satisfies_existing_strict_client(self):
         workload = {"model": HIGH_MODEL, "generation": {"temperature": 0, "top_p": 1}}

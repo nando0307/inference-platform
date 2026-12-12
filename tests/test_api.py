@@ -440,9 +440,12 @@ class AdmissionTests(unittest.IsolatedAsyncioTestCase):
         request = ChatCompletionRequest.model_validate(
             request_data(max_tokens=64, min_tokens=64))
         with patch("src.api.generate", return_value=self.result) as generation:
-            await submit_inference(app, request).result
+            with self.assertRaises(ValueError):
+                await submit_inference(app, request).result
         self.assertEqual(generation.call_args.kwargs["min_new_tokens"], 64)
         self.assertEqual(generation.call_args.kwargs["max_new_tokens"], 64)
+        with patch("src.api.generate", return_value=GenerationResult("answer", 3, [7] * 64, "length")):
+            self.assertEqual(len((await submit_inference(app, request).result).generated_ids), 64)
 
     async def test_context_and_generation_failures_release_slot_for_recovery(self):
         for failure in (ContextLimitError("Oversized request"), RuntimeError("Failed")):
