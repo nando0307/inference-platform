@@ -570,7 +570,7 @@ def _run_inference(runtime: Runtime, job: _InferenceJob, loop) -> GenerationResu
         result = generate(
             runtime, [message.model_dump() for message in job.request.messages],
             max_new_tokens=job.request.max_tokens,
-            min_new_tokens=job.request.min_tokens,
+            min_new_tokens=job.request.min_tokens or None,
             temperature=job.request.temperature, top_p=job.request.top_p,
             streamer=job.streamer,
             on_prepared=on_prepared if job.prepared is not None else None,
