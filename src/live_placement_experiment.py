@@ -337,18 +337,21 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     checkpoint()
                     return rows
 
-                async def completion(label, model_name, *, max_tokens=DEFAULT_MAX_TOKENS):
+                async def completion(label, model_name, *, max_tokens=DEFAULT_MAX_TOKENS,
+                                     min_tokens=0):
                     model_id = MODEL_IDS[model_name]
                     sent_at = time.perf_counter()
                     row = {
                         "phase": label, "model": model_id, "scheduled_at_monotonic": sent_at,
                         "request_started_at_monotonic": sent_at,
                         "requested_max_tokens": max_tokens,
+                        "requested_min_tokens": min_tokens,
                         "outcome": "failed", "error_code": "request_failed",
                     }
                     payload = {"model": model_id,
                                "messages": [{"role": "user", "content": "Say hello"}],
-                               "max_tokens": max_tokens, "temperature": 0, "top_p": 1,
+                               "max_tokens": max_tokens, "min_tokens": min_tokens,
+                               "temperature": 0, "top_p": 1,
                                "stream": False}
                     request_deadline = min(
                         experiment_deadline,
@@ -504,7 +507,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                         else DEFAULT_MAX_TOKENS)
                     rows = await asyncio.gather(
                         completion(label, "small"),
-                        completion(label, "large", max_tokens=large_max_tokens))
+                        completion(label, "large", max_tokens=large_max_tokens,
+                                   min_tokens=large_max_tokens if label == "B-attribution-probe" else 0))
                     traffic_counter["pairs"] += 1
                     evidence.changed.set()
                     return rows

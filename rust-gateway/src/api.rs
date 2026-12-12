@@ -28,6 +28,7 @@ pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub max_tokens: u32,
+    pub min_tokens: u32,
     pub temperature: f64,
     pub top_p: f64,
 }
@@ -44,6 +45,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(ChatRequest, bool), ()> {
         "model",
         "messages",
         "max_tokens",
+        "min_tokens",
         "temperature",
         "top_p",
         "stream",
@@ -99,6 +101,13 @@ pub fn parse_request(bytes: &[u8]) -> Result<(ChatRequest, bool), ()> {
     if !(1..=512).contains(&max_tokens) {
         return Err(());
     }
+    let min_tokens = match object.get("min_tokens") {
+        None => 0,
+        Some(v) => u32::try_from(v.as_u64().ok_or(())?).map_err(|_| ())?,
+    };
+    if min_tokens > max_tokens {
+        return Err(());
+    }
     let temperature = match object.get("temperature") {
         None => 0.0,
         Some(v) => numeric(v).ok_or(())?,
@@ -125,6 +134,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<(ChatRequest, bool), ()> {
             model,
             messages,
             max_tokens,
+            min_tokens,
             temperature,
             top_p,
         },
@@ -434,6 +444,7 @@ mod tests {
         let (v, s) = parse_request(&body("")).unwrap();
         assert!(!s);
         assert_eq!(v.max_tokens, 100);
+        assert_eq!(v.min_tokens, 0);
         assert_eq!(v.temperature, 0.0);
         assert_eq!(v.top_p, 1.0);
         assert!(parse_request(&body(",\"stream\":true")).unwrap().1);
@@ -448,6 +459,8 @@ mod tests {
     #[test]
     fn numeric_and_unicode_bounds_are_enforced() {
         assert!(parse_request(&body(",\"max_tokens\":0")).is_err());
+        assert!(parse_request(&body(",\"max_tokens\":8,\"min_tokens\":9")).is_err());
+        assert_eq!(parse_request(&body(",\"max_tokens\":64,\"min_tokens\":64")).unwrap().0.min_tokens, 64);
         assert!(parse_request(&body(",\"temperature\":0,\"top_p\":0.9")).is_err());
         assert!(parse_request(
             &format!(

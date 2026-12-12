@@ -613,7 +613,7 @@ async def _complete(request, lease):
     payload = {
         **body.model_dump(), "n": 1, "seed": 0, "top_k": -1, "min_p": 0,
         "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1,
-        "ignore_eos": False, "min_tokens": 0, "stop_token_ids": lease.prepared["eos_token_ids"],
+        "ignore_eos": False, "min_tokens": body.min_tokens, "stop_token_ids": lease.prepared["eos_token_ids"],
         "skip_special_tokens": True, "return_token_ids": True,
         "chat_template_kwargs": {"enable_thinking": False},
     }

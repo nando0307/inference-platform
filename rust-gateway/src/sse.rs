@@ -432,6 +432,7 @@ mod tests {
             model: "m".into(),
             messages: vec![],
             max_tokens: 2,
+            min_tokens: 0,
             temperature: 0.0,
             top_p: 1.0,
         };
@@ -480,6 +481,7 @@ mod tests {
             model: "m".into(),
             messages: vec![],
             max_tokens: 2,
+            min_tokens: 0,
             temperature: 0.0,
             top_p: 1.0,
         };
@@ -512,6 +514,7 @@ mod tests {
             model: "m".into(),
             messages: vec![],
             max_tokens: 2,
+            min_tokens: 0,
             temperature: 0.0,
             top_p: 1.0,
         };
@@ -553,6 +556,7 @@ mod tests {
             model: "m".into(),
             messages: vec![],
             max_tokens: 2,
+            min_tokens: 0,
             temperature: 0.0,
             top_p: 1.0,
         };

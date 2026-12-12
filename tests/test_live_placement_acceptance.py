@@ -384,10 +384,15 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                        if row.get("request_id") in drain_window["request_ids"]
                        and row.get("model") == HIGH_MODEL]
         self.assertEqual(len(drain_large), 1)
-        self.assertEqual(drain_large[0]["requested_max_tokens"],
-                         DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertLess(drain_large[0]["admitted_at_monotonic"], drain_started)
         self.assertGreaterEqual(drain_large[0]["http_eof_at_monotonic"], drain_started)
+        worker_completions = [json.loads(line) for path in self.event_files.values() if path.exists()
+                              for line in path.read_text(encoding="utf-8").splitlines()]
+        drain_payload = next(row for row in worker_completions
+                             if row.get("kind") == "completion"
+                             and row.get("request_id") == drain_large[0]["request_id"])
+        self.assertEqual(drain_payload["max_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
+        self.assertEqual(drain_payload["min_tokens"], DRAIN_CONTINUITY_MAX_TOKENS)
         active_large = set()
         for row in summary["event_rows"]:
             if row.get("model") == HIGH_MODEL and row.get("event") == "queued":

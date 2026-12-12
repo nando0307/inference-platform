@@ -125,6 +125,15 @@ class RequestValidationTests(unittest.TestCase):
                     self.assert_rejected(request_data(**{field: value}))
         self.assert_rejected(request_data(max_tokens=1.0), "int_type")
 
+    def test_min_tokens_range_and_maximum(self):
+        self.assertEqual(ChatCompletionRequest.model_validate(request_data()).min_tokens, 0)
+        self.assertEqual(ChatCompletionRequest.model_validate(
+            request_data(max_tokens=64, min_tokens=64)).min_tokens, 64)
+        for body in (request_data(min_tokens=-1), request_data(min_tokens=513),
+                     request_data(max_tokens=8, min_tokens=9)):
+            with self.subTest(body=body):
+                self.assert_rejected(body)
+
     def test_numeric_ranges(self):
         for field, values in (
             ("max_tokens", (0, -1, 513)),

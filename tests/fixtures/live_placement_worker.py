@@ -57,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
         token = TOKEN_FILE.read_text(encoding="utf-8")
         authorized = self.headers.get("Authorization") == f"Bearer {token}"
         event({"kind": "completion", "worker": WORKER, "request_id": request_id,
-               "model": body.get("model"), "authorized": authorized})
+               "model": body.get("model"), "max_tokens": body.get("max_tokens"),
+               "min_tokens": body.get("min_tokens"), "authorized": authorized})
         if not authorized or body.get("model") != MODEL:
             self.send_json({"error": "unauthorized or wrong model"}, 401)
             return

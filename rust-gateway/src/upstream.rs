@@ -458,7 +458,7 @@ fn worker_payload(request: &ChatRequest, prepared: &Prepared, stream: bool) -> V
         "frequency_penalty": 0,
         "repetition_penalty": 1,
         "ignore_eos": false,
-        "min_tokens": 0,
+        "min_tokens": request.min_tokens,
         "stop_token_ids": prepared.eos_ids,
         "skip_special_tokens": true,
         "return_token_ids": true,
