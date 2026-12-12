@@ -283,7 +283,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             response = await client.post(
                                 f"http://127.0.0.1:{self.gateway_port}/v1/chat/completions",
                                 json={"model": HIGH_MODEL, "messages": [{"role": "user", "content": "Say hello"}],
-                                      "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False})
+                                      "max_tokens": 64, "min_tokens": 64,
+                                      "temperature": 0, "top_p": 1, "stream": False})
                         self.late_request_id = response.headers["x-request-id"]
                         self.assertEqual(response.status_code, 200)
                 late_task = asyncio.create_task(send_late())
@@ -493,7 +494,7 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len({row["request_id"] for row in completions}), len(completions))
         self.assertEqual({row["worker"] for row in completions}, {"small-0", "small-1", "large-0"})
 
-    async def test_late_ordinary_large_request_cannot_replace_probe(self):
+    async def test_late_identical_large_request_cannot_replace_probe(self):
         original = Evidence.observe_event
 
         def release_probe(collector, row):
@@ -518,6 +519,10 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         probe_index = next(i for i, row in enumerate(queued)
                            if row.get("request_id") == continuity["request_id"])
         self.assertLess(late_index, probe_index)
+        self.assertNotEqual(self.late_request_id, continuity["request_id"])
+        self.assertFalse(any(row.get("event") == "continuity_barrier_reached"
+                             and row.get("request_id") == self.late_request_id
+                             for row in summary["event_rows"]))
         self.assertEqual(continuity["requested_min_tokens"], 64)
         self.assertEqual(continuity["requested_max_tokens"], 64)
         worker_events = [json.loads(line) for path in self.event_files.values() if path.exists()
@@ -525,6 +530,9 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         payload = next(row for row in worker_events if row.get("kind") == "completion"
                        and row.get("request_id") == continuity["request_id"])
         self.assertEqual((payload["min_tokens"], payload["max_tokens"]), (64, 64))
+        competitor = next(row for row in worker_events if row.get("kind") == "completion"
+                          and row.get("request_id") == self.late_request_id)
+        self.assertEqual((competitor["min_tokens"], competitor["max_tokens"]), (64, 64))
 
     async def test_short_worker_completion_fails_minimum(self):
         original = Evidence.observe_event

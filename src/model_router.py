@@ -645,7 +645,7 @@ async def _complete(request, lease):
         raise ValueError("Upstream rejected completion.")
     barrier = getattr(request.app.state.manager, "completion_barrier", None)
     if barrier is not None:
-        await barrier(lease)
+        await barrier(lease, request)
     if body.stream:
         if lease.upstream.headers.get("content-type", "").split(";", 1)[0].strip() != "text/event-stream":
             raise ValueError("Invalid upstream content type.")

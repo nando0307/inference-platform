@@ -30,14 +30,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         return
 
-    def send_json(self, payload, status=200, content_type="application/json", delay=0):
+    def send_json(self, payload, status=200, content_type="application/json"):
         body = json.dumps(payload, separators=(",", ":")).encode()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        if delay:
-            time.sleep(delay)
         self.wfile.write(body)
 
     def do_GET(self):
@@ -105,7 +103,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             return
-        self.send_json(completion, delay=0.15 if body.get("min_tokens", 0) else 0)
+        self.send_json(completion)
 
 
 if __name__ == "__main__":

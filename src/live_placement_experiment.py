@@ -345,6 +345,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     checkpoint()
                     return rows
 
+                continuity_marker = secrets.token_hex(16)
+
                 async def completion(label, model_name, *, max_tokens=DEFAULT_MAX_TOKENS,
                                      min_tokens=0):
                     model_id = MODEL_IDS[model_name]
@@ -381,6 +383,8 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         async with asyncio.timeout(remaining):
                             async with client.stream(
                                 "POST", "/v1/chat/completions", json=payload,
+                                headers={"x-live-placement-probe": continuity_marker}
+                                if label == "B-attribution-probe" and model_name == "large" else None,
                                 timeout=min(REQUEST_TIMEOUT_S, remaining),
                             ) as response:
                                 row["http_status"] = response.status_code
@@ -590,10 +594,9 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     large_release = asyncio.Event()
                     small_release = asyncio.Event()
 
-                    async def hold_probe(lease):
-                        if (lease.request.model == MODEL_IDS["large"]
-                                and lease.request.min_tokens == DRAIN_CONTINUITY_MAX_TOKENS
-                                and lease.request.max_tokens == DRAIN_CONTINUITY_MAX_TOKENS
+                    async def hold_probe(lease, request):
+                        if (request.headers.get("x-live-placement-probe") == continuity_marker
+                                and lease.request.model == MODEL_IDS["large"]
                                 and probe["large_request_id"] is None):
                             probe["large_request_id"] = lease.request_id
                         if lease.request_id == probe["large_request_id"]:
