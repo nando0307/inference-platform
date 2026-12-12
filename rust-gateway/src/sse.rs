@@ -135,6 +135,7 @@ pub struct StreamValidator<'a> {
     created: Option<u64>,
     finish: Option<String>,
     terminal_token_ids: Option<Value>,
+    output_ids: u64,
     usage: Option<Value>,
     first: bool,
     done: bool,
@@ -149,6 +150,7 @@ impl<'a> StreamValidator<'a> {
             created: None,
             finish: None,
             terminal_token_ids: None,
+            output_ids: 0,
             usage: None,
             first: true,
             done: false,
@@ -280,6 +282,11 @@ impl<'a> StreamValidator<'a> {
                     return Err("invalid token IDs".into());
                 }
                 public_choice["token_ids"] = ids.clone();
+                if self.request.min_tokens > 0 {
+                    self.output_ids = self.output_ids.checked_add(ids.as_array().unwrap().len() as u64)
+                        .filter(|n| *n <= self.request.max_tokens as u64)
+                        .ok_or("invalid token IDs")?;
+                }
                 if self.finish.is_some() && text.is_empty() {
                     self.terminal_token_ids = Some(ids.clone());
                 }
@@ -305,6 +312,7 @@ impl<'a> StreamValidator<'a> {
                 .ok_or("invalid usage")?;
             if prompt != self.prepared.prompt_tokens
                 || total != prompt + completion
+                || (self.request.min_tokens > 0 && self.output_ids != completion)
                 || (self.finish.as_deref() == Some("length")
                     && completion != self.request.max_tokens as u64)
             {
@@ -541,6 +549,8 @@ mod tests {
         let required = ChatRequest { min_tokens: 1, ..request.clone() };
         let mut short = StreamValidator::new(&required, &prepared, "abc");
         assert!(short.accept(event(json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","prompt_token_ids":[11],"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":0,"total_tokens":1}}))).is_err());
+        let mut forged = StreamValidator::new(&required, &prepared, "abc");
+        assert!(forged.accept(event(json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","prompt_token_ids":[11],"choices":[{"index":0,"delta":{"role":"assistant","content":"hi"},"finish_reason":"stop","token_ids":[21]}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}))).is_err());
 
         let mut length = StreamValidator::new(&request, &prepared, "abc");
         length.accept(event(json!({"id":"chatcmpl-abc","object":"chat.completion.chunk","created":1,"model":"m","prompt_token_ids":[11],"choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"length"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}})))

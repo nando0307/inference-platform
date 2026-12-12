@@ -238,6 +238,11 @@ def validate_public_completion(body, *, status, content_type, request_id, model,
     usage = _validate_json_completion(completion_json, record, PublicResponse())
     if usage["completion_tokens"] < min_tokens:
         raise ValueError("completion_below_minimum")
+    if min_tokens:
+        ids = completion_json["choices"][0].get("token_ids")
+        if (not isinstance(ids, list) or any(type(token) is not int or token < 0 for token in ids)
+                or len(ids) != usage["completion_tokens"]):
+            raise ValueError("completion_token_identity_mismatch")
     return completion_json, usage
 
 
@@ -586,6 +591,11 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     small_release = asyncio.Event()
 
                     async def hold_probe(lease):
+                        if (lease.request.model == MODEL_IDS["large"]
+                                and lease.request.min_tokens == DRAIN_CONTINUITY_MAX_TOKENS
+                                and lease.request.max_tokens == DRAIN_CONTINUITY_MAX_TOKENS
+                                and probe["large_request_id"] is None):
+                            probe["large_request_id"] = lease.request_id
                         if lease.request_id == probe["large_request_id"]:
                             ready, release = large_ready, large_release
                         elif (lease.request_id == probe["request_id"]
@@ -630,10 +640,6 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
 
                     def observe_probe(event):
                         original_observer(event)
-                        if (event.get("model") == MODEL_IDS["large"]
-                                and event.get("event") == "queued"
-                                and probe["large_request_id"] is None):
-                            probe["large_request_id"] = event.get("request_id")
                         if (event.get("event") == "placement_drain_started"
                                 and event.get("operation_id") == "remove-small-1"):
                             large_release.set()
@@ -756,6 +762,9 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                         and row.get("request_id") == probe["large_request_id"]), None)
                     summary["checks"]["B_to_D_large_continuity"] = bool(
                         drain_start and large_drain and MODEL_IDS["large"] in drain_models
+                        and large_drain.get("phase") == "B-attribution-probe"
+                        and large_drain.get("requested_min_tokens") == DRAIN_CONTINUITY_MAX_TOKENS
+                        and large_drain.get("requested_max_tokens") == DRAIN_CONTINUITY_MAX_TOKENS
                         and large_barrier and large_unblocked and small_unblocked
                         and large_barrier["timestamp"] < drain_start["timestamp"]
                         <= large_unblocked["timestamp"]

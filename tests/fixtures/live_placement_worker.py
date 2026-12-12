@@ -70,7 +70,7 @@ class Handler(BaseHTTPRequestHandler):
             PROBE_PENDING.unlink(missing_ok=True)
             PROBE_RELEASE.unlink(missing_ok=True)
         mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.exists() else "valid"
-        generated = 1 if mode == "short_completion" else (body.get("min_tokens", 0) or 1)
+        generated = 1 if mode in {"short_completion", "forged_count"} else (body.get("min_tokens", 0) or 1)
         output_ids = [13] * generated
         completion = {
             "id": "chatcmpl-" + request_id, "object": "chat.completion", "created": 1,
@@ -82,6 +82,9 @@ class Handler(BaseHTTPRequestHandler):
                       "total_tokens": 1 + len(output_ids)},
             "prompt_token_ids": [1],
         }
+        if mode == "forged_count" and body.get("min_tokens", 0):
+            completion["usage"]["completion_tokens"] = body["min_tokens"]
+            completion["usage"]["total_tokens"] = 1 + body["min_tokens"]
         if mode == "wrong_model":
             completion["model"] = "wrong-model"
         elif mode == "wrong_identity":

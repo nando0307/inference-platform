@@ -277,6 +277,7 @@ class LocalUpstream:
         self.reject = False
         self.invalid_usage = False
         self.short_completion = False
+        self.forged_usage = False
 
     async def start(self):
         self.server = await asyncio.start_server(self.handle, "127.0.0.1", 0)
@@ -309,7 +310,7 @@ class LocalUpstream:
             base = {"id": upstream_id, "object": "chat.completion.chunk", "created": 1, "model": model}
             prompt = {} if self.missing_prompt_ids else {"prompt_token_ids": [10, 11, 12]}
             usage = {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
-            if self.invalid_usage:
+            if self.invalid_usage or self.forged_usage:
                 usage = {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
             if not body["stream"]:
                 payload = {**base, **prompt, "choices": [{"index": 0, "message": {"role": "assistant", "content": "hello"},
@@ -471,10 +472,11 @@ class EndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.tracer.observations), 2)
 
     async def test_short_completion_rejected_for_json_and_stream(self):
-        for stream in (False, True):
-            with self.subTest(stream=stream):
+        for stream, forged in ((False, False), (True, False), (False, True), (True, True)):
+            with self.subTest(stream=stream, forged=forged):
                 upstream = LocalUpstream()
                 upstream.short_completion = True
+                upstream.forged_usage = forged
                 engine = FakeEngine()
                 engine.base_url = await upstream.start()
                 app = router.create_app(engine)
