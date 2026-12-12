@@ -22,6 +22,8 @@ REQUEST_LIMIT = 4096
 EVENT_LIMIT = 16384
 RESPONSE_LIMIT = 1024 * 1024
 REQUEST_TIMEOUT_S = 180
+DEFAULT_MAX_TOKENS = 8
+DRAIN_CONTINUITY_MAX_TOKENS = 64
 REQUEST_ID = re.compile(r"^[0-9a-f]{32}$")
 MODEL_IDS = {"small": LOW_MODEL, "large": HIGH_MODEL}
 MINIMUM_BUDGET = 720 + 360 + 90 + 180 + 30 + 30 + 58
@@ -215,7 +217,8 @@ def _failure_code(error):
     return "request_failed"
 
 
-def validate_public_completion(body, *, status, content_type, request_id, model):
+def validate_public_completion(body, *, status, content_type, request_id, model,
+                               max_tokens=DEFAULT_MAX_TOKENS):
     """Apply the same strict JSON and identity contract to every measured response."""
     if status != 200:
         raise ValueError("http_status_not_success")
@@ -226,7 +229,7 @@ def validate_public_completion(body, *, status, content_type, request_id, model)
     from benchmarks.workload_generator.executor import _strict_json, _validate_json_completion
 
     completion_json = _strict_json(body)
-    record = {"model": model, "max_tokens": 8}
+    record = {"model": model, "max_tokens": max_tokens}
 
     class PublicResponse:
         headers = {"x-request-id": request_id}
@@ -334,17 +337,19 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                     checkpoint()
                     return rows
 
-                async def completion(label, model_name):
+                async def completion(label, model_name, *, max_tokens=DEFAULT_MAX_TOKENS):
                     model_id = MODEL_IDS[model_name]
                     sent_at = time.perf_counter()
                     row = {
                         "phase": label, "model": model_id, "scheduled_at_monotonic": sent_at,
                         "request_started_at_monotonic": sent_at,
+                        "requested_max_tokens": max_tokens,
                         "outcome": "failed", "error_code": "request_failed",
                     }
                     payload = {"model": model_id,
                                "messages": [{"role": "user", "content": "Say hello"}],
-                               "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False}
+                               "max_tokens": max_tokens, "temperature": 0, "top_p": 1,
+                               "stream": False}
                     request_deadline = min(
                         experiment_deadline,
                         asyncio.get_running_loop().time() + REQUEST_TIMEOUT_S,
@@ -384,7 +389,7 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
                                 completion_json, usage = validate_public_completion(
                                     bytes(body), status=response.status_code,
                                     content_type=content_type, request_id=row.get("request_id"),
-                                    model=model_id)
+                                    model=model_id, max_tokens=max_tokens)
                                 row["http_eof_at_monotonic"] = time.perf_counter()
                                 row.update({"outcome": "completed", "error_code": None,
                                     "completion_id": completion_json["id"], "finish_reason":
@@ -490,8 +495,16 @@ async def experiment(configs, scenario, budget, output, *, host="127.0.0.1", por
 
                 async def send_pair():
                     label = phase[0]
+                    # Keep the one ordinary large-model request in this bounded attribution
+                    # pair active while the two-request small-model probe selects small-1 and
+                    # starts the B-to-D drain. This makes the large-model drain-continuity
+                    # observation robust to fast worker responses without adding requests.
+                    large_max_tokens = (DRAIN_CONTINUITY_MAX_TOKENS
+                                        if label == "B-attribution-probe"
+                                        else DEFAULT_MAX_TOKENS)
                     rows = await asyncio.gather(
-                        completion(label, "small"), completion(label, "large"))
+                        completion(label, "small"),
+                        completion(label, "large", max_tokens=large_max_tokens))
                     traffic_counter["pairs"] += 1
                     evidence.changed.set()
                     return rows

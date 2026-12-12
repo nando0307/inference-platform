@@ -18,6 +18,7 @@ import httpx
 
 from src.live_placement_adapter import catalog_config, LivePlacementAdapter
 from src.live_placement_experiment import (
+    DRAIN_CONTINUITY_MAX_TOKENS,
     Evidence,
     _request_finished_in_window,
     experiment,
@@ -383,6 +384,8 @@ class LivePlacementAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                        if row.get("request_id") in drain_window["request_ids"]
                        and row.get("model") == HIGH_MODEL]
         self.assertEqual(len(drain_large), 1)
+        self.assertEqual(drain_large[0]["requested_max_tokens"],
+                         DRAIN_CONTINUITY_MAX_TOKENS)
         self.assertLess(drain_large[0]["admitted_at_monotonic"], drain_started)
         self.assertGreaterEqual(drain_large[0]["http_eof_at_monotonic"], drain_started)
         active_large = set()
