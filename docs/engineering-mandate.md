@@ -13,7 +13,7 @@ Proceed independently with routine engineering, repair, verification, independen
 | Gateway lifecycle ownership | Merged #17 | Generation pins, dispatch fencing, retirement and recovery invariants remain mandatory |
 | Placement executor | Merged #19 | Simulated execution; no hardware claim |
 | Static two-T4 serving | Merged #20 | A-D operator evidence on recorded commits; fresh D protocol run on 2026-12-04 |
-| Live placement adapter | Merged #21 | D/B round-trip and injected activation compensation completed on historical commit 7852be0; recovered summaries linked in evidence index. Later-head acceptance and adaptive benchmarking remain separate |
+| Live placement adapter | Merged #21; acceptance runner merged #32; drain-continuity repair merged #34 | D/B round-trip and injected activation compensation completed on merged source `a86de6f`; the evidence index records automated acceptance, exact source commit, PRs, GPU validation, and the absence of performance measurements. Adaptive placement benchmarking remains open |
 | Capacity calibration | CLI merged #22; D runner merged #23; correctness maintenance merged #30 | Historical low-rate D evidence remains unchanged; no new GPU run or performance measurement was part of PR #30 |
 | Rust HTTP gateway | Merged #27-#28; Python remains the default | See the [gateway status and evidence](performance-evidence.md#rust-http-gateway-and-streaming-implementation-status---2026-12-05) |
 | Rust gateway streaming | Merged #27-#28; Python remains the default | HTTP/1.1 chunked subprocess tests cover incremental delivery, terminal acknowledgement ordering, truncation, malformed output, idle streams, and client disconnect; see the [gateway evidence](performance-evidence.md#rust-http-gateway-and-streaming-implementation-status---2026-12-05) |
@@ -30,7 +30,7 @@ Python retains process and GPU lifecycle authority. Preserve owner epochs/fences
 
 ## Subsequent experiments
 
-1. Use recovered live transition and compensation summaries; review code differences and plan only missing hardware acceptance.
+1. Live D/B round-trip and injected activation compensation acceptance completed on merged source `a86de6f`; see the [live placement T4 evidence](performance-evidence.md#live-placement-t4-acceptance---merged-implementation---2026-12-12). Matched adaptive-placement benchmarking remains open.
 2. Establish capacity boundaries; compare static and adaptive policies on matched traces, reporting SLO goodput, disruption and resources.
 3. Profile a reproducible, demonstrated GPU bottleneck.
 4. Select a concrete KV-cache memory/admission problem from evidence before management changes.
