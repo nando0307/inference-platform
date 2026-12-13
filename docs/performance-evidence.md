@@ -1,5 +1,40 @@
 # Performance evidence index
 
+## Live placement T4 acceptance - merged implementation - 2026-12-12
+
+| Field | Status |
+|---|---|
+| Implementation status | Live D/B placement acceptance runner and drain-continuity repair are merged; Python remains the lifecycle and worker owner. |
+| Automated acceptance status | CPU-only real-TCP acceptance passed; required GitHub checks `tests` and `native-routing` passed on PR #34. |
+| Verified source commit | `a86de6f43b27a3b8dee81e0f6fc1fc58e6c75391` |
+| PR | [#32](https://github.com/nando0307/inference-platform/pull/32) implementation and [#34](https://github.com/nando0307/inference-platform/pull/34) drain-continuity repair, both merged. |
+| GPU validation status | Both separately approved scenarios completed on the verified source commit with all required checks true, committed evidence, complete cleanup, and confirmed Modal app termination. |
+| Performance measurement status | No performance benchmark was run. These runs validate D/B transition and compensation behavior on T4, not throughput, latency improvement, adaptive policy quality, or production readiness. |
+
+The operator ran both scenarios from the same source commit and copied-source
+bundle SHA-256 `732ea878f0c36fb69bc8dea66f7085279c77c553c05666b8bb86f26d82690099`.
+Each allocation observed two Tesla T4 devices. The configured model revisions
+were Qwen2.5-0.5B-Instruct `7ae557604adf67be50417f59c2c2f167def9a775` and
+Qwen3-1.7B `70d244cc86ccca08cf5af4e1e306ecf908b1ad5e`; runtime versions were
+Python 3.12.3, Modal 1.6.3, torch 2.14.0+cu130, Transformers 5.20.2, and vLLM
+0.33.0. The two allocations used distinct observed T4 UUID pairs. Config
+digests are recorded separately per run and differ between runs; no credentials
+or raw request/process records are published.
+
+| Scenario | Run ID / Modal app | Config B SHA-256 | Config D SHA-256 | Acceptance result |
+|---|---|---|---|---|
+| D to B to D round-trip | `20261212T231714Z-e1efe40a` / `ap-lOHGcp9M9f319qSOp8TZP8` | `3b978f52f8c247e55d4e8f86362ca55e82cee72a1537195e8f4fda5cc1ecbc12` | `5bbdd67ec2c80f34ce46f03dc3a9f3b5204f8537cee06ce313556f3368629c62` | All 17 required checks true, including `added_replica_served`, `drain_overlap_completed`, `B_to_D_large_continuity`, restored D, and cleanup. |
+| Injected activation failure and compensation | `20261212T234458Z-48323c0e` / `ap-99iUAtgUWpcOWKoWeGGltF` | `c4f9dec3cebcde405a6ed3150834b25d31234fdc84ac8ac6a968c3bc7839f459` | `b17d94ff5191969b94458b7c31bc563e41af9b536ffa6f03cf61c34d42892438` | All 15 required checks true, including failure injected after readiness, both-model compensation continuity, executor and journal rollback, fresh D, and no service by the added replica. |
+
+Both finalized summaries are retained privately in Modal Volume
+`inference-two-gpu-validation-evidence` and in the operator-local
+`two-gpu-validation-results/` directory with owner-only run directories and
+summary files. In both runs, cleanup found no remaining worker process groups,
+GPU compute processes, lifecycle pins, or quarantined workers. The UUID and
+process ancestry observations are in the private summaries; Modal's recorded
+device identity is not independent provider attestation. This evidence applies
+only to the named source bundle and scenarios.
+
 ## Python and Rust gateway comparison implementation status - 2026-12-07
 
 | Field | Status |
