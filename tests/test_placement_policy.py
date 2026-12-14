@@ -97,3 +97,27 @@ class QueuePolicyTests(unittest.TestCase):
             row = replace(observation(at), members=frozenset({"small-0"}))
             policy.observe(row)
         self.assertEqual(policy.attempts, 0)
+
+class AdaptiveControllerSamplingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sampler_observes_at_origin_without_backfilling(self):
+        import asyncio
+        from benchmarks.adaptive_placement import AdaptiveController
+        from benchmarks.placement_policy import Observation
+
+        controller = AdaptiveController(object(), object(), object(), experiment_id="test",
+                                        block=1, origin=asyncio.get_running_loop().time())
+        first = asyncio.Event()
+        observed = []
+
+        async def sample(elapsed):
+            observed.append(elapsed)
+            first.set()
+            return Observation(elapsed, "D", frozenset({"small-0", "large-0"}), True,
+                               0, 0, (("large-0", 0), ("small-0", 0)))
+
+        controller._observe = sample
+        controller.start()
+        await asyncio.wait_for(first.wait(), timeout=0.2)
+        await controller.close()
+        self.assertTrue(observed)
+        self.assertLess(observed[0], 0.1)

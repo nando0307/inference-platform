@@ -311,6 +311,7 @@ async def _request(
                             "status": "success",
                             "completion_ms": (now - started) * 1000,
                             "completion_offset_s": now - origin,
+                            "scheduled_latency_ms": (now - origin - scheduled_arrival) * 1000,
                             "prompt_tokens": usage["prompt_tokens"],
                             "completion_tokens": usage["completion_tokens"],
                             "total_tokens": usage["total_tokens"],
@@ -413,6 +414,7 @@ async def _request(
                         {
                             "completion_ms": (now - started) * 1000,
                             "completion_offset_s": now - origin,
+                            "scheduled_latency_ms": (now - origin - scheduled_arrival) * 1000,
                             "prompt_tokens": usage["prompt_tokens"],
                             "completion_tokens": usage["completion_tokens"],
                             "total_tokens": usage["total_tokens"],
@@ -452,6 +454,7 @@ async def replay_trace(
     duration_s=None,
     transport=None,
     on_result=None,
+    on_start=None,
 ):
     if time_scale <= 0 or max_inflight < 1 or max_connections < 1:
         raise ValueError(
@@ -462,6 +465,8 @@ async def replay_trace(
         max_connections=max_connections, max_keepalive_connections=max_connections
     )
     origin = perf_counter()
+    if on_start is not None:
+        on_start(origin)
     active = set()
     tasks = []
     results = []

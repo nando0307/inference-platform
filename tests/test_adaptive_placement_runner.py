@@ -1,0 +1,115 @@
+"""Real TCP CPU fixture acceptance for a static placement benchmark arm."""
+
+import json
+import os
+import signal
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from benchmarks.adaptive_placement_runner import run_arm
+from src.serving_config import load_config
+from src.vllm_engine import HIGH_MODEL, LOW_MODEL
+from tests.test_live_placement_acceptance import CpuEngine, ROOT
+
+
+class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_static_d_arm_replays_two_models_over_real_http_and_cleans_workers(self):
+        with tempfile.TemporaryDirectory(prefix="adaptive-placement-cpu-") as temporary:
+            root = Path(temporary)
+            os.chmod(root, 0o700)
+            endpoints = {}
+            for worker_id in ("small-0", "large-0", "small-1"):
+                with socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    endpoints[worker_id] = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            config_paths = {}
+            for name in ("D", "B"):
+                path = ROOT / f"configs/serving-{name.lower()}.json"
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                for worker in raw["workers"]:
+                    worker["endpoint"] = endpoints[worker["id"]]
+                target = root / f"serving-{name.lower()}.json"
+                target.write_text(json.dumps(raw), encoding="utf-8")
+                config_paths[name] = target
+            config = load_config(config_paths["D"])
+            revisions = {model.id: model.revision for model in config.models.values()}
+
+            CpuEngine.fixture_processes = {}
+            CpuEngine.fixture_revisions = {LOW_MODEL: "cpu-small", HIGH_MODEL: "cpu-large"}
+            CpuEngine.fixture_environments = {}
+            CpuEngine.fixture_owned_processes = []
+            token_files = {}
+            for worker_id in endpoints:
+                token_file = root / f"{worker_id}.token"
+                token_files[worker_id] = token_file
+                event_file = root / f"{worker_id}.jsonl"
+                mode_file = root / f"{worker_id}.mode"
+                mode_file.write_text("valid", encoding="utf-8")
+                CpuEngine.fixture_environments[worker_id] = {
+                    **os.environ,
+                    "FIXTURE_WORKER_ID": worker_id,
+                    "FIXTURE_MODEL": LOW_MODEL if worker_id.startswith("small") else HIGH_MODEL,
+                    "FIXTURE_TOKEN_FILE": str(token_file),
+                    "FIXTURE_EVENT_FILE": str(event_file),
+                    "FIXTURE_MODE_FILE": str(mode_file),
+                    "FIXTURE_PROBE_PENDING": str(root / "unused-pending"),
+                    "FIXTURE_PROBE_RELEASE": str(root / "unused-release"),
+                }
+            def factory(definition):
+                token_files[definition.id].write_text(os.environ[definition.service_token_env], encoding="utf-8")
+                token_files[definition.id].chmod(0o600)
+                return CpuEngine(definition)
+
+            trace = root / "trace.jsonl"
+            records = []
+            for index, model in enumerate((LOW_MODEL, HIGH_MODEL)):
+                records.append({
+                    "trace_schema_version": 1, "trace_id": "cpu-trace", "request_id": f"cpu-{index}",
+                    "scenario_id": "cpu-fixture", "phase_id": "low_before", "scheduled_offset_s": 0,
+                    "model": model, "model_revision": revisions[model], "messages": [{"role": "user", "content": "hello"}],
+                    "input_profile": "short", "target_prompt_tokens": None, "actual_prompt_tokens": None,
+                    "output_profile": "short", "max_tokens": 8, "temperature": 0, "top_p": 1,
+                    "stream": False, "request_timeout_s": 10, "cancel_after_s": None,
+                })
+            trace.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            meta = {"trace_schema_version": 1, "trace_id": "cpu-trace", "scenario_id": "cpu-fixture",
+                    "duration_s": 0.1, "phases": [{"id": "low_before", "start_s": 0, "end_s": 0.1, "rate_rps": 20}],
+                    "active_observation_end_s": 0.1, "request_count": 2,
+                    "models": {model: {"revision": revision} for model, revision in revisions.items()}}
+            trace.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            output = root / "arm"
+            try:
+                with patch("src.live_placement_adapter.sys.platform", "linux"):
+                    result = await run_arm(
+                        trace_path=trace, config_d_path=config_paths["D"],
+                        config_b_path=config_paths["B"], policy="static-d", block=1,
+                        output=output, engine_factory=factory,
+                        resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
+                        time_scale=1, max_inflight=4, max_connections=4, drain_timeout_s=3)
+                self.assertTrue(result["complete"])
+                rows = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
+                self.assertEqual(len(rows), 2)
+                self.assertEqual({row["status"] for row in rows}, {"success"})
+                self.assertTrue(all(row.get("server_request_id") for row in rows))
+                run_meta = json.loads((output / "results.run.json").read_text())
+                self.assertTrue(run_meta["cleanup_proven"])
+                self.assertEqual(run_meta["policy"], "static-d")
+                for process in CpuEngine.fixture_owned_processes:
+                    self.assertIsNotNone(process.poll())
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(process.pid, 0)
+            finally:
+                for process in CpuEngine.fixture_owned_processes:
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        process.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
