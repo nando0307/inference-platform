@@ -863,6 +863,7 @@ class MultiWorkerManager:
         if uncertain and not self.closing:
             worker.state = "unavailable"
             worker.last_error = "completion_unconfirmed"
+            self.emit("unready", worker)
             self._fail_queued(worker, "not_ready")
             for other in list(worker.active):
                 if other.task and other.task is not asyncio.current_task():

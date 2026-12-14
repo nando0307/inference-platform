@@ -38,8 +38,11 @@ def _metric(rows, field, predicate=lambda row: True):
 
 
 def _resource_summary(metadata):
-    samples = metadata.get("resource_samples", [])
-    expected_seconds = metadata.get("replay_settings", {}).get("duration_s", 900)
+    expected_seconds = 900
+    samples = [sample for sample in metadata.get("resource_samples", [])
+               if isinstance(sample.get("at_s", sample.get("at")), (int, float))
+               and math.isfinite(sample.get("at_s", sample.get("at")))
+               and 0 <= sample.get("at_s", sample.get("at")) < expected_seconds]
     by_gpu = {}
     for sample in samples:
         for device in sample.get("devices", sample.get("gpu", [])):
@@ -51,10 +54,10 @@ def _resource_summary(metadata):
                 row["utilization"].append(device["utilization_percent"])
             if device.get("memory_used_bytes") is not None:
                 row["memory_used_bytes"].append(device["memory_used_bytes"])
-    sample_times = sorted(sample.get("at_s", sample.get("at")) for sample in samples
-                          if isinstance(sample.get("at_s", sample.get("at")), (int, float)))
+    sample_times = sorted(sample.get("at_s", sample.get("at")) for sample in samples)
     gaps = [right - left for left, right in zip(sample_times, sample_times[1:])]
-    available_count = sum(sample.get("coverage_available") is True for sample in samples)
+    available_count = len({int(sample.get("at_s", sample.get("at"))) for sample in samples
+                           if sample.get("coverage_available") is True})
     return {
         "sample_count": len(samples),
         "available_sample_count": available_count,
@@ -88,6 +91,8 @@ def _summarize(rows, trace_meta, *, boundary=720, slo_seconds=10):
                 active = [row for row in valid if row.get("completion_offset_s") is not None
                           and row["completion_offset_s"] < boundary]
                 key = f"{phase}/{model}/{protocol}"
+                within_slo = sum(1 for row in active if row.get("scheduled_latency_ms") is not None
+                                 and row["scheduled_latency_ms"] <= slo_seconds * 1000)
                 output[key] = {
                     "scheduled": len(subset),
                     "outcomes": {name: sum(row.get("status") == name for row in subset)
@@ -97,8 +102,8 @@ def _summarize(rows, trace_meta, *, boundary=720, slo_seconds=10):
                     "first_text_latency_ms": _metric(valid, "first_text_ms", lambda row: row.get("stream") is True),
                     "scheduling_delay_ms": _metric(subset, "scheduling_delay_ms"),
                     "queue_wait_ms": _metric(valid, "queue_wait_ms"),
-                    "slo_goodput": sum(1 for row in active if row.get("scheduled_latency_ms") is not None
-                                        and row["scheduled_latency_ms"] <= slo_seconds * 1000),
+                    "slo_within_window_count": within_slo,
+                    "slo_goodput_per_second": within_slo / boundary,
                     "active_valid_output_tokens": sum(row.get("completion_tokens", 0) for row in active),
                     "active_output_tokens_per_second": sum(row.get("completion_tokens", 0) for row in active) / boundary,
                     "drain_completions": len(drain),
@@ -106,6 +111,83 @@ def _summarize(rows, trace_meta, *, boundary=720, slo_seconds=10):
                     "post_window_completions": len(post_window),
                 }
     return output
+
+
+def _routable_residency(metadata, initial):
+    unknown = {"small_replicas": None, "large_replicas": None,
+               "small_1_routable_seconds": None, "unproven_seconds": 720.0}
+    snapshot = metadata.get("initial_snapshot")
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    workers = snapshot.get("workers", {})
+    origin = metadata.get("measurement_origin_monotonic")
+    snapshot_at = metadata.get("initial_snapshot_at_monotonic")
+    events = metadata.get("events")
+    ids = {"small-0", "small-1", "large-0"}
+    if (metadata.get("event_log_complete") is not True or not isinstance(events, list)
+            or snapshot.get("placement") != initial or not isinstance(workers, dict)
+            or not ids.issubset(workers) or any(not isinstance(workers[key], dict)
+                                               or not isinstance(workers[key].get("state"), str)
+                                               for key in ids)
+            or any(type(value) not in (int, float) or not math.isfinite(value)
+                   for value in (origin, snapshot_at)) or snapshot_at > origin):
+        return unknown
+    ready = {key: workers[key]["state"] == "ready" for key in ids}
+    members = {"small-0", "large-0"} | ({"small-1"} if initial == "B" else set())
+    changes = []
+    for event in events:
+        if not isinstance(event, dict) or type(event.get("timestamp")) not in (int, float) \
+                or not math.isfinite(event["timestamp"]):
+            return unknown
+        if event["timestamp"] < snapshot_at or event["timestamp"] - origin >= 720:
+            continue
+        name = event.get("event")
+        if name in {"ready", "unready", "worker_failed", "startup_failed", "cleanup_failed",
+                    "placement_drain_started", "placement_drain_completed", "generation_retired"}:
+            if event.get("worker") not in ids:
+                return unknown
+            changes.append((event["timestamp"] - origin, event))
+        elif name == "placement_committed":
+            target = event.get("target")
+            expected = {"small-0", "large-0"} | ({"small-1"} if target == "B" else set())
+            if target not in {"D", "B"} or event.get("workers") != sorted(expected):
+                return unknown
+            changes.append((event["timestamp"] - origin, event))
+    commits = {event.get("operation_id"): event for _, event in changes
+               if event.get("event") == "placement_committed"}
+    drains = {event.get("operation_id"): event for _, event in changes
+              if event.get("event") == "placement_drain_started" and event.get("worker") == "small-1"}
+    if any(op.get("status") == "succeeded" and (
+            op.get("operation_id") not in commits or
+            op.get("target") == "D" and (
+                op.get("operation_id") not in drains or
+                drains[op["operation_id"]]["timestamp"] > commits[op["operation_id"]]["timestamp"]))
+           for op in metadata.get("operations", [])):
+        return unknown
+    changes.sort(key=lambda pair: pair[0])
+    residency = {"small_replicas": 0.0, "large_replicas": 0.0,
+                 "small_1_routable_seconds": 0.0, "unproven_seconds": 0.0}
+    start = 0.0
+
+    def accumulate(end):
+        seconds = max(0.0, end - start)
+        residency["small_replicas"] += seconds * sum(key in members and ready[key]
+                                                        for key in ("small-0", "small-1"))
+        residency["large_replicas"] += seconds * ("large-0" in members and ready["large-0"])
+        residency["small_1_routable_seconds"] += seconds * ("small-1" in members and ready["small-1"])
+
+    for at, event in changes:
+        accumulate(max(start, at))
+        start = max(start, at)
+        name = event["event"]
+        if name == "placement_committed":
+            if any(not ready[key] for key in event["workers"]):
+                return unknown
+            members = set(event["workers"])
+        elif name in {"ready", "unready", "worker_failed", "startup_failed", "cleanup_failed",
+                      "placement_drain_started", "placement_drain_completed", "generation_retired"}:
+            ready[event["worker"]] = name == "ready"
+    accumulate(720.0)
+    return residency
 
 
 def compare_runs(groups, trace_meta):
@@ -197,7 +279,7 @@ def compare_runs(groups, trace_meta):
                 deltas[key] = {}
                 for baseline in ("static-d", "static-b"):
                     base = block[baseline]["metrics"][key]
-                    for metric in ("slo_goodput", "active_output_tokens_per_second"):
+                    for metric in ("slo_goodput_per_second", "active_output_tokens_per_second"):
                         deltas[key][f"adaptive_minus_{baseline}_{metric}"] = (
                             adaptive[metric] - base[metric])
                     for metric in ("completion_latency_ms", "offered_latency_ms",
@@ -210,22 +292,9 @@ def compare_runs(groups, trace_meta):
         for policy, arm in block.items():
             metadata = arm["arm"]
             initial = "B" if policy == "static-b" else "D"
-            history = [(0.0, initial)]
-            for op in metadata.get("operations", []):
-                committed = op.get("committed_at_s")
-                if op.get("status") == "succeeded" and isinstance(committed, (int, float)):
-                    history.append((committed, op.get("target")))
-            history.sort(key=lambda item: item[0])
-            residency = {"small_replicas": 0.0, "large_replicas": 0.0,
-                         "small_1_routable_seconds": 0.0}
-            for position, (start, placement) in enumerate(history):
-                end = min(720.0, history[position + 1][0] if position + 1 < len(history) else 720.0)
-                seconds = max(0.0, end - max(0.0, start))
-                small_replicas = 2 if placement == "B" else 1
-                residency["small_replicas"] += seconds * small_replicas
-                residency["large_replicas"] += seconds
-                if placement == "B":
-                    residency["small_1_routable_seconds"] += seconds
+            residency = _routable_residency(metadata, initial)
+            if residency["small_replicas"] is None:
+                reasons.append(f"{policy} block {index + 1}: routability unproven")
             process_events = metadata.get("events", [])
             retired = {(event.get("worker"), event.get("generation")): event.get("timestamp")
                        for event in process_events if event.get("event") == "generation_retired"

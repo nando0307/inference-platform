@@ -9,16 +9,15 @@ from benchmarks.placement_policy import Observation, QueuePolicy
 class AdaptiveController:
     """One sampler and one serialized operation task for one adaptive arm."""
 
-    def __init__(self, manager, adapter, executor, *, experiment_id, block, origin,
-                 active_end=720, wall_clock=None, profile=None):
+    def __init__(self, manager, adapter, executor, *, experiment_id, block, origin):
         self.manager = manager
         self.adapter = adapter
         self.executor = executor
         self.experiment_id = experiment_id
         self.block = block
         self.origin = origin
-        self.clock = wall_clock or asyncio.get_running_loop().time
-        self.policy = QueuePolicy(active_end=active_end, **({"profile": profile} if profile else {}))
+        self.clock = asyncio.get_running_loop().time
+        self.policy = QueuePolicy()
         self.stop = asyncio.Event()
         self.decisions = []
         self.operations = []

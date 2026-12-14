@@ -48,9 +48,15 @@ class PlacementComparisonTests(unittest.TestCase):
                 ]
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 meta = {**self.identity, "policy": policy, "block": block, "trace_id": "trace-1",
-                        "complete": True, "client_limited": False}
+                        "complete": True, "client_limited": False, "event_log_complete": True,
+                        "measurement_origin_monotonic": 100.0, "initial_snapshot_at_monotonic": 99.0,
+                        "initial_snapshot": {"placement": "B" if policy == "static-b" else "D",
+                                             "workers": {"small-0": {"state": "ready"},
+                                                         "small-1": {"state": "ready" if policy == "static-b" else "stopped"},
+                                                         "large-0": {"state": "ready"}}}}
                 path.with_suffix(".run.json").write_text(json.dumps(meta))
                 groups[policy].append(path)
+        (self.root / "events.json").write_text("[]")
         return groups
 
     def test_nine_matched_arms_are_eligible_and_report_protocol_phase_model(self):
@@ -58,18 +64,21 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
         self.assertEqual(len(report["blocks"]), 3)
         adaptive = report["blocks"][0]["arms"]["adaptive"]["metrics"]
-        self.assertEqual(adaptive["pressure/small/json"]["slo_goodput"], 1)
+        self.assertEqual(adaptive["pressure/small/json"]["slo_within_window_count"], 1)
+        self.assertEqual(adaptive["pressure/small/json"]["slo_goodput_per_second"], 1 / 720)
         self.assertEqual(adaptive["drain/large/sse"]["drain_completions"], 1)
         self.assertEqual(adaptive["pressure/small/json"]["completion_latency_ms"]["n"], 1)
 
     def test_deliberately_slow_adaptive_arm_changes_reported_latency(self):
         fast = compare_runs(self.make_groups(latency=100), self.trace)
-        slow = compare_runs(self.make_groups(latency=4_000), self.trace)
+        slow = compare_runs(self.make_groups(latency=12_000), self.trace)
         key = "pressure/small/json"
         self.assertEqual(fast["arms"]["adaptive"][0]["metrics"][key]["completion_latency_ms"]["p50"], 100)
-        self.assertEqual(slow["arms"]["adaptive"][0]["metrics"][key]["completion_latency_ms"]["p50"], 4_000)
+        self.assertEqual(slow["arms"]["adaptive"][0]["metrics"][key]["completion_latency_ms"]["p50"], 12_000)
         self.assertNotEqual(fast["blocks"][0]["descriptive_deltas"],
                             slow["blocks"][0]["descriptive_deltas"])
+        self.assertEqual(slow["blocks"][0]["descriptive_deltas"][key]
+                         ["adaptive_minus_static-d_slo_goodput_per_second"], -1 / 720)
 
     def test_failure_is_preserved_and_comparison_stays_diagnostic(self):
         report = compare_runs(self.make_groups(fail=True), self.trace)
@@ -100,6 +109,76 @@ class PlacementComparisonTests(unittest.TestCase):
         sample = report["arms"]["adaptive"][0]["metrics"]["pressure/small/json"]["completion_latency_ms"]
         self.assertEqual(sample, {"n": 0, "p50": None, "p95": None, "p99": None})
 
+    def test_removal_drain_ends_routability_before_commit(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0]
+        meta_path = path.with_suffix(".run.json")
+        metadata = json.loads(meta_path.read_text())
+        metadata["operations"] = [
+            {"operation_id": "add-1", "source": "D", "target": "B",
+             "status": "succeeded", "committed_at_s": 30},
+            {"operation_id": "remove-1", "source": "B", "target": "D",
+             "status": "succeeded", "committed_at_s": 160},
+        ]
+        meta_path.write_text(json.dumps(metadata))
+        events = [
+            {"event": "ready", "worker": "small-1", "timestamp": 120.0},
+            {"event": "placement_committed", "timestamp": 130.0, "target": "B",
+             "workers": ["large-0", "small-0", "small-1"], "operation_id": "add-1"},
+            {"event": "placement_drain_started", "worker": "small-1", "timestamp": 200.0,
+             "operation_id": "remove-1"},
+            {"event": "placement_committed", "timestamp": 260.0, "target": "D",
+             "workers": ["large-0", "small-0"], "operation_id": "remove-1"},
+        ]
+        (self.root / "events.json").write_text(json.dumps(events))
+        report = compare_runs(groups, self.trace)
+        self.assertEqual(report["blocks"][0]["routable_replica_seconds"]["adaptive"]
+                         ["small_1_routable_seconds"], 70)
+        (self.root / "events.json").write_text(json.dumps(events[:2] + events[3:]))
+        report = compare_runs(groups, self.trace)
+        self.assertIsNone(report["blocks"][0]["routable_replica_seconds"]["adaptive"]
+                          ["small_1_routable_seconds"])
+        self.assertFalse(report["comparison_eligible"])
+
+    def test_gpu_coverage_excludes_extra_drain_samples(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["resource_samples"] = [
+            {"at": second, "coverage_available": True,
+             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": second,
+                      "memory_used_bytes": second}]} for second in range(1080)
+        ]
+        path.write_text(json.dumps(metadata))
+        report = compare_runs(groups, self.trace)
+        telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
+        self.assertEqual(telemetry["sample_count"], 900)
+        self.assertEqual(telemetry["coverage_fraction"], 1)
+        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["n"], 900)
+
+    def test_static_unready_interval_reduces_routable_replica_time(self):
+        groups = self.make_groups()
+        (self.root / "events.json").write_text(json.dumps([
+            {"event": "unready", "worker": "small-1", "timestamp": 200.0},
+            {"event": "ready", "worker": "small-1", "timestamp": 300.0},
+        ]))
+        report = compare_runs(groups, self.trace)
+        self.assertEqual(report["blocks"][0]["routable_replica_seconds"]["static-b"]
+                         ["small_1_routable_seconds"], 620)
+        self.assertEqual(report["blocks"][0]["routable_replica_seconds"]["static-d"]
+                         ["small_1_routable_seconds"], 0)
+
+    def test_missing_event_coverage_is_unproven(self):
+        groups = self.make_groups()
+        path = groups["static-b"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["event_log_complete"] = False
+        path.write_text(json.dumps(metadata))
+        report = compare_runs(groups, self.trace)
+        self.assertIsNone(report["blocks"][0]["routable_replica_seconds"]["static-b"]
+                          ["small_1_routable_seconds"])
+        self.assertFalse(report["comparison_eligible"])
+
     def test_transition_residency_and_gpu_coverage_are_reported(self):
         groups = self.make_groups()
         path = groups["adaptive"][0]
@@ -115,9 +194,15 @@ class PlacementComparisonTests(unittest.TestCase):
             {"at": 1, "coverage_available": False,
              "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": None,
                       "memory_used_bytes": None, "telemetry": "unavailable"}]},
+            {"at": 901, "coverage_available": True,
+             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 99,
+                      "memory_used_bytes": 200, "telemetry": "available"}]},
         ]
         meta_path.write_text(json.dumps(metadata))
         (path.parent / "events.json").write_text(json.dumps([
+            {"event": "ready", "worker": "small-1", "timestamp": 140.0},
+            {"event": "placement_committed", "timestamp": 142.0, "target": "B",
+             "workers": ["large-0", "small-0", "small-1"], "operation_id": "op-1"},
             {"event": "process_owned", "worker": "small-1", "generation": 2,
              "timestamp": 10.0, "ownership_proven": True},
             {"event": "generation_retired", "worker": "small-1", "generation": 2,
@@ -129,6 +214,7 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertEqual(adaptive["transition_disruption"][0]["operation_id"], "op-1")
         telemetry = adaptive["arms"]["adaptive"]["resource_telemetry"]
         self.assertEqual(telemetry["sample_count"], 2)
+        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["n"], 1)
         self.assertEqual(telemetry["available_sample_count"], 1)
         self.assertEqual(telemetry["expected_sample_count"], 900)
         residency = adaptive["routable_replica_seconds"]["adaptive"]

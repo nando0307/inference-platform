@@ -107,9 +107,12 @@ ineligible:
 
 The report separates JSON and SSE and reports combined request counts by block,
 phase, and model. It includes outcome counts, completion and scheduled latency,
-first streamed text, client scheduling delay, queue wait, 10-second SLO goodput,
-active-window output token rate, drain completions, transition timing, and
-available GPU telemetry. Percentiles include sample counts. Missing telemetry
+first streamed text, client scheduling delay, queue wait, within-10-second-SLO
+completion counts and goodput per active-window second, active-window output
+token rate, drain completions, transition timing, and GPU telemetry sampled in
+[0, 900) seconds. Routable replica time uses recorded readiness, drain and
+commit events; incomplete event coverage makes the comparison ineligible.
+Percentiles include sample counts. Missing telemetry
 and timings remain unavailable. Differences are descriptive per matched block;
 the report neither declares a winner nor treats requests as independent
 replicates.

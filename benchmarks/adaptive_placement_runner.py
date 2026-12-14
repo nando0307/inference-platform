@@ -188,6 +188,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         manager.event_observer = observe
         manager_snapshot = manager.snapshot()
         run_meta["initial_snapshot"] = manager_snapshot
+        run_meta["initial_snapshot_at_monotonic"] = time.perf_counter()
         for row in manager_snapshot.get("workers", {}).values():
             row.pop("error", None)
         executor = PlacementExecutor(configs)
@@ -336,6 +337,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             if not cleanup["complete"]:
                 run_meta["complete"] = False
                 run_meta["incomplete_reason"] = "gateway_cleanup_unproven"
+            run_meta["event_log_complete"] = len(events) < 200_000
             _write_json(output / "events.json", events)
             write_results(results, output / "results.jsonl", intended_count=len(records), run_metadata=run_meta)
         finally:
