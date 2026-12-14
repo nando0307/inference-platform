@@ -97,8 +97,15 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
     for worker in catalog.workers:
         os.environ[worker.service_token_env] = secrets.token_urlsafe(32)
     events = []
+    monitor_layout = False
 
     def observe(source):
+        if (monitor_layout and source.get("event") in {"unready", "worker_failed", "cleanup_failed"}
+                and source.get("worker") in manager.active_worker_ids):
+            run_meta.setdefault("layout_health_failure", {
+                "stage": "replay_event" if run_meta.get("measurement_origin_monotonic") is not None else "warmup_event",
+                "event": source["event"], "worker": source["worker"],
+                "timestamp": source["timestamp"]})
         row = {key: source[key] for key in EVENT_FIELDS if key in source}
         if len(events) < 200_000:
             events.append(row)
@@ -153,6 +160,36 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
     else:
         run_meta["hardware_observation"] = {"kind": "unavailable", "reason": "no runtime manifest supplied"}
 
+    def layout_ok(stage):
+        snapshot = manager.snapshot()
+        lifecycle = manager.lifecycle.snapshot().get("workers", {})
+        placement = manager.active_placement
+        expected = {worker.id for worker in configs[placement].workers} if placement in configs else set()
+        draining = (policy == "adaptive" and placement == "B" and controller is not None
+                    and getattr(controller, "operation_task", None) is not None
+                    and not controller.operation_task.done() and controller.policy.pending)
+        healthy = bool(snapshot.get("ready") and expected
+                       and manager.active_worker_ids == expected)
+        worker_health = {}
+        for worker_id in expected:
+            worker = manager.workers.get(worker_id)
+            state = snapshot.get("workers", {}).get(worker_id, {})
+            life = lifecycle.get(worker_id, {})
+            alive = worker is not None and worker.engine.is_alive()
+            allowed_drain = draining and worker_id == "small-1" and state.get("state") in {"draining", "stopped"}
+            worker_health[worker_id] = {"state": state.get("state"), "engine_alive": alive,
+                                        "lifecycle_ready": life.get("ready"),
+                                        "generation_matches": worker is not None and life.get("generation") == worker.generation}
+            healthy = (healthy and (allowed_drain or state.get("state") == "ready" and alive
+                       and life.get("ready") is True and life.get("draining") is False
+                       and life.get("quarantined") is False
+                       and worker_health[worker_id]["generation_matches"]))
+        if not healthy:
+            run_meta.setdefault("layout_health_failure", {
+                "stage": stage, "placement": placement, "active_workers": sorted(manager.active_worker_ids),
+                "worker_health": worker_health})
+        return healthy and "layout_health_failure" not in run_meta
+
     try:
         deadline = asyncio.get_running_loop().time() + 420
         while not server.started:
@@ -165,9 +202,14 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         manager = app.state.manager
         snapshot = manager.snapshot()
         expected_workers = {worker.id for worker in configs[initial].workers}
+        run_meta["startup_snapshot"] = snapshot
         if (manager.active_placement != initial or manager.active_worker_ids != expected_workers
-                or not snapshot["ready"]):
+                or not layout_ok("startup")):
             raise RuntimeError("Initial placement and readiness were not verified.")
+        if not await app.state.placement_adapter._target_is_fresh(initial, {}):
+            run_meta["layout_health_failure"] = {"stage": "startup", "reason": "worker_health_unproven"}
+            raise RuntimeError("Initial placement health was not verified.")
+        monitor_layout = True
         import httpx
         token = os.environ["INFERENCE_API_TOKEN"]
         headers = {"authorization": f"Bearer {token}"}
@@ -190,15 +232,25 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         manager_snapshot = manager.snapshot()
         run_meta["initial_snapshot"] = manager_snapshot
         run_meta["initial_snapshot_at_monotonic"] = time.perf_counter()
+        if not layout_ok("post_warmup"):
+            raise RuntimeError("Post-warmup placement and health were not verified.")
+        if not await app.state.placement_adapter._target_is_fresh(initial, {}):
+            run_meta["layout_health_failure"] = {"stage": "post_warmup", "reason": "worker_health_unproven"}
+            raise RuntimeError("Post-warmup placement health was not verified.")
         for row in manager_snapshot.get("workers", {}).values():
             row.pop("error", None)
         executor = PlacementExecutor(configs)
 
-        async def sample_static_resources(origin):
+        async def sample_resources_and_layout(origin):
             loop = asyncio.get_running_loop()
             next_tick = loop.time()
             end_at = origin + trace_meta["duration_s"] + drain_timeout_s
             while not resource_stop.is_set() and loop.time() < end_at:
+                if not layout_ok("replay_sample"):
+                    return
+                if policy == "adaptive":
+                    await asyncio.sleep(1)
+                    continue
                 metrics = manager.metrics()
                 devices = metrics.get("physical_gpus", [])
                 resource_samples.append({
@@ -228,9 +280,8 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                                                 experiment_id=experiment_id, block=block,
                                                 origin=origin)
                 controller.start()
-            else:
-                resource_task = asyncio.create_task(sample_static_resources(origin),
-                                                    name="placement-resource-sampler")
+            resource_task = asyncio.create_task(sample_resources_and_layout(origin),
+                                                name="placement-resource-sampler")
 
         def on_result(row):
             request_id = row.get("server_request_id")
@@ -249,14 +300,19 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             duration_s=trace_meta["duration_s"], on_result=on_result,
             on_start=replay_started))
         await asyncio.sleep(0)
-        if controller is not None and controller.task is not None and not replay_task.done():
-            done, _ = await asyncio.wait({replay_task, controller.task},
-                                         return_when=asyncio.FIRST_COMPLETED)
-            if controller.task in done and not replay_task.done():
-                replay_task.cancel()
-                await asyncio.gather(replay_task, return_exceptions=True)
-                run_meta["incomplete_reason"] = "controller_safety_unproven"
-                raise RuntimeError("Adaptive controller safety is unproven.")
+        watched = {task for task in (replay_task, resource_task) if task is not None}
+        if controller is not None and controller.task is not None:
+            watched.add(controller.task)
+        done, _ = await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+        if replay_task not in done:
+            replay_task.cancel()
+            await asyncio.gather(replay_task, return_exceptions=True)
+            if resource_task in done and not resource_task.cancelled() and resource_task.exception():
+                await resource_task
+            run_meta["incomplete_reason"] = (
+                "layout_health_unproven" if run_meta.get("layout_health_failure")
+                else "controller_safety_unproven")
+            raise RuntimeError("Benchmark placement or controller safety is unproven.")
         results = await replay_task
         resource_stop.set()
         if resource_task is not None:
@@ -270,6 +326,8 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             run_meta["controller_failure"] = controller.failure
         else:
             run_meta["resource_samples"] = resource_samples
+        layout_ok("post_replay")
+        monitor_layout = False
         post_snapshot = manager.metrics()
         run_meta["final_snapshot"] = manager.snapshot()
         run_meta["lifecycle_snapshot"] = manager.lifecycle.snapshot()
@@ -290,10 +348,12 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         run_meta["final_metrics"] = post_snapshot
         run_meta["complete"] = (len(results) == len(records)
                                  and not any(row.get("status") == "not_submitted" for row in results)
-                                 and not run_meta.get("controller_failure"))
+                                 and not run_meta.get("controller_failure")
+                                 and not run_meta.get("layout_health_failure"))
         run_meta["client_limited"] = summarize_results(results, intended_count=len(records))["limited_by_client"]
         run_meta["incomplete_reason"] = (None if run_meta["complete"] else
                                          "controller_operation_failed" if run_meta.get("controller_failure") else
+                                         "layout_health_unproven" if run_meta.get("layout_health_failure") else
                                          "missing_or_not_submitted_results")
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
     except BaseException as error:

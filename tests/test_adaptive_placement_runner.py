@@ -13,6 +13,8 @@ from unittest.mock import patch
 from fastapi import FastAPI
 
 from benchmarks.adaptive_placement_runner import run_arm
+from benchmarks.workload_generator.executor import replay_trace as real_replay_trace
+from benchmarks.workload_generator.executor import _request as real_request
 from src.serving_config import load_config
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
 from tests.test_live_placement_acceptance import CpuEngine, ROOT
@@ -169,6 +171,79 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(unsafe["incomplete_reason"], "controller_safety_unproven")
                 self.assertNotIn("cpu-1", [row["request_id"] for row in
                                   (json.loads(line) for line in (root / "unsafe/results.jsonl").read_text().splitlines())])
+                real_is_alive = CpuEngine.is_alive
+                unhealthy = {"small-1": False}
+
+                def health(worker):
+                    return real_is_alive(worker) and not (
+                        worker.definition.id == "small-1" and unhealthy["small-1"])
+
+                with patch.object(CpuEngine, "is_alive", health), \
+                     patch("src.live_placement_adapter.sys.platform", "linux"):
+                    unhealthy["small-1"] = True
+                    with self.assertRaises(RuntimeError):
+                        await run_arm(
+                            trace_path=trace, config_d_path=config_paths["D"],
+                            config_b_path=config_paths["B"], policy="static-b", block=1,
+                            output=root / "startup-degraded", engine_factory=factory,
+                            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"})
+                    startup_degraded = json.loads((root / "startup-degraded/results.run.json").read_text())
+                    self.assertFalse(startup_degraded["complete"])
+                    self.assertEqual(startup_degraded["layout_health_failure"]["stage"], "startup")
+                    self.assertTrue((root / "startup-degraded/events.json").exists())
+
+                    unhealthy["small-1"] = False
+                    warmup_count = 0
+
+                    async def after_warmups(*args, **kwargs):
+                        nonlocal warmup_count
+                        result = await real_request(*args, **kwargs)
+                        warmup_count += 1
+                        if warmup_count == 6:
+                            unhealthy["small-1"] = True
+                        return result
+
+                    with patch("benchmarks.adaptive_placement_runner._request", after_warmups):
+                        with self.assertRaisesRegex(RuntimeError, "Post-warmup"):
+                            await run_arm(
+                                trace_path=trace, config_d_path=config_paths["D"],
+                                config_b_path=config_paths["B"], policy="static-b", block=1,
+                                output=root / "warmup-degraded", engine_factory=factory,
+                                resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"})
+                    warmup_degraded = json.loads((root / "warmup-degraded/results.run.json").read_text())
+                    self.assertIn(warmup_degraded["layout_health_failure"]["stage"],
+                                  {"post_warmup", "warmup_event"})
+                    self.assertFalse(warmup_degraded["complete"])
+
+                    unhealthy["small-1"] = False
+
+                    async def fail_during_replay(records, endpoint, **kwargs):
+                        on_result = kwargs["on_result"]
+
+                        def observe_result(row):
+                            on_result(row)
+                            if row["request_id"] == "cpu-0":
+                                unhealthy["small-1"] = True
+
+                        kwargs["on_result"] = observe_result
+                        return await real_replay_trace(records, endpoint, **kwargs)
+
+                    with patch("benchmarks.adaptive_placement_runner.replay_trace", fail_during_replay):
+                        with self.assertRaisesRegex(RuntimeError, "safety is unproven"):
+                            await run_arm(
+                                trace_path=trace, config_d_path=config_paths["D"],
+                                config_b_path=config_paths["B"], policy="static-b", block=1,
+                                output=root / "replay-degraded", engine_factory=factory,
+                                resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
+                                max_inflight=4, max_connections=4, drain_timeout_s=3)
+                    replay_degraded = json.loads((root / "replay-degraded/results.run.json").read_text())
+                    self.assertEqual(replay_degraded["incomplete_reason"], "layout_health_unproven")
+                    self.assertFalse(replay_degraded["complete"])
+                    self.assertTrue(replay_degraded["layout_health_failure"])
+                    replay_rows = [json.loads(line) for line in
+                                   (root / "replay-degraded/results.jsonl").read_text().splitlines()]
+                    self.assertNotIn("cpu-1", [row["request_id"] for row in replay_rows])
+
                 failed_app = FastAPI()
                 def fail_startup():
                     raise RuntimeError("fixture_startup_failed")
