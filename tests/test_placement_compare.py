@@ -16,8 +16,10 @@ class PlacementComparisonTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.records = [
-            {"request_id": "r1", "phase_id": "pressure", "model": "small", "stream": False},
-            {"request_id": "r2", "phase_id": "drain", "model": "large", "stream": True},
+            {"request_id": "r1", "phase_id": "pressure", "model": "small", "stream": False,
+             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "s", "scheduled_offset_s": 0},
+            {"request_id": "r2", "phase_id": "drain", "model": "large", "stream": True,
+             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "l", "scheduled_offset_s": 20},
         ]
         self.trace = {"trace_id": "trace-1", "records": self.records,
                       "trace_sha256": "a", "trace_metadata_sha256": "b",
@@ -27,7 +29,7 @@ class PlacementComparisonTests(unittest.TestCase):
             "trace_sha256": "a", "trace_metadata_sha256": "b", "config_d_sha256": "c",
             "config_b_sha256": "d", "declared_model_revisions": {"small": "s", "large": "l"},
             "runtime_versions": {"python": "3.12"},
-            "replay_settings": {"time_scale": 1, "duration_s": 900, "drain_timeout_s": 180},
+            "replay_settings": {"time_scale": 1, "duration_s": 900, "drain_timeout_s": 0},
             "source_commit": "commit", "source_bundle_sha256": "bundle",
             "observed_hardware_identity": {"kind": "cpu-fixture", "devices": [], "provenance": "fixture"},
         }
@@ -40,12 +42,16 @@ class PlacementComparisonTests(unittest.TestCase):
                 rows = [
                     {"request_id": "r1", "server_request_id": f"{policy}-{block}-1",
                      "phase_id": "pressure", "model": "small", "stream": False,
+                     "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "s",
+                     "scheduled_offset_s": 0, "actual_submit_offset_s": 0,
                      "status": "error" if fail and policy == "adaptive" else "success",
                      "completion_ms": latency if policy == "adaptive" else 150,
                      "scheduled_latency_ms": latency if policy == "adaptive" else 150,
                      "completion_offset_s": 50, "completion_tokens": 10},
                     {"request_id": "r2", "server_request_id": f"{policy}-{block}-2",
                      "phase_id": "drain", "model": "large", "stream": True, "status": "success",
+                     "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "l",
+                     "scheduled_offset_s": 20, "actual_submit_offset_s": 20,
                      "completion_ms": 200, "scheduled_latency_ms": 200,
                      "completion_offset_s": 750, "first_text_ms": 25, "completion_tokens": 5},
                 ]
@@ -153,6 +159,53 @@ class PlacementComparisonTests(unittest.TestCase):
         report = compare_runs(groups, self.trace)
         self.assertFalse(report["comparison_eligible"])
         self.assertTrue(any("trace window exceeded" in reason for reason in report["eligibility_reasons"]))
+
+    def test_result_identity_and_measurements_must_match_trace_before_reporting(self):
+        changes = {"model": "large", "phase_id": "drain", "stream": True,
+                   "scheduled_offset_s": 1, "scenario_id": "other", "trace_id": "other",
+                   "model_revision": "other", "completion_ms": float("nan"),
+                   "completion_tokens": -1, "actual_submit_offset_s": -2,
+                   "scheduled_latency_ms": "bad", "queue_wait_ms": float("inf")}
+        for field, value in changes.items():
+            with self.subTest(field=field):
+                groups = self.make_groups()
+                path = groups["adaptive"][0]
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[0][field] = value
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                report = compare_runs(groups, self.trace)
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("invalid or mismatched result evidence" in reason
+                                    for reason in report["eligibility_reasons"]))
+                self.assertEqual(report["arms"]["adaptive"][0]["metrics"]
+                                 ["pressure/small/json"]["scheduled"], 0)
+
+    def test_drain_only_telemetry_cannot_establish_active_coverage(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["resource_samples"] = [
+            {"at": second, "coverage_available": True,
+             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 80,
+                      "memory_used_bytes": 100}]} for second in range(720, 900)]
+        path.write_text(json.dumps(metadata))
+        telemetry = compare_runs(groups, self.trace)["arms"]["adaptive"][0]["resource_telemetry"]
+        self.assertEqual(telemetry["coverage_fraction"], 0)
+        self.assertEqual(telemetry["gpus"], {})
+        self.assertEqual(telemetry["drain"]["coverage_fraction"], 1)
+
+    def test_invalid_gpu_sample_is_diagnostic_not_counted(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["resource_samples"] = [{"at": 0, "coverage_available": True,
+                                         "gpu": [{"physical_gpu_uuid": "GPU-a",
+                                                  "utilization_percent": float("nan")}]}]
+        path.write_text(json.dumps(metadata))
+        report = compare_runs(groups, self.trace)
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("invalid resource telemetry" in reason for reason in report["eligibility_reasons"]))
+        self.assertEqual(report["arms"]["adaptive"][0]["resource_telemetry"]["gpus"], {})
 
     def test_missing_samples_remain_unavailable(self):
         groups = self.make_groups()
@@ -279,15 +332,18 @@ class PlacementComparisonTests(unittest.TestCase):
         metadata = json.loads(path.read_text())
         metadata["resource_samples"] = [
             {"at": second, "coverage_available": True,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": second,
+             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 25 if second < 720 else 75,
                       "memory_used_bytes": second}]} for second in range(1080)
         ]
         path.write_text(json.dumps(metadata))
         report = compare_runs(groups, self.trace)
         telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
-        self.assertEqual(telemetry["sample_count"], 900)
+        self.assertEqual(telemetry["sample_count"], 720)
         self.assertEqual(telemetry["coverage_fraction"], 1)
-        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["n"], 900)
+        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["n"], 720)
+        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["p50"], 25)
+        self.assertEqual(telemetry["drain"]["sample_count"], 180)
+        self.assertEqual(telemetry["drain"]["gpus"]["GPU-a"]["utilization_percent"]["p50"], 75)
 
     def test_static_unready_interval_reduces_routable_replica_time(self):
         groups = self.make_groups()
@@ -349,7 +405,7 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertEqual(telemetry["sample_count"], 2)
         self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["n"], 1)
         self.assertEqual(telemetry["available_sample_count"], 1)
-        self.assertEqual(telemetry["expected_sample_count"], 900)
+        self.assertEqual(telemetry["expected_sample_count"], 720)
         residency = adaptive["routable_replica_seconds"]["adaptive"]
         self.assertEqual(residency["small_1_routable_seconds"], 678)
         self.assertEqual(residency["worker_process_residency"][0]["duration_seconds"], 60)

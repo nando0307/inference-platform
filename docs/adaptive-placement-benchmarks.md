@@ -111,8 +111,11 @@ The report separates JSON and SSE and reports combined request counts by block,
 phase, and model. It includes outcome counts, completion and scheduled latency,
 first streamed text, client scheduling delay, queue wait, within-10-second-SLO
 completion counts and goodput per active-window second, active-window output
-token rate, drain completions, transition timing, and GPU telemetry sampled in
-[0, 900) seconds. Routable replica time uses recorded readiness, drain and
+token rate, drain completions, transition timing, and GPU coverage/distributions
+for active traffic [0, 720) seconds, with drain [720, 900) telemetry reported
+separately. Result identities and measured fields must be valid against the
+supplied trace for comparison eligibility. Failed warmup status and server request
+identity are persisted privately as each warmup finishes. Routable replica time uses recorded readiness, drain and
 commit events; incomplete event coverage makes the comparison ineligible.
 Transition disruption counts requests whose execution overlaps an operation and
 reports uncertain overlap separately when completion time is missing. Percentiles

@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import signal
+import stat
 import socket
 import tempfile
 import unittest
@@ -129,6 +130,36 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 rejected_meta = json.loads((root / "rejected/results.run.json").read_text())
                 self.assertTrue(rejected_meta["cleanup_proven"])
                 self.assertEqual(rejected_meta["incomplete_reason"], "controller_operation_failed")
+
+                warmup_calls = 0
+
+                async def failed_warmup(*args, **kwargs):
+                    nonlocal warmup_calls
+                    row = await real_request(*args, **kwargs)
+                    warmup_calls += 1
+                    if warmup_calls == 6:
+                        row["status"] = "error"
+                        row["error_code"] = "fixture_failure"
+                    return row
+
+                with patch("src.live_placement_adapter.sys.platform", "linux"), \
+                     patch("benchmarks.adaptive_placement_runner._request", failed_warmup):
+                    with self.assertRaisesRegex(RuntimeError, "warmups failed"):
+                        await run_arm(
+                            trace_path=trace, config_d_path=config_paths["D"],
+                            config_b_path=config_paths["B"], policy="static-d", block=1,
+                            output=root / "failed-warmup", engine_factory=factory,
+                            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"})
+                failed_meta = json.loads((root / "failed-warmup/results.run.json").read_text())
+                evidence_path = root / "failed-warmup/warmups.jsonl"
+                evidence = [json.loads(line) for line in evidence_path.read_text().splitlines()]
+                self.assertEqual(len(evidence), 6)
+                self.assertEqual(failed_meta["warmups"], evidence)
+                self.assertEqual(evidence[-1]["status"], "error")
+                self.assertEqual(evidence[-1]["error_code"], "fixture_failure")
+                self.assertTrue(evidence[-1]["server_request_id"])
+                self.assertNotIn("Reply with ready", evidence_path.read_text())
+                self.assertEqual(stat.S_IMODE(evidence_path.stat().st_mode), 0o600)
 
                 records[1]["scheduled_offset_s"] = 3
                 trace.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")

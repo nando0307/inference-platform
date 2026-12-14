@@ -146,7 +146,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             "duration_s": trace_meta["duration_s"],
         },
         "source_commit": source_commit,
-        "hardware_observation": None,
+        "hardware_observation": None, "warmups": [],
     }
     if runtime_manifest_path:
         manifest_bytes = Path(runtime_manifest_path).read_bytes()
@@ -223,7 +223,16 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                               "messages": [{"role": "user", "content": "Reply with ready."}],
                               "max_tokens": 8, "temperature": 0, "top_p": 1, "stream": False,
                               "request_timeout_s": 180, "actual_prompt_tokens": None}
-                    warmups.append(await _request(client, f"http://127.0.0.1:{port}", record, warmup_origin))
+                    result = await _request(client, f"http://127.0.0.1:{port}", record, warmup_origin)
+                    warmups.append(result)
+                    evidence = {key: result.get(key) for key in
+                                ("request_id", "model", "status", "http_status", "error_code", "server_request_id")}
+                    run_meta["warmups"].append(evidence)
+                    fd = os.open(output / "warmups.jsonl", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                        stream.write(json.dumps(evidence, sort_keys=True, allow_nan=False) + "\n")
+                        stream.flush()
+                        os.fsync(stream.fileno())
             if any(row["status"] != "success" for row in warmups):
                 raise RuntimeError("One or more unmeasured warmups failed.")
 

@@ -40,12 +40,12 @@ def _metric(rows, field, predicate=lambda row: True):
     return _distribution([row[field] for row in rows if predicate(row) and row.get(field) is not None])
 
 
-def _resource_summary(metadata):
-    expected_seconds = 900
+def _resource_summary(metadata, start=0, end=720):
+    expected_seconds = end - start
     samples = [sample for sample in metadata.get("resource_samples", [])
-               if isinstance(sample.get("at_s", sample.get("at")), (int, float))
+               if type(sample.get("at_s", sample.get("at"))) in (int, float)
                and math.isfinite(sample.get("at_s", sample.get("at")))
-               and 0 <= sample.get("at_s", sample.get("at")) < expected_seconds]
+               and start <= sample.get("at_s", sample.get("at")) < end]
     by_gpu = {}
     for sample in samples:
         for device in sample.get("devices", sample.get("gpu", [])):
@@ -207,11 +207,80 @@ def _routable_residency(metadata, initial):
     return residency
 
 
+def _finite_nonnegative(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _valid_result(row, expected):
+    if (not isinstance(row, dict) or expected is None
+            or not _finite_nonnegative(expected.get("scheduled_offset_s")) or any(
+            field not in expected or field not in row or type(row[field]) != type(expected[field])
+            or row[field] != expected[field]
+            for field in ("request_id", "model", "phase_id", "stream", "scheduled_offset_s",
+                          "scenario_id", "trace_id", "model_revision"))):
+        return False
+    if type(row.get("status")) is not str or row["status"] not in {
+            "success", "error", "timeout", "rejected", "canceled", "not_submitted"}:
+        return False
+    for field in ("actual_submit_offset_s", "completion_offset_s", "completion_ms",
+                  "scheduled_latency_ms", "first_text_ms", "scheduling_delay_ms",
+                  "queue_wait_ms", "first_text_offset_s"):
+        if row.get(field) is not None and not _finite_nonnegative(row[field]):
+            return False
+    if row.get("completion_tokens") is not None and (
+            type(row["completion_tokens"]) is not int or row["completion_tokens"] < 0):
+        return False
+    submitted = row.get("actual_submit_offset_s")
+    finished = row.get("completion_offset_s")
+    if submitted is not None and submitted < row["scheduled_offset_s"]:
+        return False
+    if (row["status"] == "not_submitted") != (submitted is None):
+        return False
+    if finished is not None and (submitted is None or finished < submitted):
+        return False
+    return (row["status"] != SUCCESS or finished is not None
+            and type(row.get("completion_tokens")) is int)
+
+
+def _valid_resource_samples(samples):
+    if not isinstance(samples, list):
+        return False
+    for sample in samples:
+        if not isinstance(sample, dict) or not _finite_nonnegative(sample.get("at_s", sample.get("at"))):
+            return False
+        devices = sample.get("devices", sample.get("gpu", []))
+        if not isinstance(devices, list) or type(sample.get("coverage_available")) is not bool:
+            return False
+        for device in devices:
+            if not isinstance(device, dict):
+                return False
+            if device.get("physical_gpu_uuid") is not None and not isinstance(device["physical_gpu_uuid"], str):
+                return False
+            for field in ("utilization_percent", "memory_used_bytes"):
+                value = device.get(field)
+                if value is not None and (not _finite_nonnegative(value)
+                                          or field == "utilization_percent" and value > 100):
+                    return False
+    return True
+
+
 def compare_runs(groups, trace_meta):
     """Return a diagnostic report even when the nine-run comparison is ineligible."""
     reasons = []
     loaded = {policy: [] for policy in POLICIES}
     identity = None
+    records = trace_meta.get("records", [])
+    if not isinstance(records, list):
+        records = []
+        reasons.append("trace metadata contains invalid request identities")
+    trace_rows = {row["request_id"]: row for row in records if isinstance(row, dict)
+                  and isinstance(row.get("request_id"), str)}
+    if (len(trace_rows) != len(records) or any(
+            not isinstance(row.get("request_id"), str) or not _finite_nonnegative(row.get("scheduled_offset_s"))
+            or any(field not in row for field in ("model", "phase_id", "stream", "scenario_id",
+                                                   "trace_id", "model_revision"))
+            for row in trace_rows.values())):
+        reasons.append("trace metadata contains invalid or duplicate request identities")
     for policy in POLICIES:
         if len(groups.get(policy, ())) != 3:
             reasons.append(f"{policy}: expected exactly three block result files")
@@ -222,6 +291,10 @@ def compare_runs(groups, trace_meta):
                 reasons.append(f"{policy} block {block}: result or metadata unreadable")
                 loaded[policy].append(([], {}))
                 continue
+            if not isinstance(rows, list) or any(not isinstance(row, dict)
+                                                 or not isinstance(row.get("request_id"), str) for row in rows):
+                reasons.append(f"{policy} block {block}: invalid result evidence")
+                rows = []
             if meta.get("policy") != policy or meta.get("block") != block:
                 reasons.append(f"{policy} block {block}: policy/block metadata mismatch")
             if meta.get("trace_id") != trace_meta.get("trace_id"):
@@ -247,7 +320,7 @@ def compare_runs(groups, trace_meta):
                     reasons.append(f"{policy} block {block}: mismatched {field}")
                 else:
                     identity[field] = value
-            expected_ids = {row.get("request_id") for row in trace_meta.get("records", [])}
+            expected_ids = set(trace_rows)
             observed_ids = [row.get("request_id") for row in rows]
             if expected_ids and (len(observed_ids) != len(expected_ids) or set(observed_ids) != expected_ids):
                 reasons.append(f"{policy} block {block}: scheduled request identity coverage mismatch")
@@ -256,9 +329,23 @@ def compare_runs(groups, trace_meta):
             if any(row.get("status") == SUCCESS and not row.get("server_request_id")
                    for row in rows):
                 reasons.append(f"{policy} block {block}: successful response missing gateway request identity")
-            if any(row.get("status") not in {"success", "error", "timeout", "rejected",
-                                              "canceled", "not_submitted"} for row in rows):
-                reasons.append(f"{policy} block {block}: unknown result outcome")
+            if any(not _valid_result(row, trace_rows.get(row.get("request_id")))
+                   for row in rows):
+                reasons.append(f"{policy} block {block}: invalid or mismatched result evidence")
+                rows = []
+            if not _valid_resource_samples(meta.get("resource_samples", [])):
+                reasons.append(f"{policy} block {block}: invalid resource telemetry")
+                meta["resource_samples"] = []
+            operations = meta.get("operations", [])
+            if (not isinstance(operations, list) or any(not isinstance(op, dict) for op in operations)):
+                reasons.append(f"{policy} block {block}: invalid operation evidence")
+                meta["operations"] = []
+            elif any(any(op.get(field) is not None and not _finite_nonnegative(op[field])
+                         for field in ("started_at_s", "finished_at_s")) or
+                     (op.get("started_at_s") is None) != (op.get("finished_at_s") is None) or
+                     op.get("started_at_s") is not None and op.get("finished_at_s") is not None
+                     and op["finished_at_s"] < op["started_at_s"] for op in operations):
+                reasons.append(f"{policy} block {block}: invalid operation timing")
             loaded[policy].append((rows, meta))
     if not trace_meta.get("trace_id"):
         reasons.append("trace metadata missing trace_id")
@@ -269,8 +356,10 @@ def compare_runs(groups, trace_meta):
     for policy in POLICIES:
         summaries[policy] = []
         for rows, meta in loaded[policy]:
+            telemetry = _resource_summary(meta)
+            telemetry["drain"] = _resource_summary(meta, 720, 900)
             summaries[policy].append({"arm": meta, "metrics": _summarize(rows, trace_meta),
-                                      "resource_telemetry": _resource_summary(meta)})
+                                      "resource_telemetry": telemetry})
     blocks = []
     for index in range(3):
         block = {policy: summaries[policy][index] for policy in POLICIES
