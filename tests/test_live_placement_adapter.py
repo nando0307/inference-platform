@@ -216,6 +216,27 @@ class LivePlacementAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.manager.workers["small-1"].engine.is_alive())
         self.assertTrue(self.adapter._interrupted)
 
+    async def test_failed_drain_records_ready_restoration(self):
+        await self.adapter.transition("B", operation_id="before-failed-drain",
+            deadline=asyncio.get_running_loop().time() + 5)
+        worker = self.manager.workers["small-1"]
+
+        async def fail_drain(*args, **kwargs):
+            worker.state = "draining"
+            self.manager.emit("placement_drain_started", worker, operation_id="failed-drain")
+            raise RuntimeError("drain interrupted")
+
+        with patch.object(self.manager, "drain_replica", side_effect=fail_drain):
+            with self.assertRaises(RuntimeError):
+                await self.adapter.transition("D", operation_id="failed-drain",
+                    deadline=asyncio.get_running_loop().time() + 5)
+        self.assertEqual(worker.state, "ready")
+        self.assertEqual(self.manager.active_placement, "B")
+        self.assertEqual([event["event"] for event in self.manager.events
+                          if event.get("operation_id") == "failed-drain"
+                          or event.get("placement_operation") == "restore_replica"],
+                         ["placement_drain_started", "ready"])
+
     async def test_cancelled_drain_retires_and_restarts_before_reporting_rollback(self):
         await self.adapter.transition("B", operation_id="start-before-cancel",
             deadline=asyncio.get_running_loop().time() + 5)

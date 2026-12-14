@@ -61,9 +61,10 @@ class QueuePolicyTests(unittest.TestCase):
         self.assertEqual(policy.attempts, 1)
 
     def test_late_pressure_cannot_start_operation(self):
-        policy = QueuePolicy(active_end=440)
-        decisions = self.feed(policy, 0, 40)
-        self.assertEqual(decisions[2].reason, "insufficient_operation_budget")
+        policy = QueuePolicy()
+        decisions = self.feed(policy, 300, 340)
+        self.assertEqual(next(d.reason for d in decisions if d.at == 330),
+                         "insufficient_operation_budget")
         self.assertEqual(policy.attempts, 0)
 
     def test_non_monotonic_time_rejected(self):
@@ -73,8 +74,8 @@ class QueuePolicyTests(unittest.TestCase):
             policy.observe(observation(0))
 
     def test_traffic_boundary_freezes_controller(self):
-        policy = QueuePolicy(active_end=30)
-        self.assertEqual(self.feed(policy, 0, 30)[-1].reason, "active_window_ended")
+        policy = QueuePolicy()
+        self.assertEqual(self.feed(policy, 690, 720)[-1].reason, "active_window_ended")
 
     def test_pressure_sample_threshold_is_inclusive(self):
         policy = QueuePolicy()
@@ -90,11 +91,14 @@ class QueuePolicyTests(unittest.TestCase):
         self.assertEqual(below.attempts, 0)
 
     def test_attempt_limit_is_not_reset_by_success(self):
-        policy = QueuePolicy(active_end=10000)
-        for at in range(1000):
-            decision = policy.observe(observation(at))
+        policy = QueuePolicy()
+        for at in range(720):
+            placement = "B" if policy.attempts % 2 else "D"
+            decision = policy.observe(observation(
+                at, placement=placement, queued=int(placement == "D"),
+                active=1 if placement == "B" else 2))
             if decision and decision.action == "transition":
-                policy.settled(at, succeeded=True)
+                policy.settled(at + 10, succeeded=True)
         self.assertEqual(policy.attempts, 4)
 
     def test_unexpected_membership_cannot_trigger(self):
@@ -106,6 +110,48 @@ class QueuePolicyTests(unittest.TestCase):
         self.assertEqual(policy.attempts, 0)
 
 class AdaptiveControllerSamplingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sampler_continues_during_one_blocked_transition(self):
+        import asyncio
+        from benchmarks.adaptive_placement import AdaptiveController
+        from benchmarks.placement_policy import Decision
+
+        controller = AdaptiveController(object(), object(), object(), experiment_id="test",
+                                        block=1, origin=asyncio.get_running_loop().time())
+        entered, release = asyncio.Event(), asyncio.Event()
+        observed = []
+        operations = []
+        original_observe = controller.policy.observe
+
+        async def sample(elapsed):
+            observed.append(elapsed)
+            return observation(elapsed, queued=0)
+
+        def decide(row):
+            if len(observed) == 1:
+                controller.policy.pending = True
+                controller.policy.attempts = 1
+                return Decision(row.at, "transition", "sustained_queue_pressure", "B")
+            return original_observe(row)
+
+        async def operation(decision):
+            operations.append(decision.target)
+            entered.set()
+            await release.wait()
+            controller.policy.settled(controller.clock() - controller.origin, succeeded=True)
+
+        controller._observe = sample
+        controller.policy.observe = decide
+        controller._run_operation = operation
+        controller.start()
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=1)
+            await asyncio.sleep(1.2)
+            self.assertGreaterEqual(len(observed), 2)
+            self.assertEqual(operations, ["B"])
+        finally:
+            release.set()
+            await controller.close()
+
     async def test_sampler_observes_at_origin_without_backfilling(self):
         import asyncio
         from benchmarks.adaptive_placement import AdaptiveController

@@ -47,9 +47,9 @@ class Decision:
 class QueuePolicy:
     """Samples occupy [boundary-10, boundary); decisions use no future data."""
 
-    def __init__(self, *, active_end=720, profile=PROFILE):
-        self.profile = profile
-        self.active_end = active_end
+    def __init__(self):
+        self.profile = PROFILE
+        self.active_end = 720
         self.samples = {}
         self.window = 0
         self.last_at = None

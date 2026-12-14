@@ -23,6 +23,8 @@ class AdaptiveController:
         self.operations = []
         self.resource_samples = []
         self.task = None
+        self.operation_task = None
+        self.closing = False
         self.failure = None
 
     def start(self):
@@ -31,9 +33,16 @@ class AdaptiveController:
         self.task = asyncio.create_task(self._run(), name="adaptive-placement-controller")
 
     async def close(self):
-        self.stop.set()
-        if self.task is not None:
-            await self.task
+        self.closing = True
+        try:
+            if self.operation_task is not None:
+                await self.operation_task
+        finally:
+            self.stop.set()
+            if self.task is not None:
+                await self.task
+        if self.failure is not None and self.manager.active_placement not in {"D", "B"}:
+            raise RuntimeError("Adaptive controller could not prove a safe placement.")
 
     async def _observe(self, elapsed):
         placement = self.manager.active_placement
@@ -120,17 +129,28 @@ class AdaptiveController:
             if not restored:
                 self.stop.set()
 
+    async def _run_operation_safe(self, decision):
+        try:
+            await self._run_operation(decision)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            self.failure = {"reason_code": type(error).__name__, "at_s": self.clock() - self.origin}
+            self.policy.settled(self.clock() - self.origin, succeeded=False)
+            self.stop.set()
+
     async def _run(self):
         next_tick = self.clock()
         while not self.stop.is_set():
             elapsed = self.clock() - self.origin
             try:
                 observation = await self._observe(elapsed)
-                decision = self.policy.observe(observation)
+                decision = self.policy.observe(observation) if not self.closing else None
                 if decision is not None:
                     self.decisions.append(decision.to_dict())
                     if decision.action == "transition":
-                        await self._run_operation(decision)
+                        self.operation_task = asyncio.create_task(
+                            self._run_operation_safe(decision), name="adaptive-placement-operation")
             except asyncio.CancelledError:
                 raise
             except Exception as error:

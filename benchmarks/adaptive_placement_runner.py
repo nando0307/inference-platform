@@ -299,8 +299,12 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                 except (TimeoutError, Exception):
                     resource_task.cancel()
                     await asyncio.gather(resource_task, return_exceptions=True)
-            if controller is not None and controller.task and not controller.task.done():
-                await controller.close()
+            if controller is not None:
+                try:
+                    await controller.close()
+                except (Exception, asyncio.CancelledError) as error:
+                    run_meta["controller_failure"] = controller.failure or {"reason_code": type(error).__name__}
+                    run_meta["complete"] = False
             server.should_exit = True
             try:
                 await asyncio.wait_for(server_task, timeout=58)

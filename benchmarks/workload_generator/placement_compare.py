@@ -156,13 +156,27 @@ def _routable_residency(metadata, initial):
                if event.get("event") == "placement_committed"}
     drains = {event.get("operation_id"): event for _, event in changes
               if event.get("event") == "placement_drain_started" and event.get("worker") == "small-1"}
+    operations = metadata.get("operations", [])
     if any(op.get("status") == "succeeded" and (
             op.get("operation_id") not in commits or
             op.get("target") == "D" and (
                 op.get("operation_id") not in drains or
                 drains[op["operation_id"]]["timestamp"] > commits[op["operation_id"]]["timestamp"]))
-           for op in metadata.get("operations", [])):
+           for op in operations):
         return unknown
+    failed = {op.get("operation_id"): op for op in operations if op.get("status") != "succeeded"}
+    for operation_id, drain in drains.items():
+        if operation_id in commits:
+            continue
+        operation = failed.get(operation_id)
+        terminal = operation.get("finished_at_s") if operation else None
+        if (not operation or operation.get("status") != "rolled_back"
+                or type(terminal) not in (int, float) or not math.isfinite(terminal)
+                or not any(event.get("event") == "ready" and event.get("worker") == drain["worker"]
+                           and type(event.get("generation")) is int
+                           and drain["timestamp"] < event["timestamp"] <= origin + terminal
+                           for _, event in changes)):
+            return unknown
     changes.sort(key=lambda pair: pair[0])
     residency = {"small_replicas": 0.0, "large_replicas": 0.0,
                  "small_1_routable_seconds": 0.0, "unproven_seconds": 0.0}

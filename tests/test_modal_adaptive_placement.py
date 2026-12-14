@@ -82,6 +82,7 @@ class ModalAdaptivePlacementTests(unittest.TestCase):
             self.runner.main(preflight=True)
         cache.assert_called_once_with()
         self.runner.static._gpu_snapshot.assert_not_called()
+        self.runner.run_comparison.remote.assert_not_called()
 
     def test_gpu_cleanup_observation_fails_closed(self):
         with patch.object(self.runner.subprocess, "run", return_value=types.SimpleNamespace(

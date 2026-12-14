@@ -140,6 +140,37 @@ class PlacementComparisonTests(unittest.TestCase):
                           ["small_1_routable_seconds"])
         self.assertFalse(report["comparison_eligible"])
 
+    def test_failed_removal_requires_restoration_evidence(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["operations"] = [
+            {"operation_id": "add-1", "source": "D", "target": "B",
+             "status": "succeeded", "committed_at_s": 30},
+            {"operation_id": "remove-1", "source": "B", "target": "D",
+             "status": "rolled_back", "finished_at_s": 165},
+        ]
+        path.write_text(json.dumps(metadata))
+        events = [
+            {"event": "ready", "worker": "small-1", "timestamp": 120.0, "generation": 1},
+            {"event": "placement_committed", "timestamp": 130.0, "target": "B",
+             "workers": ["large-0", "small-0", "small-1"], "operation_id": "add-1"},
+            {"event": "placement_drain_started", "worker": "small-1", "timestamp": 200.0,
+             "operation_id": "remove-1", "generation": 1},
+        ]
+        event_path = self.root / "events.json"
+        event_path.write_text(json.dumps(events))
+        missing = compare_runs(groups, self.trace)
+        self.assertIsNone(missing["blocks"][0]["routable_replica_seconds"]["adaptive"]
+                          ["small_1_routable_seconds"])
+        self.assertFalse(missing["comparison_eligible"])
+        events.append({"event": "ready", "worker": "small-1", "timestamp": 250.0,
+                       "generation": 1, "placement_operation": "restore_replica"})
+        event_path.write_text(json.dumps(events))
+        restored = compare_runs(groups, self.trace)
+        self.assertEqual(restored["blocks"][0]["routable_replica_seconds"]["adaptive"]
+                         ["small_1_routable_seconds"], 640)
+
     def test_gpu_coverage_excludes_extra_drain_samples(self):
         groups = self.make_groups()
         path = groups["adaptive"][0].with_suffix(".run.json")
