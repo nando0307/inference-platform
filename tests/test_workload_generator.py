@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import threading
+from time import sleep
 import unittest
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -782,15 +783,27 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 headers={"x-request-id": "id", "content-type": "text/event-stream"},
             )
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(stream_handler), trust_env=False
-        ) as client:
-            result = await _request(
-                client, "http://gateway", self._record(stream=True), 0
-            )
+        original_json = _strict_json
+
+        def delayed_chunk(data):
+            chunk = original_json(data)
+            if isinstance(chunk, dict) and chunk.get("choices") and chunk["choices"][0].get("delta", {}).get("content"):
+                sleep(.01)
+            return chunk
+
+        with patch("benchmarks.workload_generator.executor._strict_json", delayed_chunk):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(stream_handler), trust_env=False
+            ) as client:
+                result = await _request(
+                    client, "http://gateway", self._record(stream=True), 0
+                )
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["error_code"], "completion_usage_mismatch")
         self.assertIsNotNone(result["first_text_ms"])
+        self.assertAlmostEqual(result["first_text_ms"],
+                               (result["first_text_offset_s"] - result["actual_submit_offset_s"]) * 1000,
+                               delta=2)
         self.assertIsNone(result["completion_tokens"])
 
     async def test_sse_done_without_finish_and_usage_is_failure(self):

@@ -331,7 +331,8 @@ async def _request(
                 ):
                     raise ValueError("invalid_stream_content_type")
                 async for event in _sse_events(response):
-                    now_ms = (perf_counter() - started) * 1000
+                    event_at = perf_counter()
+                    now_ms = (event_at - started) * 1000
                     if terminal:
                         raise ValueError("event_after_terminal")
                     if event == "[DONE]":
@@ -392,7 +393,7 @@ async def _request(
                             finish = finish_value
                         if delta.get("content") and result["first_text_ms"] is None:
                             result["first_text_ms"] = now_ms
-                            result["first_text_offset_s"] = perf_counter() - origin
+                            result["first_text_offset_s"] = event_at - origin
                     elif finish is None or chunk.get("usage") is None:
                         raise ValueError("usage_before_finish")
                     chunk_usage = chunk.get("usage")
