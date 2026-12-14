@@ -238,18 +238,46 @@ def _valid_result(row, expected):
         return False
     if finished is not None and (submitted is None or finished < submitted):
         return False
-    return (row["status"] != SUCCESS or finished is not None
-            and type(row.get("completion_tokens")) is int)
+    if row["status"] == SUCCESS and (finished is None or row.get("completion_ms") is None
+                                     or row.get("scheduled_latency_ms") is None
+                                     or type(row.get("completion_tokens")) is not int):
+        return False
+    for metric, timestamp, start in (
+            ("completion_ms", finished, submitted),
+            ("scheduled_latency_ms", finished, row["scheduled_offset_s"]),
+            ("scheduling_delay_ms", submitted, row["scheduled_offset_s"]),
+            ("first_text_ms", row.get("first_text_offset_s"), submitted)):
+        value = row.get(metric)
+        if value is not None and (timestamp is None or start is None
+                                  or abs(value - (timestamp - start) * 1000) > 2):
+            return False
+    first_text = row.get("first_text_offset_s")
+    if (first_text is not None and (row.get("first_text_ms") is None or submitted is None
+                                    or first_text < submitted or finished is not None and first_text > finished)):
+        return False
+    return True
 
 
-def _valid_resource_samples(samples):
+def _valid_resource_samples(samples, hardware):
     if not isinstance(samples, list):
         return False
+    identified = hardware.get("devices") if isinstance(hardware, dict) else None
+    expected = {device[0] for device in identified if isinstance(device, (list, tuple))
+                and len(device) == 2 and isinstance(device[0], str)} if isinstance(identified, list) else set()
     for sample in samples:
         if not isinstance(sample, dict) or not _finite_nonnegative(sample.get("at_s", sample.get("at"))):
             return False
         devices = sample.get("devices", sample.get("gpu", []))
         if not isinstance(devices, list) or type(sample.get("coverage_available")) is not bool:
+            return False
+        if sample["coverage_available"] and (len(expected) != 2 or len(identified) != 2
+                or len(devices) != 2 or not all(isinstance(device, dict) for device in devices)
+                or any(not isinstance(device.get("physical_gpu_uuid"), str) for device in devices)
+                or {device["physical_gpu_uuid"] for device in devices} != expected
+                or any(device.get("telemetry") != "available" or
+                       not _finite_nonnegative(device.get("utilization_percent")) or
+                       not _finite_nonnegative(device.get("memory_used_bytes"))
+                       for device in devices)):
             return False
         for device in devices:
             if not isinstance(device, dict):
@@ -333,7 +361,8 @@ def compare_runs(groups, trace_meta):
                    for row in rows):
                 reasons.append(f"{policy} block {block}: invalid or mismatched result evidence")
                 rows = []
-            if not _valid_resource_samples(meta.get("resource_samples", [])):
+            if not _valid_resource_samples(meta.get("resource_samples", []),
+                                           meta.get("observed_hardware_identity")):
                 reasons.append(f"{policy} block {block}: invalid resource telemetry")
                 meta["resource_samples"] = []
             operations = meta.get("operations", [])

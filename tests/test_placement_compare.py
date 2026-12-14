@@ -31,8 +31,15 @@ class PlacementComparisonTests(unittest.TestCase):
             "runtime_versions": {"python": "3.12"},
             "replay_settings": {"time_scale": 1, "duration_s": 900, "drain_timeout_s": 0},
             "source_commit": "commit", "source_bundle_sha256": "bundle",
-            "observed_hardware_identity": {"kind": "cpu-fixture", "devices": [], "provenance": "fixture"},
+            "observed_hardware_identity": {"kind": "cpu-fixture",
+                                           "devices": [["GPU-a", "T4"], ["GPU-b", "T4"]],
+                                           "provenance": "fixture"},
         }
+
+    def gpu_pair(self, utilization, memory, telemetry="available"):
+        return [{"physical_gpu_uuid": gpu, "utilization_percent": utilization,
+                 "memory_used_bytes": memory, "telemetry": telemetry}
+                for gpu in ("GPU-a", "GPU-b")]
 
     def make_groups(self, *, latency=100, fail=False):
         groups = {policy: [] for policy in ("static-d", "static-b", "adaptive")}
@@ -45,15 +52,20 @@ class PlacementComparisonTests(unittest.TestCase):
                      "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "s",
                      "scheduled_offset_s": 0, "actual_submit_offset_s": 0,
                      "status": "error" if fail and policy == "adaptive" else "success",
-                     "completion_ms": latency if policy == "adaptive" else 150,
-                     "scheduled_latency_ms": latency if policy == "adaptive" else 150,
-                     "completion_offset_s": 50, "completion_tokens": 10},
+                     "completion_ms": None if fail and policy == "adaptive" else
+                                      latency if policy == "adaptive" else 150,
+                     "scheduled_latency_ms": None if fail and policy == "adaptive" else
+                                             latency if policy == "adaptive" else 150,
+                     "completion_offset_s": None if fail and policy == "adaptive" else
+                                            (latency if policy == "adaptive" else 150) / 1000,
+                     "completion_tokens": None if fail and policy == "adaptive" else 10},
                     {"request_id": "r2", "server_request_id": f"{policy}-{block}-2",
                      "phase_id": "drain", "model": "large", "stream": True, "status": "success",
                      "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "l",
                      "scheduled_offset_s": 20, "actual_submit_offset_s": 20,
-                     "completion_ms": 200, "scheduled_latency_ms": 200,
-                     "completion_offset_s": 750, "first_text_ms": 25, "completion_tokens": 5},
+                     "completion_ms": 730_000, "scheduled_latency_ms": 730_000,
+                     "completion_offset_s": 750, "first_text_ms": 25,
+                     "first_text_offset_s": 20.025, "completion_tokens": 5},
                 ]
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 meta = {**self.identity, "policy": policy, "block": block, "trace_id": "trace-1",
@@ -154,7 +166,8 @@ class PlacementComparisonTests(unittest.TestCase):
         groups = self.make_groups()
         path = groups["adaptive"][0]
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-        rows[1]["completion_offset_s"] = 901
+        rows[1].update(completion_offset_s=901, completion_ms=881_000,
+                       scheduled_latency_ms=881_000)
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         report = compare_runs(groups, self.trace)
         self.assertFalse(report["comparison_eligible"])
@@ -180,19 +193,60 @@ class PlacementComparisonTests(unittest.TestCase):
                 self.assertEqual(report["arms"]["adaptive"][0]["metrics"]
                                  ["pressure/small/json"]["scheduled"], 0)
 
+    def test_inconsistent_result_timing_is_diagnostic(self):
+        changes = [
+            (0, "completion_ms", 120), (0, "scheduled_latency_ms", 120),
+            (0, "actual_submit_offset_s", .01), (0, "scheduling_delay_ms", 10),
+            (0, "scheduled_latency_ms", None), (1, "first_text_ms", 35),
+            (1, "first_text_offset_s", 20.035),
+        ]
+        for index, field, value in changes:
+            with self.subTest(field=field, index=index):
+                groups = self.make_groups()
+                path = groups["adaptive"][0]
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[index][field] = value
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                report = compare_runs(groups, self.trace)
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("invalid or mismatched result evidence" in reason
+                                    for reason in report["eligibility_reasons"]))
+                self.assertEqual(report["arms"]["adaptive"][0]["metrics"]
+                                 ["pressure/small/json"]["scheduled"], 0)
+
     def test_drain_only_telemetry_cannot_establish_active_coverage(self):
         groups = self.make_groups()
         path = groups["adaptive"][0].with_suffix(".run.json")
         metadata = json.loads(path.read_text())
         metadata["resource_samples"] = [
             {"at": second, "coverage_available": True,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 80,
-                      "memory_used_bytes": 100}]} for second in range(720, 900)]
+             "gpu": self.gpu_pair(80, 100)} for second in range(720, 900)]
         path.write_text(json.dumps(metadata))
         telemetry = compare_runs(groups, self.trace)["arms"]["adaptive"][0]["resource_telemetry"]
         self.assertEqual(telemetry["coverage_fraction"], 0)
         self.assertEqual(telemetry["gpus"], {})
         self.assertEqual(telemetry["drain"]["coverage_fraction"], 1)
+
+    def test_available_gpu_sample_requires_two_identified_measured_devices(self):
+        missing_cases = [[], self.gpu_pair(25, 100)[:1],
+                         self.gpu_pair(25, None), self.gpu_pair(None, 100),
+                         self.gpu_pair(25, 100, "unavailable"),
+                         [{**device, "physical_gpu_uuid": "other"} for device in self.gpu_pair(25, 100)]]
+        for devices in missing_cases:
+            with self.subTest(devices=devices):
+                groups = self.make_groups()
+                path = groups["adaptive"][0].with_suffix(".run.json")
+                metadata = json.loads(path.read_text())
+                metadata["resource_samples"] = [{"at": 0, "coverage_available": True,
+                                                 "gpu": devices}]
+                path.write_text(json.dumps(metadata))
+                report = compare_runs(groups, self.trace)
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("invalid resource telemetry" in reason
+                                    for reason in report["eligibility_reasons"]))
+                telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
+                self.assertEqual(telemetry["coverage_fraction"], 0)
+                self.assertEqual(telemetry["gpus"], {})
 
     def test_invalid_gpu_sample_is_diagnostic_not_counted(self):
         groups = self.make_groups()
@@ -207,13 +261,14 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertTrue(any("invalid resource telemetry" in reason for reason in report["eligibility_reasons"]))
         self.assertEqual(report["arms"]["adaptive"][0]["resource_telemetry"]["gpus"], {})
 
-    def test_missing_samples_remain_unavailable(self):
+    def test_missing_success_timing_is_ineligible_and_unavailable(self):
         groups = self.make_groups()
         path = groups["adaptive"][0]
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         rows[0]["completion_ms"] = None
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         report = compare_runs(groups, self.trace)
+        self.assertFalse(report["comparison_eligible"])
         sample = report["arms"]["adaptive"][0]["metrics"]["pressure/small/json"]["completion_latency_ms"]
         self.assertEqual(sample, {"n": 0, "p50": None, "p95": None, "p99": None})
 
@@ -290,9 +345,11 @@ class PlacementComparisonTests(unittest.TestCase):
         for policy in groups:
             path = groups[policy][0]
             rows = [json.loads(line) for line in path.read_text().splitlines()]
-            rows[0].update(actual_submit_offset_s=29, completion_offset_s=45)
+            rows[0].update(actual_submit_offset_s=29, completion_offset_s=45,
+                           completion_ms=16_000, scheduled_latency_ms=45_000)
             rows[1].update(actual_submit_offset_s=28, completion_offset_s=None,
-                           status="timeout", completion_ms=None)
+                           status="timeout", completion_ms=None, scheduled_latency_ms=None,
+                           first_text_ms=None, first_text_offset_s=None)
             path.write_text("".join(json.dumps(row) + "\n" for row in rows))
         report = compare_runs(groups, self.trace)
         window = report["blocks"][0]["transition_disruption"][0]
@@ -332,8 +389,7 @@ class PlacementComparisonTests(unittest.TestCase):
         metadata = json.loads(path.read_text())
         metadata["resource_samples"] = [
             {"at": second, "coverage_available": True,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 25 if second < 720 else 75,
-                      "memory_used_bytes": second}]} for second in range(1080)
+             "gpu": self.gpu_pair(25 if second < 720 else 75, second)} for second in range(1080)
         ]
         path.write_text(json.dumps(metadata))
         report = compare_runs(groups, self.trace)
@@ -377,15 +433,10 @@ class PlacementComparisonTests(unittest.TestCase):
                                     "started_at_s": 40, "finished_at_s": 43,
                                     "committed_at_s": 42, "status": "succeeded"}]
         metadata["resource_samples"] = [
-            {"at": 0, "coverage_available": True,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 25,
-                      "memory_used_bytes": 100, "telemetry": "available"}]},
+            {"at": 0, "coverage_available": True, "gpu": self.gpu_pair(25, 100)},
             {"at": 1, "coverage_available": False,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": None,
-                      "memory_used_bytes": None, "telemetry": "unavailable"}]},
-            {"at": 901, "coverage_available": True,
-             "gpu": [{"physical_gpu_uuid": "GPU-a", "utilization_percent": 99,
-                      "memory_used_bytes": 200, "telemetry": "available"}]},
+             "gpu": self.gpu_pair(None, None, "unavailable")},
+            {"at": 901, "coverage_available": True, "gpu": self.gpu_pair(99, 200)},
         ]
         meta_path.write_text(json.dumps(metadata))
         (path.parent / "events.json").write_text(json.dumps([

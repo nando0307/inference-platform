@@ -113,8 +113,10 @@ first streamed text, client scheduling delay, queue wait, within-10-second-SLO
 completion counts and goodput per active-window second, active-window output
 token rate, drain completions, transition timing, and GPU coverage/distributions
 for active traffic [0, 720) seconds, with drain [720, 900) telemetry reported
-separately. Result identities and measured fields must be valid against the
-supplied trace for comparison eligibility. Failed warmup status and server request
+separately. An available sample needs valid measurements from both identified
+GPUs. Result identities and measured fields must match the supplied trace for
+comparison eligibility; latency and offset consistency permits two milliseconds
+for adjacent clock reads and serialization precision. Failed warmup status and server request
 identity are persisted privately as each warmup finishes. Routable replica time uses recorded readiness, drain and
 commit events; incomplete event coverage makes the comparison ineligible.
 Transition disruption counts requests whose execution overlaps an operation and
