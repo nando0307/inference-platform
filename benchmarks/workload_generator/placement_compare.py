@@ -274,13 +274,31 @@ def compare_runs(groups, trace_meta):
             adaptive_rows = loaded["adaptive"][index][0]
             for operation in adaptive_meta.get("operations", []):
                 start, end = operation.get("started_at_s"), operation.get("finished_at_s")
-                if not all(isinstance(value, (int, float)) for value in (start, end)) or end < start:
+                if (not all(type(value) in (int, float) and math.isfinite(value)
+                            for value in (start, end)) or end < start):
                     continue
                 def operation_window(rows):
-                    selected = [row for row in rows if isinstance(row.get("actual_submit_offset_s"), (int, float))
-                                and start <= row["actual_submit_offset_s"] <= end]
+                    selected = []
+                    possible_overlap = 0
+                    for row in rows:
+                        submitted = row.get("actual_submit_offset_s")
+                        if type(submitted) not in (int, float) or not math.isfinite(submitted) or submitted > end:
+                            continue
+                        finished = row.get("completion_offset_s")
+                        known_finish = (type(finished) in (int, float) and math.isfinite(finished)
+                                        and finished >= submitted)
+                        if submitted >= start or known_finish and finished >= start:
+                            selected.append(row)
+                        elif not known_finish:
+                            possible_overlap += 1
                     completed = [row for row in selected if row.get("status") == SUCCESS]
                     return {"requests": len(selected),
+                            "missing_completion_time": sum(
+                                type(row.get("completion_offset_s")) not in (int, float)
+                                or not math.isfinite(row["completion_offset_s"])
+                                or row["completion_offset_s"] < row["actual_submit_offset_s"]
+                                for row in selected),
+                            "possible_overlap_missing_completion_time": possible_overlap,
                             "outcomes": {status: sum(row.get("status") == status for row in selected)
                                          for status in ("success", "error", "timeout", "rejected", "canceled", "not_submitted")},
                             "completion_latency_ms": _metric(completed, "completion_ms")}

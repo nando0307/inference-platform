@@ -112,8 +112,10 @@ completion counts and goodput per active-window second, active-window output
 token rate, drain completions, transition timing, and GPU telemetry sampled in
 [0, 900) seconds. Routable replica time uses recorded readiness, drain and
 commit events; incomplete event coverage makes the comparison ineligible.
-Percentiles include sample counts. Missing telemetry
-and timings remain unavailable. Differences are descriptive per matched block;
+Transition disruption counts requests whose execution overlaps an operation and
+reports uncertain overlap separately when completion time is missing. Percentiles
+include sample counts. Missing telemetry and timings remain unavailable.
+Differences are descriptive per matched block;
 the report neither declares a winner nor treats requests as independent
 replicates.
 

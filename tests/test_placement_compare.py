@@ -196,6 +196,53 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertEqual(restored["blocks"][0]["routable_replica_seconds"]["adaptive"]
                          ["small_1_routable_seconds"], 640)
 
+    def test_transition_disruption_counts_overlap_and_exposes_missing_end_times(self):
+        groups = self.make_groups()
+        adaptive_meta = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(adaptive_meta.read_text())
+        metadata["operations"] = [{"operation_id": "op-1", "source": "D", "target": "B",
+                                    "status": "succeeded", "started_at_s": 30,
+                                    "finished_at_s": 40, "committed_at_s": 35}]
+        adaptive_meta.write_text(json.dumps(metadata))
+        for policy in groups:
+            path = groups[policy][0]
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0].update(actual_submit_offset_s=29, completion_offset_s=45)
+            rows[1].update(actual_submit_offset_s=28, completion_offset_s=None,
+                           status="timeout", completion_ms=None)
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report = compare_runs(groups, self.trace)
+        window = report["blocks"][0]["transition_disruption"][0]
+        for policy in ("adaptive", "static_d", "static_b"):
+            self.assertEqual(window[policy]["requests"], 1)
+            self.assertEqual(window[policy]["outcomes"]["success"], 1)
+            self.assertEqual(window[policy]["possible_overlap_missing_completion_time"], 1)
+            self.assertEqual(window[policy]["missing_completion_time"], 0)
+
+        for policy in groups:
+            path = groups[policy][0]
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[1]["completion_offset_s"] = 28.5
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        window = compare_runs(groups, self.trace)["blocks"][0]["transition_disruption"][0]
+        for policy in ("adaptive", "static_d", "static_b"):
+            self.assertEqual(window[policy]["requests"], 1)
+            self.assertEqual(window[policy]["possible_overlap_missing_completion_time"], 0)
+
+        for policy in groups:
+            path = groups[policy][0]
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[1]["actual_submit_offset_s"] = 35
+            rows[1]["completion_offset_s"] = None
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report = compare_runs(groups, self.trace)
+        window = report["blocks"][0]["transition_disruption"][0]
+        for policy in ("adaptive", "static_d", "static_b"):
+            self.assertEqual(window[policy]["requests"], 2)
+            self.assertEqual(window[policy]["outcomes"]["timeout"], 1)
+            self.assertEqual(window[policy]["possible_overlap_missing_completion_time"], 0)
+            self.assertEqual(window[policy]["missing_completion_time"], 1)
+
     def test_gpu_coverage_excludes_extra_drain_samples(self):
         groups = self.make_groups()
         path = groups["adaptive"][0].with_suffix(".run.json")
