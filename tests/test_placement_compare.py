@@ -248,6 +248,40 @@ class PlacementComparisonTests(unittest.TestCase):
                 self.assertEqual(telemetry["coverage_fraction"], 0)
                 self.assertEqual(telemetry["gpus"], {})
 
+    def test_gpu_coverage_and_distributions_share_available_device_evidence(self):
+        for at in (0, 721):
+            for devices in (self.gpu_pair(25, 100),
+                            [{**self.gpu_pair(25, 100)[0], "telemetry": "unavailable"},
+                             self.gpu_pair(25, 100)[1]]):
+                with self.subTest(at=at, devices=devices):
+                    groups = self.make_groups()
+                    path = groups["adaptive"][0].with_suffix(".run.json")
+                    metadata = json.loads(path.read_text())
+                    metadata["resource_samples"] = [{"at": at, "coverage_available": False,
+                                                     "gpu": devices}]
+                    path.write_text(json.dumps(metadata))
+                    report = compare_runs(groups, self.trace)
+                    self.assertFalse(report["comparison_eligible"])
+                    self.assertTrue(any("invalid resource telemetry" in reason
+                                        for reason in report["eligibility_reasons"]))
+                    telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
+                    self.assertEqual(telemetry["gpus"], {})
+                    self.assertEqual(telemetry["drain"]["gpus"], {})
+
+        groups = self.make_groups()
+        path = groups["adaptive"][0].with_suffix(".run.json")
+        metadata = json.loads(path.read_text())
+        metadata["resource_samples"] = [{"at": 0, "coverage_available": False,
+                                         "gpu": [self.gpu_pair(25, 100)[0],
+                                                 self.gpu_pair(None, None, "unavailable")[1]]}]
+        path.write_text(json.dumps(metadata))
+        report = compare_runs(groups, self.trace)
+        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
+        self.assertEqual(telemetry["coverage_fraction"], 0)
+        self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["p50"], 25)
+        self.assertNotIn("GPU-b", telemetry["gpus"])
+
     def test_invalid_gpu_sample_is_diagnostic_not_counted(self):
         groups = self.make_groups()
         path = groups["adaptive"][0].with_suffix(".run.json")

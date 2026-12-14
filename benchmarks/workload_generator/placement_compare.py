@@ -50,7 +50,7 @@ def _resource_summary(metadata, start=0, end=720):
     for sample in samples:
         for device in sample.get("devices", sample.get("gpu", [])):
             identity = device.get("physical_gpu_uuid")
-            if identity is None:
+            if identity is None or device.get("telemetry") != "available":
                 continue
             row = by_gpu.setdefault(identity, {"utilization": [], "memory_used_bytes": []})
             if device.get("utilization_percent") is not None:
@@ -270,25 +270,30 @@ def _valid_resource_samples(samples, hardware):
         devices = sample.get("devices", sample.get("gpu", []))
         if not isinstance(devices, list) or type(sample.get("coverage_available")) is not bool:
             return False
-        if sample["coverage_available"] and (len(expected) != 2 or len(identified) != 2
-                or len(devices) != 2 or not all(isinstance(device, dict) for device in devices)
-                or any(not isinstance(device.get("physical_gpu_uuid"), str) for device in devices)
-                or {device["physical_gpu_uuid"] for device in devices} != expected
-                or any(device.get("telemetry") != "available" or
-                       not _finite_nonnegative(device.get("utilization_percent")) or
-                       not _finite_nonnegative(device.get("memory_used_bytes"))
-                       for device in devices)):
-            return False
+        identities = []
         for device in devices:
-            if not isinstance(device, dict):
+            if (not isinstance(device, dict)
+                    or not isinstance(device.get("physical_gpu_uuid"), str)
+                    or device["physical_gpu_uuid"] not in expected):
                 return False
-            if device.get("physical_gpu_uuid") is not None and not isinstance(device["physical_gpu_uuid"], str):
+            identities.append(device["physical_gpu_uuid"])
+            utilization = device.get("utilization_percent")
+            memory = device.get("memory_used_bytes")
+            if (utilization is not None and (not _finite_nonnegative(utilization) or utilization > 100)
+                    or memory is not None and not _finite_nonnegative(memory)):
                 return False
-            for field in ("utilization_percent", "memory_used_bytes"):
-                value = device.get(field)
-                if value is not None and (not _finite_nonnegative(value)
-                                          or field == "utilization_percent" and value > 100):
+            if device.get("telemetry") == "available":
+                if utilization is None or memory is None:
                     return False
+            elif device.get("telemetry") != "unavailable" or utilization is not None or memory is not None:
+                return False
+        if len(identities) != len(set(identities)):
+            return False
+        available = (len(expected) == len(identified) == len(devices) == 2
+                     and set(identities) == expected
+                     and all(device.get("telemetry") == "available" for device in devices))
+        if sample["coverage_available"] != available:
+            return False
     return True
 
 
