@@ -1,0 +1,99 @@
+"""Oracles: the fixed D/B benchmark's ten-second hysteresis contract."""
+
+import unittest
+
+from benchmarks.placement_policy import Observation, QueuePolicy
+
+
+def observation(at, placement="D", queued=1, active=2, healthy=True):
+    members = frozenset({"small-0", "large-0"} | ({"small-1"} if placement == "B" else set()))
+    return Observation(at, placement, members, healthy, active, queued,
+                       tuple((key, 0) for key in sorted(members)))
+
+
+class QueuePolicyTests(unittest.TestCase):
+    def feed(self, policy, start, end, **kwargs):
+        return [d for t in range(start, end + 1)
+                if (d := policy.observe(observation(t, **kwargs))) is not None]
+
+    def test_pressure_requires_three_complete_windows(self):
+        policy = QueuePolicy()
+        decisions = self.feed(policy, 0, 30)
+        self.assertEqual([d.at for d in decisions if d.action == "transition"], [30])
+        self.assertEqual(decisions[-1].target, "B")
+        self.assertTrue(policy.pending)
+        self.assertTrue(all(d.action == "hold" for d in self.feed(policy, 31, 60)))
+
+    def test_six_low_windows_and_residence_from_commit(self):
+        policy = QueuePolicy()
+        self.feed(policy, 0, 30)
+        policy.settled(40, succeeded=True)
+        decisions = self.feed(policy, 41, 140, placement="B", queued=0, active=1)
+        transitions = [d for d in decisions if d.action == "transition"]
+        self.assertEqual([d.at for d in transitions], [130])
+        self.assertEqual(transitions[0].target, "D")
+
+    def test_missing_sample_resets_pressure(self):
+        policy = QueuePolicy()
+        self.feed(policy, 0, 19)
+        self.feed(policy, 21, 40)
+        self.assertFalse(policy.pending)
+        self.assertEqual(self.feed(policy, 41, 60)[-1].target, "B")
+
+    def test_unhealthy_observation_invalidates_window(self):
+        policy = QueuePolicy()
+        self.feed(policy, 0, 19)
+        policy.observe(observation(20, healthy=False))
+        self.assertFalse(any(d.action == "transition" for d in self.feed(policy, 21, 50)))
+
+    def test_failure_disables_further_attempts(self):
+        policy = QueuePolicy()
+        self.feed(policy, 0, 30)
+        policy.settled(40, succeeded=False)
+        self.assertTrue(all(d.action == "hold" for d in self.feed(policy, 41, 100)))
+        self.assertEqual(policy.attempts, 1)
+
+    def test_late_pressure_cannot_start_operation(self):
+        policy = QueuePolicy(active_end=440)
+        decisions = self.feed(policy, 0, 40)
+        self.assertEqual(decisions[2].reason, "insufficient_operation_budget")
+        self.assertEqual(policy.attempts, 0)
+
+    def test_non_monotonic_time_rejected(self):
+        policy = QueuePolicy()
+        policy.observe(observation(0))
+        with self.assertRaises(ValueError):
+            policy.observe(observation(0))
+
+    def test_traffic_boundary_freezes_controller(self):
+        policy = QueuePolicy(active_end=30)
+        self.assertEqual(self.feed(policy, 0, 30)[-1].reason, "active_window_ended")
+
+    def test_pressure_sample_threshold_is_inclusive(self):
+        policy = QueuePolicy()
+        decisions = []
+        for at in range(31):
+            decision = policy.observe(observation(at, queued=int(at % 10 < 5)))
+            if decision:
+                decisions.append(decision)
+        self.assertEqual(decisions[-1].target, "B")
+        below = QueuePolicy()
+        for at in range(61):
+            below.observe(observation(at, queued=int(at % 10 < 4)))
+        self.assertEqual(below.attempts, 0)
+
+    def test_attempt_limit_is_not_reset_by_success(self):
+        policy = QueuePolicy(active_end=10000)
+        for at in range(1000):
+            decision = policy.observe(observation(at))
+            if decision and decision.action == "transition":
+                policy.settled(at, succeeded=True)
+        self.assertEqual(policy.attempts, 4)
+
+    def test_unexpected_membership_cannot_trigger(self):
+        from dataclasses import replace
+        policy = QueuePolicy()
+        for at in range(61):
+            row = replace(observation(at), members=frozenset({"small-0"}))
+            policy.observe(row)
+        self.assertEqual(policy.attempts, 0)
