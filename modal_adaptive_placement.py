@@ -1,5 +1,6 @@
 """Explicitly approved matched static-D/static-B/adaptive placement benchmark."""
 
+import csv
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -27,6 +28,21 @@ PROJECT_ROOT = Path("/root/inference-platform")
 ORDER = (("static-d", 1), ("static-b", 1), ("adaptive", 1),
          ("static-b", 2), ("adaptive", 2), ("static-d", 2),
          ("adaptive", 3), ("static-d", 3), ("static-b", 3))
+
+
+def _gpu_compute_processes():
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True)
+        processes = []
+        for row in csv.reader(completed.stdout.splitlines()):
+            if len(row) != 2 or int(row[0].strip()) <= 0 or not row[1].strip():
+                raise ValueError("invalid GPU process row")
+            processes.append({"pid": int(row[0].strip()), "gpu_uuid": row[1].strip()})
+        return {"status": "available", "processes": processes}
+    except (OSError, subprocess.SubprocessError, ValueError, csv.Error) as error:
+        return {"status": "unavailable", "processes": None, "error_code": type(error).__name__}
 
 
 def _sha(data):
@@ -155,6 +171,10 @@ def run_comparison(source_commit, source_bundle_sha256):
             except subprocess.TimeoutExpired:
                 arm.update(status="incomplete", error_code="arm_deadline_exceeded")
                 summary["incomplete_reason"] = "arm_deadline_exceeded"
+            arm["gpu_cleanup_observation"] = _gpu_compute_processes()
+            if arm["gpu_cleanup_observation"]["status"] != "available" or arm["gpu_cleanup_observation"]["processes"]:
+                arm["status"] = "incomplete"
+                summary["incomplete_reason"] = "gpu_cleanup_unproven"
             arm["finished_at"] = datetime.now(timezone.utc).isoformat()
             summary["sequence"].append(arm)
             _atomic_json(run_dir / "summary-v1.json", summary)

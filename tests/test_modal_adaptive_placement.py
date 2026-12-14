@@ -1,8 +1,10 @@
 """CPU-only tests for the approval gate and pinned Modal resource definition."""
 
 import importlib.util
+import json
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -80,6 +82,69 @@ class ModalAdaptivePlacementTests(unittest.TestCase):
             self.runner.main(preflight=True)
         cache.assert_called_once_with()
         self.runner.static._gpu_snapshot.assert_not_called()
+
+    def test_gpu_cleanup_observation_fails_closed(self):
+        with patch.object(self.runner.subprocess, "run", return_value=types.SimpleNamespace(
+                stdout="987, GPU-fixture\n")):
+            self.assertEqual(self.runner._gpu_compute_processes(), {
+                "status": "available", "processes": [{"pid": 987, "gpu_uuid": "GPU-fixture"}]})
+        with patch.object(self.runner.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(self.runner._gpu_compute_processes()["status"], "unavailable")
+        with patch.object(self.runner.subprocess, "run", return_value=types.SimpleNamespace(stdout="")):
+            self.assertEqual(self.runner._gpu_compute_processes(), {"status": "available", "processes": []})
+
+    def test_nonempty_gpu_processes_stop_before_next_arm(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temporary:
+            root = Path(temporary)
+            scenario = types.SimpleNamespace(prompt_corpus_id="fixture")
+            trace_meta = {"models": {"small": {"revision": "pinned"}}, "trace_id": "fixture"}
+            config = types.SimpleNamespace(policy="least-inflight")
+            self.runner.static._gpu_snapshot.return_value = (
+                [{"name": "Tesla T4"}, {"name": "Tesla T4"}], {})
+            def render_config(source, target, devices):
+                target.write_text("fixture")
+                return config, "digest"
+            self.runner.static.render_config.side_effect = render_config
+            self.runner.RESULT_VOLUME = types.SimpleNamespace(commit=Mock())
+            workload_config = types.ModuleType("benchmarks.workload_generator.config")
+            workload_config.load_scenario = lambda _: scenario
+            prompts = types.ModuleType("benchmarks.workload_generator.prompts")
+            prompts.PromptProvider = lambda **_: object()
+            prompts.load_tokenizers = lambda: {}
+            trace = types.ModuleType("benchmarks.workload_generator.trace")
+            trace.generate_trace = lambda *args, **kwargs: []
+            trace.metadata = lambda *args: trace_meta
+            def write_trace(records, meta, path):
+                path.write_text("")
+                path.with_suffix(".meta.json").write_text(json.dumps(meta))
+            trace.write_trace = write_trace
+            compare = types.ModuleType("benchmarks.workload_generator.placement_compare")
+            compare.compare_runs = Mock()
+            cache = types.ModuleType("modal_hf_cache")
+            cache.MODELS = {"small": "pinned"}
+            def run_command(command, **kwargs):
+                arm_dir = root / Path(command[command.index("--output") + 1]).relative_to(root)
+                arm_dir.mkdir()
+                (arm_dir / "results.run.json").write_text(json.dumps({
+                    "complete": True, "cleanup_proven": True}))
+                return types.SimpleNamespace(returncode=0)
+            modules = {"benchmarks.workload_generator.config": workload_config,
+                       "benchmarks.workload_generator.prompts": prompts,
+                       "benchmarks.workload_generator.trace": trace,
+                       "benchmarks.workload_generator.placement_compare": compare,
+                       "modal_hf_cache": cache}
+            with patch.dict(sys.modules, modules), patch.object(self.runner, "RUN_ROOT", root), \
+                 patch.object(self.runner.subprocess, "run", side_effect=run_command) as invoked, \
+                 patch.object(self.runner, "_gpu_compute_processes", return_value={
+                     "status": "available", "processes": [{"pid": 987, "gpu_uuid": "GPU-fixture"}]}):
+                result = self.runner.run_comparison("commit", "bundle")
+            self.assertEqual(invoked.call_count, 1)
+            self.assertEqual(result["arms_completed"], 0)
+            self.assertEqual(result["status"], "incomplete")
+            summary = json.loads(next(root.glob("*/summary-v1.json")).read_text())
+            self.assertEqual(summary["sequence"][0]["gpu_cleanup_observation"]["processes"][0]["pid"], 987)
+            self.assertEqual(summary["incomplete_reason"], "gpu_cleanup_unproven")
+            compare.compare_runs.assert_not_called()
 
     def test_wrong_approval_never_invokes_gpu_function(self):
         with patch("subprocess.check_output", side_effect=["", "source-commit"]), \

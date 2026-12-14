@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from fastapi import FastAPI
+
 from benchmarks.adaptive_placement_runner import run_arm
 from src.serving_config import load_config
 from src.vllm_engine import HIGH_MODEL, LOW_MODEL
@@ -88,7 +90,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         config_b_path=config_paths["B"], policy="static-d", block=1,
                         output=output, engine_factory=factory,
                         resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
-                        time_scale=1, max_inflight=4, max_connections=4, drain_timeout_s=3)
+                        max_inflight=4, max_connections=4, drain_timeout_s=3)
                 self.assertTrue(result["complete"])
                 rows = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 2)
@@ -97,6 +99,49 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 run_meta = json.loads((output / "results.run.json").read_text())
                 self.assertTrue(run_meta["cleanup_proven"])
                 self.assertEqual(run_meta["policy"], "static-d")
+
+                class FailedController:
+                    def __init__(self, *args, **kwargs):
+                        self.failure = {"status": "rejected", "reason_code": "source_not_fresh"}
+                        self.operations = [self.failure]
+                        self.decisions = []
+                        self.resource_samples = []
+                        self.task = None
+
+                    def start(self):
+                        pass
+
+                    async def close(self):
+                        pass
+
+                with patch("src.live_placement_adapter.sys.platform", "linux"), \
+                     patch("benchmarks.adaptive_placement_runner.AdaptiveController", FailedController):
+                    rejected = await run_arm(
+                        trace_path=trace, config_d_path=config_paths["D"],
+                        config_b_path=config_paths["B"], policy="adaptive", block=1,
+                        output=root / "rejected", engine_factory=factory,
+                        resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
+                        max_inflight=4, max_connections=4, drain_timeout_s=3)
+                self.assertFalse(rejected["complete"])
+                rejected_meta = json.loads((root / "rejected/results.run.json").read_text())
+                self.assertTrue(rejected_meta["cleanup_proven"])
+                self.assertEqual(rejected_meta["incomplete_reason"], "controller_operation_failed")
+
+                failed_app = FastAPI()
+                def fail_startup():
+                    raise RuntimeError("fixture_startup_failed")
+                failed_app.add_event_handler("startup", fail_startup)
+                with patch("benchmarks.adaptive_placement_runner.create_app", return_value=failed_app):
+                    with self.assertRaises(RuntimeError):
+                        await run_arm(
+                            trace_path=trace, config_d_path=config_paths["D"],
+                            config_b_path=config_paths["B"], policy="static-d", block=1,
+                            output=root / "startup-failed", engine_factory=factory,
+                            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"})
+                startup_meta = json.loads((root / "startup-failed/results.run.json").read_text())
+                self.assertFalse(startup_meta["cleanup_proven"])
+                self.assertIsNone(startup_meta["cleanup"]["worker_states"])
+                self.assertTrue((root / "startup-failed/events.json").exists())
                 for process in CpuEngine.fixture_owned_processes:
                     self.assertIsNotNone(process.poll())
                     with self.assertRaises(ProcessLookupError):

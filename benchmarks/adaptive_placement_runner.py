@@ -66,7 +66,7 @@ def _versions():
 
 async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, output,
                   source_commit=None, runtime_manifest_path=None, engine_factory=None,
-                  resource_probe=None, time_scale=1.0, max_inflight=64, max_connections=64,
+                  resource_probe=None, max_inflight=64, max_connections=64,
                   drain_timeout_s=180):
     if policy not in {"static-d", "static-b", "adaptive"} or block not in (1, 2, 3):
         raise ValueError("Invalid placement policy or block number.")
@@ -134,7 +134,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         "config_d_sha256": _sha(raw_d), "config_b_sha256": _sha(raw_b),
         "declared_model_revisions": trace_meta.get("models"),
         "runtime_versions": _versions(), "replay_settings": {
-            "time_scale": time_scale, "max_inflight": max_inflight,
+            "time_scale": 1.0, "max_inflight": max_inflight,
             "max_connections": max_connections, "drain_timeout_s": drain_timeout_s,
             "duration_s": trace_meta["duration_s"],
         },
@@ -242,7 +242,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
 
         results = await replay_trace(records, f"http://127.0.0.1:{port}", auth_token=token,
                                      max_inflight=max_inflight, max_connections=max_connections,
-                                     time_scale=time_scale, drain_timeout_s=drain_timeout_s,
+                                     time_scale=1.0, drain_timeout_s=drain_timeout_s,
                                      duration_s=trace_meta["duration_s"], on_result=on_result,
                                      on_start=replay_started)
         resource_stop.set()
@@ -279,7 +279,9 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                                  and not any(row.get("status") == "not_submitted" for row in results)
                                  and not run_meta.get("controller_failure"))
         run_meta["client_limited"] = summarize_results(results, intended_count=len(records))["limited_by_client"]
-        run_meta["incomplete_reason"] = None if run_meta["complete"] else "missing_or_not_submitted_results"
+        run_meta["incomplete_reason"] = (None if run_meta["complete"] else
+                                         "controller_operation_failed" if run_meta.get("controller_failure") else
+                                         "missing_or_not_submitted_results")
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
     except BaseException as error:
         run_meta["error_code"] = type(error).__name__
@@ -304,6 +306,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             except (TimeoutError, Exception):
                 server_task.cancel()
                 await asyncio.gather(server_task, return_exceptions=True)
+            listener.close()
             cleanup = {
                 "gateway_terminated": server_task.done(),
                 "manager_shutdown_incomplete": getattr(manager, "shutdown_incomplete", True),
@@ -357,14 +360,12 @@ def main(argv=None):
     parser.add_argument("--output", required=True)
     parser.add_argument("--source-commit")
     parser.add_argument("--runtime-manifest")
-    parser.add_argument("--time-scale", type=float, default=1.0)
     args = parser.parse_args(argv)
     result = asyncio.run(run_arm(trace_path=args.trace, config_d_path=args.config_d,
                                  config_b_path=args.config_b, policy=args.policy,
                                  block=args.block, output=args.output,
                                  source_commit=args.source_commit,
-                                 runtime_manifest_path=args.runtime_manifest,
-                                 time_scale=args.time_scale))
+                                 runtime_manifest_path=args.runtime_manifest))
     print(json.dumps(result, sort_keys=True))
     return 0 if result["complete"] else 2
 
