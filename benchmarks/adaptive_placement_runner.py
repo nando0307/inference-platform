@@ -67,7 +67,7 @@ def _versions():
 async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, output,
                   source_commit=None, runtime_manifest_path=None, engine_factory=None,
                   resource_probe=None, time_scale=1.0, max_inflight=64, max_connections=64,
-                  drain_timeout_s=180, controller_profile=None, controller_active_end=720):
+                  drain_timeout_s=180):
     if policy not in {"static-d", "static-b", "adaptive"} or block not in (1, 2, 3):
         raise ValueError("Invalid placement policy or block number.")
     records = read_trace(trace_path)
@@ -224,8 +224,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             if policy == "adaptive":
                 controller = AdaptiveController(manager, app.state.placement_adapter, executor,
                                                 experiment_id=experiment_id, block=block,
-                                                origin=origin, active_end=controller_active_end,
-                                                profile=controller_profile)
+                                                origin=origin)
                 controller.start()
             else:
                 resource_task = asyncio.create_task(sample_static_resources(origin),
@@ -276,8 +275,9 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             "provenance": "Modal CUDA ordinal mapping and nvidia-smi" if runtime_manifest_path else "unavailable",
         }
         run_meta["final_metrics"] = post_snapshot
-        run_meta["complete"] = len(results) == len(records) and not any(
-            row.get("status") == "not_submitted" for row in results)
+        run_meta["complete"] = (len(results) == len(records)
+                                 and not any(row.get("status") == "not_submitted" for row in results)
+                                 and not run_meta.get("controller_failure"))
         run_meta["client_limited"] = summarize_results(results, intended_count=len(records))["limited_by_client"]
         run_meta["incomplete_reason"] = None if run_meta["complete"] else "missing_or_not_submitted_results"
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
@@ -319,7 +319,9 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             cleanup["complete"] = bool(
                 cleanup["gateway_terminated"] and not cleanup["manager_shutdown_incomplete"]
                 and cleanup["lifecycle_lock_released"]
+                and cleanup["worker_states"] is not None
                 and all(state == "stopped" for state in cleanup["worker_states"].values())
+                and cleanup["worker_processes_alive"] is not None
                 and not any(cleanup["worker_processes_alive"].values())
                 and cleanup["lifecycle_pins"] == 0 and not cleanup["quarantined_workers"]
             )
@@ -333,7 +335,6 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                 run_meta["incomplete_reason"] = "gateway_cleanup_unproven"
             _write_json(output / "events.json", events)
             write_results(results, output / "results.jsonl", intended_count=len(records), run_metadata=run_meta)
-            _write_json(output / "run.json", run_meta)
         finally:
             for key, value in prior_environment.items():
                 if value is None:

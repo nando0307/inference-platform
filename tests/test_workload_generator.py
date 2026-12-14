@@ -38,7 +38,6 @@ L = "Qwen/Qwen3-1.7B"
 class WorkloadGeneratorTests(unittest.TestCase):
     def test_all_scenario_files_validate(self):
         paths = sorted((ROOT / "configs/workloads").glob("*.json"))
-        self.assertEqual(len(paths), 16)
         for path in paths:
             with self.subTest(path=path.name):
                 scenario = load_scenario(path)

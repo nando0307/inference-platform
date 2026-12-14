@@ -78,12 +78,6 @@ class QueuePolicy:
             raise ValueError("Observation timestamps must be finite and increasing")
         self.last_at = row.at
         window = int(row.at // p.window_seconds)
-        result = None
-        if window > self.window:
-            result = self._evaluate(window * p.window_seconds,
-                                    contiguous=window == self.window + 1)
-            self.samples.clear()
-            self.window = window
         expected = {"small-0", "large-0"} | ({"small-1"} if row.placement == "B" else set())
         valid = (row.placement in {"D", "B"} and row.members == expected
                  and row.healthy and type(row.small_active) is int and row.small_active >= 0
@@ -93,6 +87,16 @@ class QueuePolicy:
             self.streak = 0
             self.samples.clear()
         self.identity = identity
+        result = None
+        if window > self.window:
+            if valid:
+                result = self._evaluate(window * p.window_seconds,
+                                        contiguous=window == self.window + 1)
+            else:
+                self.streak = 0
+                self.candidate = None
+            self.samples.clear()
+            self.window = window
         slot = int(row.at % p.window_seconds)
         if slot in self.samples:
             valid = False

@@ -40,6 +40,13 @@ class QueuePolicyTests(unittest.TestCase):
         self.assertFalse(policy.pending)
         self.assertEqual(self.feed(policy, 41, 60)[-1].target, "B")
 
+    def test_unhealthy_boundary_sample_fences_completed_pressure_windows(self):
+        policy = QueuePolicy()
+        self.feed(policy, 0, 29)
+        decision = policy.observe(observation(30, healthy=False))
+        self.assertIsNone(decision)
+        self.assertFalse(policy.pending)
+
     def test_unhealthy_observation_invalidates_window(self):
         policy = QueuePolicy()
         self.feed(policy, 0, 19)
