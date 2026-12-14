@@ -139,10 +139,18 @@ class ModalAdaptivePlacementTests(unittest.TestCase):
                  patch.object(self.runner, "_gpu_compute_processes", return_value={
                      "status": "available", "processes": [{"pid": 987, "gpu_uuid": "GPU-fixture"}]}):
                 result = self.runner.run_comparison("commit", "bundle")
-            self.assertEqual(invoked.call_count, 1)
+                self.assertEqual(invoked.call_count, 1)
+                self.runner.RESULT_VOLUME.commit.side_effect = OSError("volume commit failed")
+                with self.assertRaises(OSError):
+                    self.runner.run_comparison("commit", "bundle")
+            self.assertEqual(invoked.call_count, 2)
             self.assertEqual(result["arms_completed"], 0)
             self.assertEqual(result["status"], "incomplete")
-            summary = json.loads(next(root.glob("*/summary-v1.json")).read_text())
+            summary = json.loads((root / result["run_id"] / "summary-v1.json").read_text())
+            self.assertEqual(summary["evidence_commit"], "committed")
+            failed_path = next(path for path in root.glob("*/summary-v1.json")
+                               if path.parent.name != result["run_id"])
+            self.assertEqual(json.loads(failed_path.read_text())["evidence_commit"], "failed")
             self.assertEqual(summary["sequence"][0]["gpu_cleanup_observation"]["processes"][0]["pid"], 987)
             self.assertEqual(summary["incomplete_reason"], "gpu_cleanup_unproven")
             compare.compare_runs.assert_not_called()

@@ -66,8 +66,7 @@ def _versions():
 
 async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, output,
                   source_commit=None, runtime_manifest_path=None, engine_factory=None,
-                  resource_probe=None, max_inflight=64, max_connections=64,
-                  drain_timeout_s=180):
+                  resource_probe=None, max_inflight=64, max_connections=64):
     if policy not in {"static-d", "static-b", "adaptive"} or block not in (1, 2, 3):
         raise ValueError("Invalid placement policy or block number.")
     records = read_trace(trace_path)
@@ -143,7 +142,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         "declared_model_revisions": trace_meta.get("models"),
         "runtime_versions": _versions(), "replay_settings": {
             "time_scale": 1.0, "max_inflight": max_inflight,
-            "max_connections": max_connections, "drain_timeout_s": drain_timeout_s,
+            "max_connections": max_connections, "drain_timeout_s": 0,
             "duration_s": trace_meta["duration_s"],
         },
         "source_commit": source_commit,
@@ -244,8 +243,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         async def sample_resources_and_layout(origin):
             loop = asyncio.get_running_loop()
             next_tick = loop.time()
-            end_at = origin + trace_meta["duration_s"] + drain_timeout_s
-            while not resource_stop.is_set() and loop.time() < end_at:
+            while not resource_stop.is_set():
                 if not layout_ok("replay_sample"):
                     return
                 if policy == "adaptive":
@@ -296,7 +294,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
         replay_task = asyncio.create_task(replay_trace(
             records, f"http://127.0.0.1:{port}", auth_token=token,
             max_inflight=max_inflight, max_connections=max_connections,
-            time_scale=1.0, drain_timeout_s=drain_timeout_s,
+            time_scale=1.0, drain_timeout_s=0,
             duration_s=trace_meta["duration_s"], on_result=on_result,
             on_start=replay_started))
         await asyncio.sleep(0)
@@ -346,14 +344,21 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
             "provenance": "Modal CUDA ordinal mapping and nvidia-smi" if runtime_manifest_path else "unavailable",
         }
         run_meta["final_metrics"] = post_snapshot
+        run_meta["trace_window_exhausted"] = any(
+            row.get("error_code") == "trace_window_exhausted"
+            or type(row.get("completion_offset_s")) in (int, float)
+            and row["completion_offset_s"] >= trace_meta["duration_s"]
+            for row in results)
         run_meta["complete"] = (len(results) == len(records)
                                  and not any(row.get("status") == "not_submitted" for row in results)
+                                 and not run_meta["trace_window_exhausted"]
                                  and not run_meta.get("controller_failure")
                                  and not run_meta.get("layout_health_failure"))
         run_meta["client_limited"] = summarize_results(results, intended_count=len(records))["limited_by_client"]
         run_meta["incomplete_reason"] = (None if run_meta["complete"] else
                                          "controller_operation_failed" if run_meta.get("controller_failure") else
                                          "layout_health_unproven" if run_meta.get("layout_health_failure") else
+                                         "trace_window_exhausted" if run_meta["trace_window_exhausted"] else
                                          "missing_or_not_submitted_results")
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
     except BaseException as error:

@@ -887,6 +887,24 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["status"], "success")
         self.assertIsNotNone(rows[0]["completion_offset_s"])
 
+    async def test_trace_window_cancels_unfinished_requests_at_boundary(self):
+        started = asyncio.Event()
+
+        async def handler(_request):
+            started.set()
+            await asyncio.Event().wait()
+
+        began = asyncio.get_running_loop().time()
+        rows = await replay_trace(
+            [self._record()], "http://gateway", duration_s=0.08, drain_timeout_s=0,
+            transport=httpx.MockTransport(handler))
+        self.assertTrue(started.is_set())
+        self.assertLess(asyncio.get_running_loop().time() - began, 0.5)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "canceled")
+        self.assertEqual(rows[0]["error_code"], "trace_window_exhausted")
+        self.assertIsNone(rows[0]["completion_offset_s"])
+
     async def test_replay_interruption_stops_inflight_request(self):
         started, canceled = asyncio.Event(), asyncio.Event()
         submitted = []

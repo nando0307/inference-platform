@@ -1,5 +1,6 @@
 """Tests for matched adaptive placement comparison and failure sensitivity."""
 
+import hashlib
 import json
 import stat
 import tempfile
@@ -19,6 +20,7 @@ class PlacementComparisonTests(unittest.TestCase):
             {"request_id": "r2", "phase_id": "drain", "model": "large", "stream": True},
         ]
         self.trace = {"trace_id": "trace-1", "records": self.records,
+                      "trace_sha256": "a", "trace_metadata_sha256": "b",
                       "phases": [{"id": "pressure"}, {"id": "drain"}],
                       "models": {"small": {}, "large": {}}}
         self.identity = {
@@ -65,6 +67,13 @@ class PlacementComparisonTests(unittest.TestCase):
         trace = self.root / "trace.jsonl"
         trace.write_text("".join(json.dumps(row) + "\n" for row in self.records))
         trace.with_suffix(".meta.json").write_text(json.dumps(self.trace))
+        for paths in groups.values():
+            for path in paths:
+                metadata_path = path.with_suffix(".run.json")
+                metadata = json.loads(metadata_path.read_text())
+                metadata["trace_sha256"] = hashlib.sha256(trace.read_bytes()).hexdigest()
+                metadata["trace_metadata_sha256"] = hashlib.sha256(trace.with_suffix(".meta.json").read_bytes()).hexdigest()
+                metadata_path.write_text(json.dumps(metadata))
         output = self.root / "comparison.json"
         output.write_text("old, public artifact")
         output.chmod(0o644)
@@ -83,6 +92,17 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertEqual(original.read_text(), "untouched")
         self.assertFalse(output.is_symlink())
         self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+        original_trace = trace.read_bytes()
+        trace.write_bytes(original_trace + b"\n")
+        self.assertEqual(main(args), 2)
+        self.assertTrue(any("trace_sha256" in reason for reason in
+                            json.loads(output.read_text())["eligibility_reasons"]))
+        trace.write_bytes(original_trace)
+        metadata_path = trace.with_suffix(".meta.json")
+        metadata_path.write_bytes(metadata_path.read_bytes() + b"\n")
+        self.assertEqual(main(args), 2)
+        self.assertTrue(any("trace_metadata_sha256" in reason for reason in
+                            json.loads(output.read_text())["eligibility_reasons"]))
 
     def test_nine_matched_arms_are_eligible_and_report_protocol_phase_model(self):
         report = compare_runs(self.make_groups(), self.trace)
@@ -123,6 +143,16 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertFalse(report["comparison_eligible"])
         self.assertTrue(any("client limited" in reason for reason in report["eligibility_reasons"]))
         self.assertTrue(any("trace_sha256" in reason for reason in report["eligibility_reasons"]))
+
+    def test_post_window_completion_is_ineligible_even_if_marked_complete(self):
+        groups = self.make_groups()
+        path = groups["adaptive"][0]
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[1]["completion_offset_s"] = 901
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        report = compare_runs(groups, self.trace)
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("trace window exceeded" in reason for reason in report["eligibility_reasons"]))
 
     def test_missing_samples_remain_unavailable(self):
         groups = self.make_groups()

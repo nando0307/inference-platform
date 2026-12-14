@@ -485,6 +485,14 @@ async def replay_trace(
             if on_result is not None:
                 on_result(result)
             return result
+        except asyncio.CancelledError:
+            task.cancel()
+            outcome = (await asyncio.gather(task, return_exceptions=True))[0]
+            if isinstance(outcome, dict):
+                if on_result is not None:
+                    on_result(outcome)
+                return outcome
+            raise
         finally:
             if not task.done():
                 task.cancel()
@@ -536,6 +544,10 @@ async def replay_trace(
                 for task in pending:
                     task.cancel()
                 completed = await asyncio.gather(*tasks, return_exceptions=True)
+                for task, result in zip(tasks, completed):
+                    if (task in pending and drain_timeout_s == 0 and duration_s is not None
+                            and isinstance(result, dict)):
+                        result["error_code"] = "trace_window_exhausted"
                 results.extend(result for result in completed if isinstance(result, dict))
                 if on_result is not None:
                     for result in completed:

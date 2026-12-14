@@ -75,7 +75,8 @@ The launcher generates one `adaptive_db_15min` trace with seed 42 and cached
 pinned tokenizers, then reuses the exact trace and D/B config bytes for all nine
 arms. Each arm runs one gateway at a time with three validated unmeasured
 warmups per model, then a full 900-second replay (720 seconds of offered
-traffic and 180 seconds of drain). Fixed sequence:
+traffic and 180 seconds of drain). Requests unfinished at second 900 are
+canceled and the arm is diagnostic, with no additional completion window. Fixed sequence:
 
 | Block | Arm order |
 |---|---|
@@ -94,7 +95,8 @@ prompts, generated output, bearer tokens, token arrays, or process command lines
 To compare an already collected trace and nine result files locally, use the
 separate command below. It preserves diagnostic reports for incomplete or
 client-limited runs and returns nonzero when the matched comparison is
-ineligible:
+ineligible. The supplied trace and metadata must match every arm's exact-byte
+SHA-256 digests:
 
 ```sh
 .venv/bin/python -m benchmarks.workload_generator.placement_compare \

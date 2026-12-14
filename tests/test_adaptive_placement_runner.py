@@ -81,8 +81,8 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 })
             trace.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
             meta = {"trace_schema_version": 1, "trace_id": "cpu-trace", "scenario_id": "cpu-fixture",
-                    "duration_s": 0.1, "phases": [{"id": "low_before", "start_s": 0, "end_s": 0.1, "rate_rps": 20}],
-                    "active_observation_end_s": 0.1, "request_count": 2,
+                    "duration_s": 0.5, "phases": [{"id": "low_before", "start_s": 0, "end_s": 0.5, "rate_rps": 20}],
+                    "active_observation_end_s": 0.5, "request_count": 2,
                     "models": {model: {"revision": revision} for model, revision in revisions.items()}}
             trace.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
             output = root / "arm"
@@ -93,7 +93,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         config_b_path=config_paths["B"], policy="static-d", block=1,
                         output=output, engine_factory=factory,
                         resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
-                        max_inflight=4, max_connections=4, drain_timeout_s=3)
+                        max_inflight=4, max_connections=4)
                 self.assertTrue(result["complete"])
                 rows = [json.loads(line) for line in (output / "results.jsonl").read_text().splitlines()]
                 self.assertEqual(len(rows), 2)
@@ -124,7 +124,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                         config_b_path=config_paths["B"], policy="adaptive", block=1,
                         output=root / "rejected", engine_factory=factory,
                         resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
-                        max_inflight=4, max_connections=4, drain_timeout_s=3)
+                        max_inflight=4, max_connections=4)
                 self.assertFalse(rejected["complete"])
                 rejected_meta = json.loads((root / "rejected/results.run.json").read_text())
                 self.assertTrue(rejected_meta["cleanup_proven"])
@@ -163,7 +163,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                             config_b_path=config_paths["B"], policy="adaptive", block=1,
                             output=root / "unsafe", engine_factory=factory,
                             resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
-                            max_inflight=4, max_connections=4, drain_timeout_s=3)
+                            max_inflight=4, max_connections=4)
                 self.assertLess(asyncio.get_running_loop().time() - started, 3)
                 unsafe = json.loads((root / "unsafe/results.run.json").read_text())
                 self.assertFalse(unsafe["complete"])
@@ -235,7 +235,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                                 config_b_path=config_paths["B"], policy="static-b", block=1,
                                 output=root / "replay-degraded", engine_factory=factory,
                                 resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
-                                max_inflight=4, max_connections=4, drain_timeout_s=3)
+                                max_inflight=4, max_connections=4)
                     replay_degraded = json.loads((root / "replay-degraded/results.run.json").read_text())
                     self.assertEqual(replay_degraded["incomplete_reason"], "layout_health_unproven")
                     self.assertFalse(replay_degraded["complete"])

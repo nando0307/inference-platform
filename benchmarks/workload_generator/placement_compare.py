@@ -1,6 +1,7 @@
 """Compare three matched blocks of static-D, static-B, and adaptive D/B runs."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -225,8 +226,15 @@ def compare_runs(groups, trace_meta):
                 reasons.append(f"{policy} block {block}: policy/block metadata mismatch")
             if meta.get("trace_id") != trace_meta.get("trace_id"):
                 reasons.append(f"{policy} block {block}: trace_id mismatch")
+            for field in ("trace_sha256", "trace_metadata_sha256"):
+                if not trace_meta.get(field) or meta.get(field) != trace_meta[field]:
+                    reasons.append(f"{policy} block {block}: {field} does not match supplied trace")
             if meta.get("complete") is not True:
                 reasons.append(f"{policy} block {block}: run incomplete")
+            if any(row.get("error_code") == "trace_window_exhausted" or
+                   row.get("status") == SUCCESS and type(row.get("completion_offset_s")) in (int, float)
+                   and row["completion_offset_s"] >= 900 for row in rows):
+                reasons.append(f"{policy} block {block}: trace window exceeded")
             if meta.get("client_limited") is True:
                 reasons.append(f"{policy} block {block}: replay client limited")
             for field in IDENTITY_FIELDS:
@@ -372,6 +380,8 @@ def main(argv=None):
     meta_path = trace_path.with_suffix(".meta.json")
     trace_meta = json.loads(meta_path.read_text(encoding="utf-8"))
     trace_meta["records"] = records
+    trace_meta["trace_sha256"] = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+    trace_meta["trace_metadata_sha256"] = hashlib.sha256(meta_path.read_bytes()).hexdigest()
     report = compare_runs({"static-d": args.static_d, "static-b": args.static_b,
                            "adaptive": args.adaptive}, trace_meta)
     output = Path(args.output)

@@ -108,6 +108,20 @@ def run_comparison(source_commit, source_bundle_sha256):
                "scenario": "adaptive_db_15min", "sequence": [], "hardware": None,
                "evidence_commit": "pending", "comparison": None}
     _private_json(run_dir / "summary-v1.json", summary)
+
+    def checkpoint():
+        summary["evidence_commit"] = "pending"
+        _atomic_json(run_dir / "summary-v1.json", summary)
+        try:
+            RESULT_VOLUME.commit()
+            summary["evidence_commit"] = "committed"
+            _atomic_json(run_dir / "summary-v1.json", summary)
+            RESULT_VOLUME.commit()
+        except BaseException:
+            summary["evidence_commit"] = "failed"
+            _atomic_json(run_dir / "summary-v1.json", summary)
+            raise
+
     try:
         cache = static._prepare_cache()
         devices, environment = static._gpu_snapshot(timeout=20)
@@ -177,14 +191,15 @@ def run_comparison(source_commit, source_bundle_sha256):
                 summary["incomplete_reason"] = "gpu_cleanup_unproven"
             arm["finished_at"] = datetime.now(timezone.utc).isoformat()
             summary["sequence"].append(arm)
-            _atomic_json(run_dir / "summary-v1.json", summary)
-            RESULT_VOLUME.commit()
+            checkpoint()
             if arm["status"] != "complete":
                 break
         if len(summary["sequence"]) == len(ORDER) and all(row["status"] == "complete" for row in summary["sequence"]):
             groups = {policy: [run_dir / f"{policy}-{block}" / "results.jsonl" for block in (1, 2, 3)]
                       for policy in ("static-d", "static-b", "adaptive")}
-            comparison = compare_runs(groups, {**trace_meta, "records": records})
+            comparison = compare_runs(groups, {**trace_meta, "records": records,
+                                                "trace_sha256": summary["trace"]["trace_sha256"],
+                                                "trace_metadata_sha256": summary["trace"]["metadata_sha256"]})
             _private_json(run_dir / "placement-comparison.json", comparison)
             summary["comparison"] = {"path": "placement-comparison.json",
                                      "eligible": comparison["comparison_eligible"],
@@ -193,18 +208,17 @@ def run_comparison(source_commit, source_bundle_sha256):
             if summary["status"] != "completed":
                 summary["incomplete_reason"] = "matched_comparison_ineligible"
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
-        _atomic_json(run_dir / "summary-v1.json", summary)
-        RESULT_VOLUME.commit()
+        checkpoint()
         return {"run_id": run_id, "status": summary["status"],
                 "volume": RESULT_VOLUME_NAME, "path": f"adaptive-placement/{run_id}",
                 "arms_completed": sum(row["status"] == "complete" for row in summary["sequence"]),
                 "comparison": summary["comparison"]}
     except BaseException as error:
+        summary["status"] = "incomplete"
         summary["error_code"] = type(error).__name__
         summary["finished_at"] = datetime.now(timezone.utc).isoformat()
-        _atomic_json(run_dir / "summary-v1.json", summary)
         try:
-            RESULT_VOLUME.commit()
+            checkpoint()
         except Exception:
             pass
         raise
