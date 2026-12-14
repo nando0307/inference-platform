@@ -123,6 +123,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
     resource_stop = asyncio.Event()
     resource_samples = []
     results = []
+    replay_task = None
     started_at = datetime.now(timezone.utc).isoformat()
     experiment_id = secrets.token_hex(8)
     run_meta = {
@@ -241,11 +242,22 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                     row["queue_wait_ms"] = (admitted["timestamp"] - queued["timestamp"]) * 1000
             results.append(row)
 
-        results = await replay_trace(records, f"http://127.0.0.1:{port}", auth_token=token,
-                                     max_inflight=max_inflight, max_connections=max_connections,
-                                     time_scale=1.0, drain_timeout_s=drain_timeout_s,
-                                     duration_s=trace_meta["duration_s"], on_result=on_result,
-                                     on_start=replay_started)
+        replay_task = asyncio.create_task(replay_trace(
+            records, f"http://127.0.0.1:{port}", auth_token=token,
+            max_inflight=max_inflight, max_connections=max_connections,
+            time_scale=1.0, drain_timeout_s=drain_timeout_s,
+            duration_s=trace_meta["duration_s"], on_result=on_result,
+            on_start=replay_started))
+        await asyncio.sleep(0)
+        if controller is not None and controller.task is not None and not replay_task.done():
+            done, _ = await asyncio.wait({replay_task, controller.task},
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if controller.task in done and not replay_task.done():
+                replay_task.cancel()
+                await asyncio.gather(replay_task, return_exceptions=True)
+                run_meta["incomplete_reason"] = "controller_safety_unproven"
+                raise RuntimeError("Adaptive controller safety is unproven.")
+        results = await replay_task
         resource_stop.set()
         if resource_task is not None:
             await resource_task
@@ -285,6 +297,9 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                                          "missing_or_not_submitted_results")
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
     except BaseException as error:
+        if replay_task is not None and not replay_task.done():
+            replay_task.cancel()
+            await asyncio.gather(replay_task, return_exceptions=True)
         run_meta["error_code"] = type(error).__name__
         run_meta["finished_at"] = datetime.now(timezone.utc).isoformat()
         if isinstance(error, (KeyboardInterrupt, asyncio.CancelledError)):
@@ -305,6 +320,10 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
                 except (Exception, asyncio.CancelledError) as error:
                     run_meta["controller_failure"] = controller.failure or {"reason_code": type(error).__name__}
                     run_meta["complete"] = False
+                run_meta.setdefault("controller_failure", controller.failure)
+                run_meta.setdefault("controller_decisions", controller.decisions)
+                run_meta.setdefault("operations", controller.operations)
+                run_meta.setdefault("resource_samples", controller.resource_samples)
             server.should_exit = True
             try:
                 await asyncio.wait_for(server_task, timeout=58)

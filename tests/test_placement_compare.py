@@ -1,11 +1,12 @@
 """Tests for matched adaptive placement comparison and failure sensitivity."""
 
 import json
+import stat
 import tempfile
 import unittest
 from pathlib import Path
 
-from benchmarks.workload_generator.placement_compare import compare_runs
+from benchmarks.workload_generator.placement_compare import compare_runs, main
 
 
 class PlacementComparisonTests(unittest.TestCase):
@@ -58,6 +59,30 @@ class PlacementComparisonTests(unittest.TestCase):
                 groups[policy].append(path)
         (self.root / "events.json").write_text("[]")
         return groups
+
+    def test_cli_keeps_comparison_private_when_overwriting(self):
+        groups = self.make_groups()
+        trace = self.root / "trace.jsonl"
+        trace.write_text("".join(json.dumps(row) + "\n" for row in self.records))
+        trace.with_suffix(".meta.json").write_text(json.dumps(self.trace))
+        output = self.root / "comparison.json"
+        output.write_text("old, public artifact")
+        output.chmod(0o644)
+        args = ["--trace", str(trace)]
+        for policy in ("static-d", "static-b", "adaptive"):
+            args.extend([f"--{policy}", *(str(path) for path in groups[policy])])
+        args.extend(["--output", str(output)])
+        self.assertEqual(main(args), 0)
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(output.read_text())["trace_id"], "trace-1")
+        original = self.root / "other.json"
+        original.write_text("untouched")
+        output.unlink()
+        output.symlink_to(original)
+        self.assertEqual(main(args), 0)
+        self.assertEqual(original.read_text(), "untouched")
+        self.assertFalse(output.is_symlink())
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
 
     def test_nine_matched_arms_are_eligible_and_report_protocol_phase_model(self):
         report = compare_runs(self.make_groups(), self.trace)

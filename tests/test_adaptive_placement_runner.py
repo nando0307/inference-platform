@@ -1,5 +1,6 @@
 """Real TCP CPU fixture acceptance for a static placement benchmark arm."""
 
+import asyncio
 import json
 import os
 import signal
@@ -127,6 +128,47 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(rejected_meta["cleanup_proven"])
                 self.assertEqual(rejected_meta["incomplete_reason"], "controller_operation_failed")
 
+                records[1]["scheduled_offset_s"] = 3
+                trace.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+                meta["duration_s"] = 5
+                trace.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                class UnsafeController:
+                    def __init__(self, *args, **kwargs):
+                        self.stop = asyncio.Event()
+                        self.failure = None
+                        self.task = None
+                        self.operations = []
+                        self.decisions = []
+                        self.resource_samples = []
+
+                    def start(self):
+                        async def fail():
+                            await asyncio.sleep(.05)
+                            self.failure = {"reason_code": "source_not_fresh"}
+                            self.stop.set()
+                        self.task = asyncio.create_task(fail())
+
+                    async def close(self):
+                        await self.task
+
+                started = asyncio.get_running_loop().time()
+                with patch("src.live_placement_adapter.sys.platform", "linux"), \
+                     patch("benchmarks.adaptive_placement_runner.AdaptiveController", UnsafeController):
+                    with self.assertRaisesRegex(RuntimeError, "safety is unproven"):
+                        await run_arm(
+                            trace_path=trace, config_d_path=config_paths["D"],
+                            config_b_path=config_paths["B"], policy="adaptive", block=1,
+                            output=root / "unsafe", engine_factory=factory,
+                            resource_probe=lambda _uuid: {"name": "Tesla T4", "telemetry": "available"},
+                            max_inflight=4, max_connections=4, drain_timeout_s=3)
+                self.assertLess(asyncio.get_running_loop().time() - started, 3)
+                unsafe = json.loads((root / "unsafe/results.run.json").read_text())
+                self.assertFalse(unsafe["complete"])
+                self.assertTrue(unsafe["cleanup_proven"])
+                self.assertEqual(unsafe["incomplete_reason"], "controller_safety_unproven")
+                self.assertNotIn("cpu-1", [row["request_id"] for row in
+                                  (json.loads(line) for line in (root / "unsafe/results.jsonl").read_text().splitlines())])
                 failed_app = FastAPI()
                 def fail_startup():
                     raise RuntimeError("fixture_startup_failed")

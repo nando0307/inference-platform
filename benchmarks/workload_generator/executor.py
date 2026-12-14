@@ -475,15 +475,20 @@ async def replay_trace(
         task = asyncio.create_task(
             _request(client, endpoint, record, origin, time_scale=time_scale)
         )
-        cancel_after = record.get("cancel_after_s")
-        if cancel_after is not None:
-            done, _ = await asyncio.wait({task}, timeout=cancel_after)
-            if not done:
+        try:
+            cancel_after = record.get("cancel_after_s")
+            if cancel_after is not None:
+                done, _ = await asyncio.wait({task}, timeout=cancel_after)
+                if not done:
+                    task.cancel()
+            result = await task
+            if on_result is not None:
+                on_result(result)
+            return result
+        finally:
+            if not task.done():
                 task.cancel()
-        result = await task
-        if on_result is not None:
-            on_result(result)
-        return result
+                await asyncio.gather(task, return_exceptions=True)
 
     async with httpx.AsyncClient(
         headers=headers,
@@ -492,49 +497,56 @@ async def replay_trace(
         trust_env=False,
         transport=transport,
     ) as client:
-        for record in records:
-            target = record["scheduled_offset_s"] / time_scale
-            await asyncio.sleep(max(0.0, target - (perf_counter() - origin)))
-            if len(active) >= max_inflight:
-                row = {
-                    "result_schema_version": 2,
-                    "request_id": record["request_id"],
-                    "model_revision": record.get("model_revision"),
-                    "trace_id": record.get("trace_id"),
-                    "scenario_id": record["scenario_id"],
-                    "phase_id": record["phase_id"],
-                    "model": record["model"],
-                    "stream": record["stream"],
-                    "scheduled_offset_s": record["scheduled_offset_s"],
-                    "scheduled_arrival_offset_s": record["scheduled_offset_s"]
-                    / time_scale,
-                    "actual_submit_offset_s": None,
-                    "scheduling_delay_ms": None,
-                    "status": "not_submitted",
-                    "error_code": "client_inflight_limit",
-                }
-                results.append(row)
+        try:
+            for record in records:
+                target = record["scheduled_offset_s"] / time_scale
+                await asyncio.sleep(max(0.0, target - (perf_counter() - origin)))
+                if len(active) >= max_inflight:
+                    row = {
+                        "result_schema_version": 2,
+                        "request_id": record["request_id"],
+                        "model_revision": record.get("model_revision"),
+                        "trace_id": record.get("trace_id"),
+                        "scenario_id": record["scenario_id"],
+                        "phase_id": record["phase_id"],
+                        "model": record["model"],
+                        "stream": record["stream"],
+                        "scheduled_offset_s": record["scheduled_offset_s"],
+                        "scheduled_arrival_offset_s": record["scheduled_offset_s"]
+                        / time_scale,
+                        "actual_submit_offset_s": None,
+                        "scheduling_delay_ms": None,
+                        "status": "not_submitted",
+                        "error_code": "client_inflight_limit",
+                    }
+                    results.append(row)
+                    if on_result is not None:
+                        on_result(row)
+                    continue
+                task = asyncio.create_task(run_one(client, record))
+                tasks.append(task)
+                active.add(task)
+                task.add_done_callback(active.discard)
+            if duration_s is not None:
+                await asyncio.sleep(
+                    max(0.0, duration_s / time_scale - (perf_counter() - origin))
+                )
+            if tasks:
+                _, pending = await asyncio.wait(tasks, timeout=drain_timeout_s)
+                for task in pending:
+                    task.cancel()
+                completed = await asyncio.gather(*tasks, return_exceptions=True)
+                results.extend(result for result in completed if isinstance(result, dict))
                 if on_result is not None:
-                    on_result(row)
-                continue
-            task = asyncio.create_task(run_one(client, record))
-            tasks.append(task)
-            active.add(task)
-            task.add_done_callback(active.discard)
-        if duration_s is not None:
-            await asyncio.sleep(
-                max(0.0, duration_s / time_scale - (perf_counter() - origin))
-            )
-        if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=drain_timeout_s)
+                    for result in completed:
+                        if isinstance(result, Exception):
+                            raise result
+        finally:
+            pending = [task for task in tasks if not task.done()]
             for task in pending:
                 task.cancel()
-            completed = await asyncio.gather(*tasks, return_exceptions=True)
-            results.extend(result for result in completed if isinstance(result, dict))
-            if on_result is not None:
-                for result in completed:
-                    if isinstance(result, Exception):
-                        raise result
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
     return results
 
 

@@ -887,6 +887,34 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["status"], "success")
         self.assertIsNotNone(rows[0]["completion_offset_s"])
 
+    async def test_replay_interruption_stops_inflight_request(self):
+        started, canceled = asyncio.Event(), asyncio.Event()
+        submitted = []
+
+        async def handler(request):
+            submitted.append(request)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                canceled.set()
+                raise
+
+        later = {**self._record(), "request_id": "later", "scheduled_offset_s": 5}
+        task = asyncio.create_task(replay_trace(
+            [{**self._record(), "cancel_after_s": 10}, later], "http://gateway", duration_s=10,
+            transport=httpx.MockTransport(handler)))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(canceled.is_set())
+            self.assertEqual(len(submitted), 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def test_replay_publishes_completed_rows_before_interruption(self):
         payload = {
             "id": "chatcmpl-id",

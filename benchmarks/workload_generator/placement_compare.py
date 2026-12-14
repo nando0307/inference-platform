@@ -3,7 +3,9 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 
 from .recorder import percentile
 
@@ -356,7 +358,14 @@ def main(argv=None):
                            "adaptive": args.adaptive}, trace_meta)
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2, allow_nan=False, sort_keys=True) + "\n", encoding="utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(report, stream, indent=2, allow_nan=False, sort_keys=True)
+            stream.write("\n")
+        os.replace(temporary, output)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     print(json.dumps({"output": str(output), "comparison_eligible": report["comparison_eligible"],
                       "reasons": report["eligibility_reasons"]}))
     return 0 if report["comparison_eligible"] else 2
