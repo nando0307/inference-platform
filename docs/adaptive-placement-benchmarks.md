@@ -113,11 +113,15 @@ first streamed text, client scheduling delay, queue wait, within-10-second-SLO
 completion counts and goodput per active-window second, active-window output
 token rate, drain completions, transition timing, and GPU coverage/distributions
 for active traffic [0, 720) seconds, with drain [720, 900) telemetry reported
-separately. Coverage requires valid measurements from both identified GPUs;
-contradictory availability is diagnostic, and unavailable devices contribute no
-distribution values. Result identities and measured fields must match the supplied trace for
-comparison eligibility; latency and offset consistency permits two milliseconds
-for adjacent clock reads and serialization precision. Failed warmup status and server request
+separately. Each arm needs both identified GPUs measured for at least 684 of
+720 active seconds (95%) to be comparison-eligible; absent or lower coverage
+remains diagnostic, regardless of drain coverage. Contradictory availability
+is diagnostic, and unavailable devices contribute no distribution values.
+Result identities and measured fields must match the supplied trace for
+comparison eligibility; completed tokens cannot exceed each trace request's
+`max_tokens`, and queue wait cannot exceed request lifetime. Latency and offset
+consistency permits two milliseconds for adjacent clock reads and serialization
+precision. Failed warmup status and server request
 identity are persisted privately as each warmup finishes. Routable replica time uses recorded readiness, drain and
 commit events; incomplete event coverage makes the comparison ineligible.
 Transition disruption counts requests whose execution overlaps an operation and

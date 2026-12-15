@@ -17,9 +17,9 @@ class PlacementComparisonTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.records = [
             {"request_id": "r1", "phase_id": "pressure", "model": "small", "stream": False,
-             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "s", "scheduled_offset_s": 0},
+             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "s", "scheduled_offset_s": 0, "max_tokens": 16},
             {"request_id": "r2", "phase_id": "drain", "model": "large", "stream": True,
-             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "l", "scheduled_offset_s": 20},
+             "scenario_id": "fixture", "trace_id": "trace-1", "model_revision": "l", "scheduled_offset_s": 20, "max_tokens": 8},
         ]
         self.trace = {"trace_id": "trace-1", "records": self.records,
                       "trace_sha256": "a", "trace_metadata_sha256": "b",
@@ -35,6 +35,8 @@ class PlacementComparisonTests(unittest.TestCase):
                                            "devices": [["GPU-a", "T4"], ["GPU-b", "T4"]],
                                            "provenance": "fixture"},
         }
+        self.covered_samples = [{"at": second, "coverage_available": True,
+                                 "gpu": self.gpu_pair(25, 100)} for second in range(684)]
 
     def gpu_pair(self, utilization, memory, telemetry="available"):
         return [{"physical_gpu_uuid": gpu, "utilization_percent": utilization,
@@ -70,6 +72,7 @@ class PlacementComparisonTests(unittest.TestCase):
                 path.write_text("".join(json.dumps(row) + "\n" for row in rows))
                 meta = {**self.identity, "policy": policy, "block": block, "trace_id": "trace-1",
                         "complete": True, "client_limited": False, "event_log_complete": True,
+                        "resource_samples": self.covered_samples,
                         "measurement_origin_monotonic": 100.0, "initial_snapshot_at_monotonic": 99.0,
                         "initial_snapshot": {"placement": "B" if policy == "static-b" else "D",
                                              "workers": {"small-0": {"state": "ready"},
@@ -125,6 +128,7 @@ class PlacementComparisonTests(unittest.TestCase):
     def test_nine_matched_arms_are_eligible_and_report_protocol_phase_model(self):
         report = compare_runs(self.make_groups(), self.trace)
         self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        self.assertEqual(report["arms"]["adaptive"][0]["resource_telemetry"]["available_sample_count"], 684)
         self.assertEqual(len(report["blocks"]), 3)
         adaptive = report["blocks"][0]["arms"]["adaptive"]["metrics"]
         self.assertEqual(adaptive["pressure/small/json"]["slo_within_window_count"], 1)
@@ -214,6 +218,45 @@ class PlacementComparisonTests(unittest.TestCase):
                 self.assertEqual(report["arms"]["adaptive"][0]["metrics"]
                                  ["pressure/small/json"]["scheduled"], 0)
 
+    def test_token_and_queue_metrics_cannot_exceed_request_limits(self):
+        for index, field, value in ((0, "completion_tokens", 17),
+                                    (1, "completion_tokens", 9),
+                                    (0, "queue_wait_ms", 110),
+                                    (1, "queue_wait_ms", 730_010)):
+            with self.subTest(index=index, field=field):
+                groups = self.make_groups()
+                path = groups["adaptive"][0]
+                rows = [json.loads(line) for line in path.read_text().splitlines()]
+                rows[index][field] = value
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                report = compare_runs(groups, self.trace)
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("invalid or mismatched result evidence" in reason
+                                    for reason in report["eligibility_reasons"]))
+                self.assertEqual(report["arms"]["adaptive"][0]["metrics"]
+                                 ["pressure/small/json"]["scheduled"], 0)
+
+    def test_active_coverage_requires_at_least_684_complete_seconds(self):
+        for active in (None, 0, 683):
+            with self.subTest(active=active):
+                groups = self.make_groups()
+                path = groups["adaptive"][0].with_suffix(".run.json")
+                metadata = json.loads(path.read_text())
+                if active is None:
+                    metadata.pop("resource_samples")
+                else:
+                    metadata["resource_samples"] = self.covered_samples[:active] + [
+                        {"at": second, "coverage_available": True, "gpu": self.gpu_pair(25, 100)}
+                        for second in range(720, 900)]
+                path.write_text(json.dumps(metadata))
+                report = compare_runs(groups, self.trace)
+                self.assertFalse(report["comparison_eligible"])
+                self.assertTrue(any("adaptive block 1: active GPU telemetry below 95% coverage" in reason
+                                    for reason in report["eligibility_reasons"]))
+                telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
+                self.assertEqual(telemetry["available_sample_count"], active or 0)
+                self.assertEqual(telemetry["drain"]["available_sample_count"], 0 if active is None else 180)
+
     def test_drain_only_telemetry_cannot_establish_active_coverage(self):
         groups = self.make_groups()
         path = groups["adaptive"][0].with_suffix(".run.json")
@@ -222,7 +265,11 @@ class PlacementComparisonTests(unittest.TestCase):
             {"at": second, "coverage_available": True,
              "gpu": self.gpu_pair(80, 100)} for second in range(720, 900)]
         path.write_text(json.dumps(metadata))
-        telemetry = compare_runs(groups, self.trace)["arms"]["adaptive"][0]["resource_telemetry"]
+        report = compare_runs(groups, self.trace)
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("active GPU telemetry below 95% coverage" in reason
+                            for reason in report["eligibility_reasons"]))
+        telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
         self.assertEqual(telemetry["coverage_fraction"], 0)
         self.assertEqual(telemetry["gpus"], {})
         self.assertEqual(telemetry["drain"]["coverage_fraction"], 1)
@@ -276,7 +323,9 @@ class PlacementComparisonTests(unittest.TestCase):
                                                  self.gpu_pair(None, None, "unavailable")[1]]}]
         path.write_text(json.dumps(metadata))
         report = compare_runs(groups, self.trace)
-        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("active GPU telemetry below 95% coverage" in reason
+                            for reason in report["eligibility_reasons"]))
         telemetry = report["arms"]["adaptive"][0]["resource_telemetry"]
         self.assertEqual(telemetry["coverage_fraction"], 0)
         self.assertEqual(telemetry["gpus"]["GPU-a"]["utilization_percent"]["p50"], 25)
@@ -483,7 +532,9 @@ class PlacementComparisonTests(unittest.TestCase):
              "timestamp": 70.0, "termination_proven": True},
         ]))
         report = compare_runs(groups, self.trace)
-        self.assertTrue(report["comparison_eligible"], report["eligibility_reasons"])
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("active GPU telemetry below 95% coverage" in reason
+                            for reason in report["eligibility_reasons"]))
         adaptive = report["blocks"][0]
         self.assertEqual(adaptive["transition_disruption"][0]["operation_id"], "op-1")
         telemetry = adaptive["arms"]["adaptive"]["resource_telemetry"]

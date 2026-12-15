@@ -213,7 +213,8 @@ def _finite_nonnegative(value):
 
 def _valid_result(row, expected):
     if (not isinstance(row, dict) or expected is None
-            or not _finite_nonnegative(expected.get("scheduled_offset_s")) or any(
+            or not _finite_nonnegative(expected.get("scheduled_offset_s"))
+            or type(expected.get("max_tokens")) is not int or expected["max_tokens"] < 1 or any(
             field not in expected or field not in row or type(row[field]) != type(expected[field])
             or row[field] != expected[field]
             for field in ("request_id", "model", "phase_id", "stream", "scheduled_offset_s",
@@ -228,7 +229,7 @@ def _valid_result(row, expected):
         if row.get(field) is not None and not _finite_nonnegative(row[field]):
             return False
     if row.get("completion_tokens") is not None and (
-            type(row["completion_tokens"]) is not int or row["completion_tokens"] < 0):
+            type(row["completion_tokens"]) is not int or not 0 <= row["completion_tokens"] <= expected["max_tokens"]):
         return False
     submitted = row.get("actual_submit_offset_s")
     finished = row.get("completion_offset_s")
@@ -242,6 +243,10 @@ def _valid_result(row, expected):
                                      or row.get("scheduled_latency_ms") is None
                                      or type(row.get("completion_tokens")) is not int):
         return False
+    if row.get("queue_wait_ms") is not None:
+        lifetime_ms = (finished - submitted) * 1000 if finished is not None else row.get("completion_ms")
+        if lifetime_ms is not None and row["queue_wait_ms"] > lifetime_ms + 2:
+            return False
     for metric, timestamp, start in (
             ("completion_ms", finished, submitted),
             ("scheduled_latency_ms", finished, row["scheduled_offset_s"]),
@@ -310,6 +315,7 @@ def compare_runs(groups, trace_meta):
                   and isinstance(row.get("request_id"), str)}
     if (len(trace_rows) != len(records) or any(
             not isinstance(row.get("request_id"), str) or not _finite_nonnegative(row.get("scheduled_offset_s"))
+            or type(row.get("max_tokens")) is not int or row["max_tokens"] < 1
             or any(field not in row for field in ("model", "phase_id", "stream", "scenario_id",
                                                    "trace_id", "model_revision"))
             for row in trace_rows.values())):
@@ -389,8 +395,10 @@ def compare_runs(groups, trace_meta):
     summaries = {}
     for policy in POLICIES:
         summaries[policy] = []
-        for rows, meta in loaded[policy]:
+        for block, (rows, meta) in enumerate(loaded[policy], start=1):
             telemetry = _resource_summary(meta)
+            if telemetry["available_sample_count"] < 684:
+                reasons.append(f"{policy} block {block}: active GPU telemetry below 95% coverage")
             telemetry["drain"] = _resource_summary(meta, 720, 900)
             summaries[policy].append({"arm": meta, "metrics": _summarize(rows, trace_meta),
                                       "resource_telemetry": telemetry})
