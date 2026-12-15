@@ -215,7 +215,7 @@ def _valid_result(row, expected):
     if (not isinstance(row, dict) or expected is None
             or not _finite_nonnegative(expected.get("scheduled_offset_s"))
             or type(expected.get("max_tokens")) is not int or expected["max_tokens"] < 1 or any(
-            field not in expected or field not in row or type(row[field]) != type(expected[field])
+            field not in expected or field not in row or not isinstance(row[field], type(expected[field]))
             or row[field] != expected[field]
             for field in ("request_id", "model", "phase_id", "stream", "scheduled_offset_s",
                           "scenario_id", "trace_id", "model_revision"))):
