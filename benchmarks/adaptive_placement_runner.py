@@ -122,7 +122,14 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
     listener.listen(2048)
     listener.setblocking(False)
     port = listener.getsockname()[1]
-    server_task = asyncio.create_task(server.serve(sockets=[listener]), name="adaptive-benchmark-gateway")
+    async def serve_gateway():
+        try:
+            await server.serve(sockets=[listener])
+        except SystemExit:
+            # Uvicorn exits the process on lifespan startup failure; keep failure local to this arm.
+            return
+
+    server_task = asyncio.create_task(serve_gateway(), name="adaptive-benchmark-gateway")
     controller = None
     manager = None
     resource_task = None
