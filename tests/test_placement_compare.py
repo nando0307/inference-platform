@@ -3,6 +3,8 @@
 import hashlib
 import json
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -124,6 +126,56 @@ class PlacementComparisonTests(unittest.TestCase):
         self.assertEqual(main(args), 2)
         self.assertTrue(any("trace_metadata_sha256" in reason for reason in
                             json.loads(output.read_text())["eligibility_reasons"]))
+
+    def test_cli_reports_identity_mismatch_and_incomplete_active_telemetry(self):
+        groups = self.make_groups()
+        trace = self.root / "trace.jsonl"
+        trace.write_text("".join(json.dumps(row) + "\n" for row in self.records))
+        trace_meta = self.root / "trace.meta.json"
+        trace_meta.write_text(json.dumps(self.trace))
+        for paths in groups.values():
+            for path in paths:
+                metadata_path = path.with_suffix(".run.json")
+                metadata = json.loads(metadata_path.read_text())
+                metadata["trace_sha256"] = hashlib.sha256(trace.read_bytes()).hexdigest()
+                metadata["trace_metadata_sha256"] = hashlib.sha256(trace_meta.read_bytes()).hexdigest()
+                metadata_path.write_text(json.dumps(metadata))
+
+        output = self.root / "diagnostic.json"
+        command = [sys.executable, "-m", "benchmarks.workload_generator.placement_compare",
+                   "--trace", str(trace)]
+        for policy in ("static-d", "static-b", "adaptive"):
+            command.extend([f"--{policy}", *(str(path) for path in groups[policy])])
+        command.extend(["--output", str(output)])
+
+        mismatched_path = groups["static-b"][1].with_suffix(".run.json")
+        mismatched = json.loads(mismatched_path.read_text())
+        mismatched["trace_sha256"] = "wrong-trace-identity"
+        mismatched_path.write_text(json.dumps(mismatched))
+        result = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text())
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("mismatched trace_sha256" in reason
+                            for reason in report["eligibility_reasons"]))
+        self.assertEqual(len(report["arms"]["static-b"]), 3)
+
+        mismatched["trace_sha256"] = hashlib.sha256(trace.read_bytes()).hexdigest()
+        mismatched_path.write_text(json.dumps(mismatched))
+        incomplete_path = groups["adaptive"][2].with_suffix(".run.json")
+        incomplete = json.loads(incomplete_path.read_text())
+        incomplete["resource_samples"] = self.covered_samples[:683]
+        incomplete_path.write_text(json.dumps(incomplete))
+        result = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        report = json.loads(output.read_text())
+        self.assertFalse(report["comparison_eligible"])
+        self.assertTrue(any("adaptive block 3: active GPU telemetry below 95% coverage" in reason
+                            for reason in report["eligibility_reasons"]))
+        telemetry = report["arms"]["adaptive"][2]["resource_telemetry"]
+        self.assertEqual(telemetry["available_sample_count"], 683)
 
     def test_nine_matched_arms_are_eligible_and_report_protocol_phase_model(self):
         report = compare_runs(self.make_groups(), self.trace)

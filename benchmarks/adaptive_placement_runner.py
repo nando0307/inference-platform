@@ -66,7 +66,8 @@ def _versions():
 
 async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, output,
                   source_commit=None, runtime_manifest_path=None, engine_factory=None,
-                  resource_probe=None, max_inflight=64, max_connections=64):
+                  resource_probe=None, runtime_evidence_verifier=None,
+                  max_inflight=64, max_connections=64):
     if policy not in {"static-d", "static-b", "adaptive"} or block not in (1, 2, 3):
         raise ValueError("Invalid placement policy or block number.")
     records = read_trace(trace_path)
@@ -112,6 +113,7 @@ async def run_arm(*, trace_path, config_d_path, config_b_path, policy, block, ou
     app = create_app(config=catalog, initial_workers=initial_workers,
                      placement_configs=configs, worker_engine_factory=engine_factory,
                      placement_resource_probe=resource_probe,
+                     placement_runtime_evidence_verifier=runtime_evidence_verifier,
                      manager_event_observer=observe)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, workers=1,
                                            access_log=False, log_level="warning"))

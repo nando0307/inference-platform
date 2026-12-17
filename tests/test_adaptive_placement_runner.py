@@ -22,7 +22,7 @@ from tests.test_live_placement_acceptance import CpuEngine, ROOT
 
 
 class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
-    async def test_static_d_arm_replays_two_models_over_real_http_and_cleans_workers(self):
+    async def test_static_and_adaptive_arms_use_real_http_and_clean_workers(self):
         with tempfile.TemporaryDirectory(prefix="adaptive-placement-cpu-") as temporary:
             root = Path(temporary)
             os.chmod(root, 0o700)
@@ -278,7 +278,7 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 failed_app = FastAPI()
                 def fail_startup():
                     raise RuntimeError("fixture_startup_failed")
-                failed_app.add_event_handler("startup", fail_startup)
+                failed_app.router.on_startup.append(fail_startup)
                 with patch("benchmarks.adaptive_placement_runner.create_app", return_value=failed_app):
                     with self.assertRaises(RuntimeError):
                         await run_arm(
@@ -290,6 +290,65 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(startup_meta["cleanup_proven"])
                 self.assertIsNone(startup_meta["cleanup"]["worker_states"])
                 self.assertTrue((root / "startup-failed/events.json").exists())
+
+                # Drive the actual adaptive controller through the runner and its
+                # loopback HTTP gateway. Five small-model offers per second keep
+                # the CPU worker queue pressured; the independent oracle is the
+                # documented three complete ten-second windows before scale-up.
+                Path(CpuEngine.fixture_environments["small-0"]["FIXTURE_MODE_FILE"]).write_text(
+                    "slow", encoding="utf-8")
+                pressure_records = []
+                for index in range(150):
+                    row = dict(records[0])
+                    row.update(request_id=f"pressure-{index}", phase_id="pressure",
+                               scheduled_offset_s=index / 5)
+                    pressure_records.append(row)
+                trace.write_text("".join(json.dumps(row) + "\n" for row in pressure_records),
+                                 encoding="utf-8")
+                meta.update(duration_s=40, active_observation_end_s=30, request_count=len(pressure_records),
+                            phases=[{"id": "pressure", "start_s": 0, "end_s": 30, "rate_rps": 5}])
+                trace.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
+                adaptive_output = root / "adaptive-pressure"
+                with patch("src.live_placement_adapter.sys.platform", "linux"):
+                    adaptive_result = await run_arm(
+                        trace_path=trace, config_d_path=config_paths["D"],
+                        config_b_path=config_paths["B"], policy="adaptive", block=1,
+                        output=adaptive_output, engine_factory=factory,
+                        resource_probe=lambda _uuid: {
+                            "name": "Tesla T4", "telemetry": "available",
+                            "memory_total_bytes": 1_000_000_000,
+                            "memory_used_bytes": 100_000_000,
+                        },
+                        runtime_evidence_verifier=lambda worker, generation:
+                            CpuEngine(worker).runtime_evidence(worker, generation),
+                        max_inflight=64, max_connections=64)
+                adaptive_meta = json.loads((adaptive_output / "results.run.json").read_text())
+                self.assertTrue(adaptive_result["adaptive_exercised"], {
+                    "result": adaptive_result,
+                    "decisions": adaptive_meta.get("controller_decisions"),
+                    "operations": adaptive_meta.get("operations"),
+                    "controller_failure": adaptive_meta.get("controller_failure"),
+                })
+                self.assertTrue(adaptive_result["complete"], adaptive_result)
+                transitions = [decision for decision in adaptive_meta["controller_decisions"]
+                               if decision["action"] == "transition"]
+                self.assertEqual(len(transitions), 1, adaptive_meta["controller_decisions"])
+                self.assertEqual(
+                    [(row["at"], row["action"], row["reason"])
+                     for row in adaptive_meta["controller_decisions"][:3]],
+                    [(10, "hold", "awaiting_windows"),
+                     (20, "hold", "awaiting_windows"),
+                     (30, "transition", "sustained_queue_pressure")],
+                )
+                self.assertEqual(transitions[0]["target"], "B")
+                self.assertGreaterEqual(transitions[0]["at"], 30)
+                operations = adaptive_meta["operations"]
+                self.assertEqual(len(operations), 1)
+                self.assertGreaterEqual(operations[0]["started_at_s"], 30)
+                self.assertEqual((operations[0]["source"], operations[0]["target"],
+                                  operations[0]["status"]), ("D", "B", "succeeded"))
+                self.assertTrue(adaptive_meta["cleanup_proven"])
+
                 for process in CpuEngine.fixture_owned_processes:
                     self.assertIsNotNone(process.poll())
                     with self.assertRaises(ProcessLookupError):
