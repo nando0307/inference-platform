@@ -677,7 +677,9 @@ async def _complete(request, lease):
 
 
 def create_app(engine=None, config=None, worker_engine_factory=None, mode=None,
-               placement_configs=None, initial_workers=None):
+               placement_configs=None, initial_workers=None,
+               placement_resource_probe=None, placement_runtime_evidence_verifier=None,
+               manager_event_observer=None):
     """Create the legacy single-resident router or the selected static worker pool."""
     if config is None and engine is None:
         config_path = os.environ.get("MULTI_GPU_CONFIG")
@@ -709,8 +711,12 @@ def create_app(engine=None, config=None, worker_engine_factory=None, mode=None,
                 if backend != "python":
                     raise RuntimeError("Live placement requires Python routing.")
                 from .live_placement_adapter import LivePlacementAdapter
-                app.state.placement_adapter = LivePlacementAdapter(manager, placement_configs)
+                app.state.placement_adapter = LivePlacementAdapter(
+                    manager, placement_configs, resource_probe=placement_resource_probe,
+                    runtime_evidence_verifier=placement_runtime_evidence_verifier)
         app.state.manager = manager
+        if manager_event_observer is not None:
+            manager.event_observer = manager_event_observer
         app.state.tracer = None
         app.state.auth_token = os.environ.get(AUTH_TOKEN_ENV, "").strip() or None
         try:

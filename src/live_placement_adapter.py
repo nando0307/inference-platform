@@ -294,6 +294,7 @@ class LivePlacementAdapter:
                             if worker.generation != record["generation"] or not worker.engine.is_alive():
                                 raise RuntimeError("Removed generation is no longer alive.")
                             worker.state = "ready"
+                            self.manager.emit("ready", worker, placement_operation="restore_replica")
                         else:
                             await self.manager.start_replica(key, expected_generation=worker.generation,
                                 deadline=record["recovery_deadline"],

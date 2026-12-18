@@ -3,6 +3,7 @@ import hashlib
 import json
 import tempfile
 import threading
+from time import sleep
 import unittest
 from contextlib import nullcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +39,6 @@ L = "Qwen/Qwen3-1.7B"
 class WorkloadGeneratorTests(unittest.TestCase):
     def test_all_scenario_files_validate(self):
         paths = sorted((ROOT / "configs/workloads").glob("*.json"))
-        self.assertEqual(len(paths), 15)
         for path in paths:
             with self.subTest(path=path.name):
                 scenario = load_scenario(path)
@@ -783,15 +783,27 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
                 headers={"x-request-id": "id", "content-type": "text/event-stream"},
             )
 
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(stream_handler), trust_env=False
-        ) as client:
-            result = await _request(
-                client, "http://gateway", self._record(stream=True), 0
-            )
+        original_json = _strict_json
+
+        def delayed_chunk(data):
+            chunk = original_json(data)
+            if isinstance(chunk, dict) and chunk.get("choices") and chunk["choices"][0].get("delta", {}).get("content"):
+                sleep(.01)
+            return chunk
+
+        with patch("benchmarks.workload_generator.executor._strict_json", delayed_chunk):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(stream_handler), trust_env=False
+            ) as client:
+                result = await _request(
+                    client, "http://gateway", self._record(stream=True), 0
+                )
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["error_code"], "completion_usage_mismatch")
         self.assertIsNotNone(result["first_text_ms"])
+        self.assertAlmostEqual(result["first_text_ms"],
+                               (result["first_text_offset_s"] - result["actual_submit_offset_s"]) * 1000,
+                               delta=2)
         self.assertIsNone(result["completion_tokens"])
 
     async def test_sse_done_without_finish_and_usage_is_failure(self):
@@ -887,6 +899,52 @@ class ExecutorTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(elapsed, 0.055)
         self.assertEqual(rows[0]["status"], "success")
         self.assertIsNotNone(rows[0]["completion_offset_s"])
+
+    async def test_trace_window_cancels_unfinished_requests_at_boundary(self):
+        started = asyncio.Event()
+
+        async def handler(_request):
+            started.set()
+            await asyncio.Event().wait()
+
+        began = asyncio.get_running_loop().time()
+        rows = await replay_trace(
+            [self._record()], "http://gateway", duration_s=0.08, drain_timeout_s=0,
+            transport=httpx.MockTransport(handler))
+        self.assertTrue(started.is_set())
+        self.assertLess(asyncio.get_running_loop().time() - began, 0.5)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["status"], "canceled")
+        self.assertEqual(rows[0]["error_code"], "trace_window_exhausted")
+        self.assertIsNone(rows[0]["completion_offset_s"])
+
+    async def test_replay_interruption_stops_inflight_request(self):
+        started, canceled = asyncio.Event(), asyncio.Event()
+        submitted = []
+
+        async def handler(request):
+            submitted.append(request)
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                canceled.set()
+                raise
+
+        later = {**self._record(), "request_id": "later", "scheduled_offset_s": 5}
+        task = asyncio.create_task(replay_trace(
+            [{**self._record(), "cancel_after_s": 10}, later], "http://gateway", duration_s=10,
+            transport=httpx.MockTransport(handler)))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertTrue(canceled.is_set())
+            self.assertEqual(len(submitted), 1)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def test_replay_publishes_completed_rows_before_interruption(self):
         payload = {

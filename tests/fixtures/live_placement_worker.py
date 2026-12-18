@@ -68,6 +68,8 @@ class Handler(BaseHTTPRequestHandler):
             PROBE_PENDING.unlink(missing_ok=True)
             PROBE_RELEASE.unlink(missing_ok=True)
         mode = MODE_FILE.read_text(encoding="utf-8").strip() if MODE_FILE.exists() else "valid"
+        if mode == "slow":
+            time.sleep(0.75)
         generated = 1 if mode in {"short_completion", "forged_count"} else (body.get("min_tokens", 0) or 1)
         output_ids = [13] * generated
         completion = {

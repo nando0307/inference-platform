@@ -1,5 +1,16 @@
 # Performance evidence index
 
+## Adaptive placement benchmark implementation - awaiting review - 2026-12-13
+
+| Field | Status |
+|---|---|
+| Implementation status | Implemented on `feat/adaptive-placement-benchmarks`; adds fixed-hysteresis queue/occupancy policy, one-arm HTTP runner, and separate matched-placement comparator. |
+| Automated acceptance status | Focused policy, comparator, Modal gate, real-TCP CPU runner, and 154 affected regression tests passed. Full discovery ran 694 tests with 49 skipped and one environment error because Modal was absent from the repository virtualenv; that exact test passed under the installed system Python. |
+| Verified commit | Pending final review and commit. |
+| PR | Not yet opened; this feature will be delivered as a separate unmerged PR. |
+| GPU validation status | Not run. No T4 allocation has been started for this benchmark. |
+| Performance measurement status | Unmeasured. CPU fixtures validate the gateway/control/evidence path only. |
+
 ## Live placement T4 acceptance - merged implementation - 2026-12-12
 
 | Field | Status |

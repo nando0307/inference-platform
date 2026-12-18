@@ -540,12 +540,14 @@ class MultiWorkerManager:
                         self.runtime_launches[(key, worker.generation)])
             self.active_worker_ids = worker_ids
             self.active_placement = target
-            self.placement_receipts[operation_id] = dict(receipt)
+            committed = dict(receipt)
+            committed["committed_at_monotonic"] = perf_counter()
+            self.placement_receipts[operation_id] = committed
             self.emit("placement_committed", operation_id=operation_id, phase="committed",
                       source=expected_placement, target=target,
                       workers=sorted(worker_ids),
                       generations={key: self.workers[key].generation for key in sorted(worker_ids)})
-            return dict(receipt)
+            return dict(committed)
 
     @staticmethod
     def _quarantined(worker):
@@ -861,6 +863,7 @@ class MultiWorkerManager:
         if uncertain and not self.closing:
             worker.state = "unavailable"
             worker.last_error = "completion_unconfirmed"
+            self.emit("unready", worker)
             self._fail_queued(worker, "not_ready")
             for other in list(worker.active):
                 if other.task and other.task is not asyncio.current_task():

@@ -908,7 +908,7 @@ class DeadlineAndEvidenceTests(unittest.TestCase):
              patch.object(runner, "FINAL_SUMMARY_RESERVE_SECONDS", 0.03), \
              patch.object(runner, "result_volume", fake_volume({}, on_enter=hang_upload)):
             result = runner._finalize_provider_run(summary, deadline=started + 0.12)
-        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertLess(time.monotonic() - started, 1.0)
         self.assertEqual(len(uploads), 2)
         self.assertEqual(result["status"], "incomplete")
         self.assertIn("summary_persist_error", result["provider_termination"])

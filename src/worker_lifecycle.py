@@ -250,6 +250,9 @@ class WorkerLifecycle:
             raise LifecycleError("Process spawn does not match the armed generation.")
         record["pgid"] = process.pid  # start_new_session=True makes the leader its group ID.
         self._write_journal(workers)
+        self.manager.emit("process_owned", worker, generation=worker.generation,
+                          pid=process.pid, pgid=process.pid,
+                          ownership_proven=True)
 
     def worker_stopped(self, worker, *, stop_succeeded=False):
         worker_id = worker.definition.id
@@ -265,6 +268,8 @@ class WorkerLifecycle:
         workers.pop(worker_id, None)
         self._write_journal(workers)
         self._current_generations.pop(worker_id, None)
+        self.manager.emit("generation_retired", worker, generation=generation,
+                          termination_proven=True)
         return True
 
     def finish_manager(self):
