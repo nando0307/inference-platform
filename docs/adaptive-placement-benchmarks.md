@@ -36,11 +36,12 @@ its report records `adaptive_exercised: false`.
 
 The policy unit tests exercise fixed thresholds, boundaries, missing/stale
 observations, minimum residence, attempt bounds, and operation failure behavior.
-The comparison tests detect deliberately changed latency and preserved failures.
 `tests.test_adaptive_placement_runner` starts the real Python gateway and
-controlled HTTP workers over TCP, runs both models, validates responses, and
-verifies worker and lifecycle cleanup. These separate CPU tests do not claim a
-full live adaptive transition or establish vLLM/T4 performance or policy quality.
+controlled HTTP workers over TCP, drives D-to-B pressure and B-to-D quiet-window
+plus minimum-residence transitions, validates responses, and verifies worker
+and lifecycle cleanup. Comparator tests run its real CLI against mismatched
+identities and incomplete active telemetry, preserving diagnostic reports.
+These CPU fixtures do not establish vLLM/T4 performance or policy quality.
 
 Run the tests and lint from the repository virtual environment:
 

@@ -20,7 +20,7 @@ Proceed independently with routine engineering, repair, verification, independen
 | Rust gateway benchmarks | Implemented on `feat/rust-gateway-benchmarks`; Python remains the default | PR #29 merged. A complete operator-run matched T4 comparison completed on source `d7aab74`; see the [benchmark evidence](performance-evidence.md#python-and-rust-gateway-comparison---completed-t4-run-2026-12-07). Results are descriptive and do not establish a general winner |
 | Continuous batching | Implemented through vLLM | T4 experimental evidence; no custom scheduler claim |
 | KV-cache behavior | Research implemented | Production-style manager remains open |
-| Adaptive placement | Planner/simulator implemented; matched D/B benchmark in progress on `feat/adaptive-placement-benchmarks` | Benchmark-only queue-pressure/occupancy controller; T4 validation remains unmeasured and requires separate approval |
+| Adaptive placement | Planner/simulator and matched D/B benchmark implemented on `feat/adaptive-placement-benchmarks` | CPU acceptance covers adaptive transitions and comparator diagnostics; T4 validation remains unmeasured and requires separate approval. See [benchmark guide](adaptive-placement-benchmarks.md) |
 
 ## Ordered shipments
 
@@ -30,8 +30,8 @@ Python retains process and GPU lifecycle authority. Preserve owner epochs/fences
 
 ## Subsequent experiments
 
-1. Live D/B round-trip and injected activation compensation acceptance completed on merged source `a86de6f`; see the [live placement T4 evidence](performance-evidence.md#live-placement-t4-acceptance---merged-implementation---2026-12-12). Matched adaptive-placement benchmarking remains open.
-2. Implement and CPU-verify a matched static-D/static-B/adaptive placement benchmark; only after merge and explicit allocation approval, run the T4 comparison and publish measured SLO goodput, disruption and resource evidence.
+1. Live D/B round-trip and injected activation compensation acceptance completed on merged source `a86de6f`; see the [live placement T4 evidence](performance-evidence.md#live-placement-t4-acceptance---merged-implementation---2026-12-12).
+2. After merge and explicit allocation approval, run the matched T4 comparison and publish measured SLO goodput, disruption and resource evidence; benchmark details and current status are in the [benchmark guide](adaptive-placement-benchmarks.md).
 3. Profile a reproducible, demonstrated GPU bottleneck.
 4. Select a concrete KV-cache memory/admission problem from evidence before management changes.
 5. Move orchestration to Rust only for demonstrated benefit with equivalent safety.
