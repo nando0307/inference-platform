@@ -305,7 +305,10 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                     pressure_records.append(row)
                 trace.write_text("".join(json.dumps(row) + "\n" for row in pressure_records),
                                  encoding="utf-8")
-                meta.update(duration_s=40, active_observation_end_s=30, request_count=len(pressure_records),
+                # Keep the gateway live through the documented quiet-window and
+                # minimum-residence boundaries so scale-down is exercised by the
+                # real runner, not only by QueuePolicy unit tests.
+                meta.update(duration_s=140, active_observation_end_s=30, request_count=len(pressure_records),
                             phases=[{"id": "pressure", "start_s": 0, "end_s": 30, "rate_rps": 5}])
                 trace.with_suffix(".meta.json").write_text(json.dumps(meta), encoding="utf-8")
                 adaptive_output = root / "adaptive-pressure"
@@ -332,21 +335,26 @@ class AdaptiveRunnerCpuAcceptanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(adaptive_result["complete"], adaptive_result)
                 transitions = [decision for decision in adaptive_meta["controller_decisions"]
                                if decision["action"] == "transition"]
-                self.assertEqual(len(transitions), 1, adaptive_meta["controller_decisions"])
+                self.assertEqual(len(transitions), 2, adaptive_meta["controller_decisions"])
                 self.assertEqual(
-                    [(row["at"], row["action"], row["reason"])
-                     for row in adaptive_meta["controller_decisions"][:3]],
-                    [(10, "hold", "awaiting_windows"),
-                     (20, "hold", "awaiting_windows"),
-                     (30, "transition", "sustained_queue_pressure")],
+                    [(row["at"], row["action"], row["reason"], row.get("target"))
+                     for row in transitions],
+                    [(30, "transition", "sustained_queue_pressure", "B"),
+                     (130, "transition", "sustained_low_occupancy", "D")],
                 )
-                self.assertEqual(transitions[0]["target"], "B")
                 self.assertGreaterEqual(transitions[0]["at"], 30)
                 operations = adaptive_meta["operations"]
-                self.assertEqual(len(operations), 1)
+                self.assertEqual(len(operations), 2)
                 self.assertGreaterEqual(operations[0]["started_at_s"], 30)
                 self.assertEqual((operations[0]["source"], operations[0]["target"],
                                   operations[0]["status"]), ("D", "B", "succeeded"))
+                self.assertGreaterEqual(
+                    operations[1]["started_at_s"],
+                    operations[0]["committed_at_s"] + 90,
+                )
+                self.assertEqual((operations[1]["source"], operations[1]["target"],
+                                  operations[1]["status"]), ("B", "D", "succeeded"))
+                self.assertEqual(adaptive_meta["final_snapshot"]["placement"], "D")
                 self.assertTrue(adaptive_meta["cleanup_proven"])
 
                 for process in CpuEngine.fixture_owned_processes:
