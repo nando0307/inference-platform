@@ -307,6 +307,9 @@ def compare_runs(groups, trace_meta):
     reasons = []
     loaded = {policy: [] for policy in POLICIES}
     identity = None
+    if not isinstance(trace_meta, dict):
+        trace_meta = {}
+        reasons.append("trace metadata is not an object")
     records = trace_meta.get("records", [])
     if not isinstance(records, list):
         records = []
@@ -334,6 +337,13 @@ def compare_runs(groups, trace_meta):
                                                  or not isinstance(row.get("request_id"), str) for row in rows):
                 reasons.append(f"{policy} block {block}: invalid result evidence")
                 rows = []
+            if not isinstance(meta, dict):
+                reasons.append(f"{policy} block {block}: run metadata is not an object")
+                meta = {}
+            events = meta.get("events", [])
+            if not isinstance(events, list) or any(not isinstance(event, dict) for event in events):
+                reasons.append(f"{policy} block {block}: invalid event evidence")
+                meta["events"] = []
             if meta.get("policy") != policy or meta.get("block") != block:
                 reasons.append(f"{policy} block {block}: policy/block metadata mismatch")
             if meta.get("trace_id") != trace_meta.get("trace_id"):
@@ -510,6 +520,8 @@ def main(argv=None):
     records = [json.loads(line) for line in trace_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     meta_path = trace_path.with_suffix(".meta.json")
     trace_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(trace_meta, dict):
+        trace_meta = {}
     trace_meta["records"] = records
     trace_meta["trace_sha256"] = hashlib.sha256(trace_path.read_bytes()).hexdigest()
     trace_meta["trace_metadata_sha256"] = hashlib.sha256(meta_path.read_bytes()).hexdigest()
