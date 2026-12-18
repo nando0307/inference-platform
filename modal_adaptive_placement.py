@@ -30,6 +30,16 @@ ORDER = (("static-d", 1), ("static-b", 1), ("adaptive", 1),
          ("adaptive", 3), ("static-d", 3), ("static-b", 3))
 
 
+def _ensure_project_source_first(project_root=PROJECT_ROOT):
+    """Prefer this checkout's bundled modules over same-named installed packages."""
+    project_root = Path(project_root).resolve()
+    if not project_root.is_dir():
+        raise RuntimeError("project_source_unavailable")
+    source_path = str(project_root)
+    sys.path[:] = [entry for entry in sys.path if entry != source_path]
+    sys.path.insert(0, source_path)
+
+
 def _gpu_compute_processes():
     try:
         completed = subprocess.run(
@@ -79,6 +89,7 @@ def _atomic_json(path, value):
 @app.function(image=static.image, cpu=1, memory=2048, timeout=300, retries=0,
               volumes={"/opt/huggingface": CACHE_VOLUME})
 def verify_offline_cache():
+    _ensure_project_source_first()
     from benchmarks.workload_generator.prompts import load_tokenizers
 
     cache = static._prepare_cache()
@@ -92,6 +103,7 @@ def verify_offline_cache():
               volumes={"/opt/huggingface": CACHE_VOLUME,
                        "/opt/validation-runs": RESULT_VOLUME})
 def run_comparison(source_commit, source_bundle_sha256):
+    _ensure_project_source_first()
     from benchmarks.workload_generator.config import load_scenario
     from benchmarks.workload_generator.prompts import PromptProvider, load_tokenizers
     from benchmarks.workload_generator.trace import generate_trace, metadata, write_trace
