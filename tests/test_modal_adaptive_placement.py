@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -84,6 +85,29 @@ class ModalAdaptivePlacementTests(unittest.TestCase):
         self.runner.static._gpu_snapshot.assert_not_called()
         self.runner.run_comparison.remote.assert_not_called()
 
+    def test_remote_source_precedes_a_conflicting_installed_benchmarks_package(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            shadow_package = Path(temporary) / "benchmarks"
+            shadow_package.mkdir()
+            (shadow_package / "__init__.py").write_text("shadow = True\n", encoding="utf-8")
+            real_source = ROOT.resolve()
+            saved_modules = {name: module for name, module in sys.modules.items()
+                             if name == "benchmarks" or name.startswith("benchmarks.")}
+            with patch.object(self.runner.sys, "path", [temporary, *sys.path]), \
+                    patch.dict(os.environ, PYTHONPATH=temporary):
+                try:
+                    for name in list(saved_modules):
+                        sys.modules.pop(name)
+                    self.runner._ensure_project_source_first(real_source)
+                    import benchmarks.workload_generator.prompts as prompts
+                    self.assertEqual(Path(prompts.__file__).resolve(),
+                                     real_source / "benchmarks/workload_generator/prompts.py")
+                finally:
+                    for name in list(sys.modules):
+                        if name == "benchmarks" or name.startswith("benchmarks."):
+                            sys.modules.pop(name)
+                    sys.modules.update(saved_modules)
+
     def test_gpu_cleanup_observation_fails_closed(self):
         with patch.object(self.runner.subprocess, "run", return_value=types.SimpleNamespace(
                 stdout="987, GPU-fixture\n")):
@@ -135,6 +159,7 @@ class ModalAdaptivePlacementTests(unittest.TestCase):
                        "benchmarks.workload_generator.placement_compare": compare,
                        "modal_hf_cache": cache}
             with patch.dict(sys.modules, modules), patch.object(self.runner, "RUN_ROOT", root), \
+                 patch.object(self.runner, "_ensure_project_source_first"), \
                  patch.object(self.runner.subprocess, "run", side_effect=run_command) as invoked, \
                  patch.object(self.runner, "_gpu_compute_processes", return_value={
                      "status": "available", "processes": [{"pid": 987, "gpu_uuid": "GPU-fixture"}]}):
